@@ -85,13 +85,17 @@ func TestExternalMessageColumns(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			checkDraftColumns := func(app *App, content, batch string) {
+			checkDraftColumns := func(app *App, content, batch string, revoked, retries int) {
 				t.Helper()
 				var cid, group string
-				err := app.db.QueryRow(`SELECT content_id,batch_id FROM attachments CROSS JOIN scheduled_sends WHERE attachments.id='att' AND scheduled_sends.id='sched'`).Scan(&cid, &group)
-				if err != nil || cid != content || group != batch {
-					t.Fatalf("draft columns %q/%q: %v", cid, group, err)
+				var flag, attempts int
+				err := app.db.QueryRow(`SELECT content_id,batch_id,batch_revoked,mailbox_retries FROM attachments CROSS JOIN scheduled_sends WHERE attachments.id='att' AND scheduled_sends.id='sched'`).Scan(&cid, &group, &flag, &attempts)
+				if err != nil || cid != content || group != batch || flag != revoked || attempts != retries {
+					t.Fatalf("draft columns %q/%q/%d/%d: %v", cid, group, flag, attempts, err)
 				}
+			}
+			if _, err := a.db.Exec("UPDATE scheduled_sends SET batch_revoked=1,mailbox_retries=2 WHERE id='sched'"); err != nil {
+				t.Fatal(err)
 			}
 			dst := restore()
 			checkQueueMarker := func(app *App, want string) {
@@ -102,7 +106,7 @@ func TestExternalMessageColumns(t *testing.T) {
 				}
 			}
 			checkQueueMarker(dst, "2026-01-01T00:00:00.000000001Z")
-			checkDraftColumns(dst, "logo", "group")
+			checkDraftColumns(dst, "logo", "group", 1, 2)
 			checkMessage(dst, ordinary, "reply@example.test", "<parent@example.test>", "<first@example.test> <parent@example.test>", "fixture body")
 			var restoredToken string
 			if err := dst.db.QueryRow("SELECT draft_token FROM messages WHERE id=?", draft).Scan(&restoredToken); err != nil || restoredToken != token {
@@ -129,11 +133,13 @@ func TestExternalMessageColumns(t *testing.T) {
 			exec("ALTER TABLE mail_labels DROP COLUMN sort_order")
 			exec("ALTER TABLE attachments DROP COLUMN content_id")
 			exec("ALTER TABLE scheduled_sends DROP COLUMN batch_id")
+			exec("ALTER TABLE scheduled_sends DROP COLUMN batch_revoked")
+			exec("ALTER TABLE scheduled_sends DROP COLUMN mailbox_retries")
 			exec("ALTER TABLE send_queue DROP COLUMN marker_valid_after")
 			exec("INSERT INTO mail_labels(id,mailbox_id,name,created_at,updated_at) VALUES('l','a','Legacy','','')")
 			dst = restore()
 			checkQueueMarker(dst, "")
-			checkDraftColumns(dst, "", "")
+			checkDraftColumns(dst, "", "", 0, 0)
 			checkMessage(dst, ordinary, "", "", "", "fixture body")
 			var order int
 			if err := dst.db.QueryRow("SELECT sort_order FROM mail_labels WHERE id='l'").Scan(&order); err != nil || order != 1 {
@@ -144,7 +150,7 @@ func TestExternalMessageColumns(t *testing.T) {
 					t.Fatal("upgrade:", err)
 				}
 				checkMessage(a, ordinary, "", "", "", "fixture body")
-				checkDraftColumns(a, "", "")
+				checkDraftColumns(a, "", "", 0, 0)
 				checkQueueMarker(a, "")
 				index := "DROP INDEX idx_scheduled_sends_batch"
 				if driver == databaseDriverMySQL {

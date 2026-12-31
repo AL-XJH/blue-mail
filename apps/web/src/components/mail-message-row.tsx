@@ -343,6 +343,39 @@ function MessageCheckbox({
   )
 }
 
+function MessageStarButton({
+  starred,
+  onStar,
+  compact = false,
+}: {
+  starred: boolean
+  onStar: () => void
+  compact?: boolean
+}) {
+  return (
+    <Button
+      type="button"
+      variant="ghost"
+      size="icon"
+      aria-label={starred ? uiText("取消星标") : uiText("添加星标")}
+      className={cn(
+        "mail-star-hover size-7 transition focus-visible:ring-inset focus-visible:ring-offset-0",
+        // 普通行的时间栏高 20px，使用上下各 4px 留白，保持与骨架行对齐。
+        !compact && "-my-1",
+        !compact &&
+          !starred &&
+          "opacity-0 group-hover:opacity-100 pointer-coarse:opacity-100 focus-visible:opacity-100"
+      )}
+      onClick={(event) => {
+        event.stopPropagation()
+        onStar()
+      }}
+    >
+      <Star className={cn("transition-colors", starred && "mail-star-active")} />
+    </Button>
+  )
+}
+
 function rowSurface(active: boolean, checked: boolean) {
   if (active) return "bg-brand-soft"
   if (checked) return "bg-brand-soft/70 hover:bg-brand-soft"
@@ -439,21 +472,7 @@ export function CompactMessageRow({
               >
                 {formatDate(message.receivedAt)}
               </span>
-              {onStar && (
-                <Button
-                  type="button"
-                  variant="ghost"
-                  size="icon"
-                  aria-label={message.isStarred ? uiText("取消星标") : uiText("添加星标")}
-                  className="h-7 w-7 text-muted-foreground mail-star-hover"
-                  onClick={(event) => {
-                    event.stopPropagation()
-                    onStar()
-                  }}
-                >
-                  <Star className={cn("h-4 w-4", message.isStarred && "mail-star-active")} />
-                </Button>
-              )}
+              {onStar && <MessageStarButton compact starred={message.isStarred} onStar={onStar} />}
             </div>
           </div>
           <div className="mt-1 flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 @xl/mail:mt-0">
@@ -471,10 +490,10 @@ export function CompactMessageRow({
                 {highlightMatches(message.subject, patterns?.subject)}
               </span>
               {message.hasAttachments && (
-                <Paperclip className="size-3.5 shrink-0 text-muted-foreground" />
+                <Paperclip className="size-3.5 shrink-0 text-icon-muted" />
               )}
               {verificationCode && (
-                <VerificationCodeChip key={verificationCode} code={verificationCode} />
+                <VerificationCodeChip key={verificationCode} code={verificationCode} compact />
               )}
               {message.snippet && (
                 <span
@@ -540,28 +559,20 @@ export function CompactMessageRow({
         >
           {formatDate(message.receivedAt)}
         </div>
-        {onStar && (
-          <Button
-            type="button"
-            variant="ghost"
-            size="icon"
-            aria-label={message.isStarred ? uiText("取消星标") : uiText("添加星标")}
-            className="size-7 text-muted-foreground mail-star-hover"
-            onClick={(event) => {
-              event.stopPropagation()
-              onStar()
-            }}
-          >
-            <Star className={cn("h-4 w-4", message.isStarred && "mail-star-active")} />
-          </Button>
-        )}
+        {onStar && <MessageStarButton compact starred={message.isStarred} onStar={onStar} />}
       </div>
     </div>
   )
 }
 
 // 验证码徽标：等宽数字和操作图标，宽窄布局均可直接复制。
-const VerificationCodeChip = React.memo(function VerificationCodeChip({ code }: { code: string }) {
+const VerificationCodeChip = React.memo(function VerificationCodeChip({
+  code,
+  compact = false,
+}: {
+  code: string
+  compact?: boolean
+}) {
   useUiLanguage()
   const [copied, setCopied] = React.useState(false)
   const timer = React.useRef<number | undefined>(undefined)
@@ -577,11 +588,12 @@ const VerificationCodeChip = React.memo(function VerificationCodeChip({ code }: 
     <Button
       type="button"
       variant="ghost"
+      size="sm"
       data-copied={copied ? "true" : undefined}
       aria-label={copied ? uiText("已复制") : uiText("复制验证码")}
       className={cn(
-        "verification-code-chip group/code inline-flex h-[22px] min-w-0 max-w-full shrink-0 cursor-pointer items-center justify-center gap-1.5 rounded-md border px-2 py-0 text-[13px]",
-        "active:bg-accent/70",
+        "verification-code-chip group/code h-[22px] min-w-0 max-w-full shrink-0 cursor-pointer px-2 text-[13px] active:bg-accent/70",
+        compact && "@xl/mail:h-7",
         copied
           ? "border-success-border bg-success-soft text-success-strong hover:bg-success-soft hover:text-success-strong dark:text-success"
           : "border-brand/20 bg-brand-soft/70 text-brand-strong hover:border-brand/40 hover:bg-brand-soft hover:text-brand-strong"
@@ -606,13 +618,11 @@ const VerificationCodeChip = React.memo(function VerificationCodeChip({ code }: 
       <code className="block truncate font-mono text-[13px] font-semibold leading-5 tracking-wide tabular-nums">
         {code}
       </code>
-      <span className="flex size-3 shrink-0 items-center justify-center">
-        {copied ? (
-          <Check className="size-3 text-success-strong dark:text-success" />
-        ) : (
-          <Copy className="size-3 opacity-40 transition-opacity group-hover/code:opacity-80" />
-        )}
-      </span>
+      {copied ? (
+        <Check className="text-success-strong dark:text-success" />
+      ) : (
+        <Copy className="text-icon-muted transition-colors group-hover/code:text-icon-hover group-focus-visible/code:text-icon-hover" />
+      )}
     </Button>
   )
 })
@@ -690,7 +700,7 @@ export function MessageRow({
           </span>
         </div>
         <div className="min-w-0 flex-1">
-          <div className="mb-1 flex flex-wrap items-center justify-between gap-x-1.5 gap-y-0.5">
+          <div className="mb-1 flex flex-wrap items-center justify-between gap-x-1.5 gap-y-1">
             <div className="flex min-w-0 flex-[1_1_3.5rem] items-center gap-1.5">
               <span
                 className={cn(
@@ -704,38 +714,19 @@ export function MessageRow({
                 {highlightMatches(contact.name, patterns?.sender)}
               </span>
               {message.hasAttachments && (
-                <Paperclip className="size-3.5 shrink-0 text-muted-foreground" />
+                <Paperclip className="size-3.5 shrink-0 text-icon-muted" />
               )}
             </div>
-            <div className="ml-auto flex h-5 shrink-0 items-center justify-end gap-1">
+            <div className="ml-auto flex min-h-5 max-w-full shrink-0 items-center justify-end gap-1">
               <span
                 className={cn(
-                  "shrink-0 text-right text-xs tabular-nums",
+                  "truncate text-right text-xs tabular-nums",
                   message.isRead ? "text-muted-foreground" : "font-medium text-brand-strong"
                 )}
               >
                 {formatListDate(message.receivedAt)}
               </span>
-              {onStar && (
-                <Button
-                  type="button"
-                  variant="ghost"
-                  size="icon"
-                  aria-label={message.isStarred ? uiText("取消星标") : uiText("添加星标")}
-                  className={cn(
-                    "h-5 w-5 shrink-0 text-muted-foreground mail-star-hover",
-                    message.isStarred
-                      ? "opacity-100"
-                      : "opacity-0 group-hover:opacity-100 pointer-coarse:opacity-100 focus-visible:opacity-100"
-                  )}
-                  onClick={(e) => {
-                    e.stopPropagation()
-                    onStar()
-                  }}
-                >
-                  <Star className={cn("h-3.5 w-3.5", message.isStarred && "mail-star-active")} />
-                </Button>
-              )}
+              {onStar && <MessageStarButton starred={message.isStarred} onStar={onStar} />}
             </div>
           </div>
           <div className="mb-1 flex items-center gap-1.5 text-sm leading-5">

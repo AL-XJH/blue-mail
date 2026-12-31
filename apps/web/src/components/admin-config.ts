@@ -82,8 +82,6 @@ export function permissionLimitText(value: number, unit: string) {
     : uiText("不限")
 }
 
-export const destructiveOutlineClass =
-  "border-destructive/30 text-destructive hover:bg-destructive/10 hover:text-destructive"
 export const clientPageSize = 50
 
 export type PendingConfirm = {

@@ -1,3 +1,4 @@
+import { onlineManager } from "@tanstack/react-query"
 import { useSyncExternalStore } from "react"
 
 function subscribe(notify: () => void) {
@@ -19,4 +20,21 @@ function readOnline() {
 
 export function useOnline() {
   return useSyncExternalStore(subscribe, readOnline)
+}
+
+export function isMailOffline() {
+  return !onlineManager.isOnline() || !readOnline()
+}
+
+function subscribeMailNetwork(notify: () => void) {
+  const unsubscribeBrowser = subscribe(notify)
+  const unsubscribeQuery = onlineManager.subscribe(notify)
+  return () => {
+    unsubscribeBrowser()
+    unsubscribeQuery()
+  }
+}
+
+export function useMailOffline() {
+  return useSyncExternalStore(subscribeMailNetwork, isMailOffline)
 }

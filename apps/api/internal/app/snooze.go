@@ -252,7 +252,6 @@ type snoozeMove struct {
 // The mail lock may have blocked behind a move out and back. Recheck the
 // original membership and reservation in the transaction assigning the UID.
 func (claim snoozeMove) finish(ctx context.Context, tx *sql.Tx, id string, state maildirMessageState, target string, newUID int64, now time.Time) error {
-	// Waiting for the message lock does not observe context cancellation.
 	// A wall-clock lease can also expire before the monotonic timeout.
 	if state.IMAPUID != claim.sourceUID || claim.lease <= queueTimestamp(now) {
 		return errSnoozeBusy
@@ -293,7 +292,20 @@ func (claim snoozeMove) finish(ctx context.Context, tx *sql.Tx, id string, state
 func (a *App) moveSnoozedMessage(ctx context.Context, id, mailboxID, from, to string, claim snoozeMove) error {
 	ctx = context.WithValue(ctx, userContextKey, &User{ID: claim.userID})
 	msg := &MailMessage{ID: id, MailboxID: mailboxID, FolderID: from}
-	return a.moveMessageMaildirChecked(ctx, id, to, msg, maildirMoveScope{localMessage: true, localTarget: true, snooze: &claim})
+	// Workers scan serially. Bound only their lock wait, leaving the full
+	// restore deadline for the filesystem and database once the lock is held.
+	wait := ctx
+	if claim.notify {
+		var cancel context.CancelFunc
+		wait, cancel = context.WithTimeoutCause(ctx, 250*time.Millisecond, errSnoozeBusy)
+		defer cancel()
+	}
+	unlock, err := a.lockMaildirMessageContext(wait, id)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	return a.moveMessageMaildirLocked(ctx, id, to, msg, maildirMoveScope{localMessage: true, localTarget: true, snooze: &claim})
 }
 
 const activeSnoozes = ` FROM message_snoozes s
@@ -416,9 +428,14 @@ func (a *App) restoreSnoozeIfVersion(ctx context.Context, userID, id string, cut
 		defer cancel()
 		// Keep the displayed deadline. Back off failed moves so a batch of
 		// inaccessible files cannot starve subsequent reminders.
-		nextAttempt := ""
+		// A manual retry must not shorten an existing worker backoff.
+		nextAttempt := next
 		if !cutoff.IsZero() {
-			nextAttempt = queueTimestamp(a.now().Add(time.Minute))
+			delay := time.Minute
+			if errors.Is(err, errSnoozeBusy) {
+				delay = snoozeScanInterval
+			}
+			nextAttempt = queueTimestamp(a.now().Add(delay))
 		}
 		_, releaseErr := a.db.ExecContext(cleanup, `UPDATE message_snoozes SET lease_until='',next_attempt_at=MAX(wake_at,?)
 		 WHERE message_id=? AND user_id=? AND lease_until=? AND version=?`, nextAttempt, id, userID, lease, version)

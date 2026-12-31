@@ -20,10 +20,10 @@ import (
 
 func newDeliveryIMAPClient(t testing.TB, caps imap.CapSet) *imapclient.Client {
 	t.Helper()
-	return newDeliveryIMAPClientWithOptions(t, caps, nil)
+	return newDeliveryIMAPClientWithTrace(t, caps, nil)
 }
 
-func newDeliveryIMAPClientWithOptions(t testing.TB, caps imap.CapSet, options *imapclient.Options) *imapclient.Client {
+func newDeliveryIMAPClientWithTrace(t testing.TB, caps imap.CapSet, trace *remoteAttachmentTestTrace) *imapclient.Client {
 	t.Helper()
 	memServer := imapmemserver.New()
 	user := imapmemserver.NewUser("tester", "secret")
@@ -48,10 +48,14 @@ func newDeliveryIMAPClientWithOptions(t testing.TB, caps imap.CapSet, options *i
 		_ = ln.Close()
 	})
 
-	client, err := imapclient.DialInsecure(ln.Addr().String(), options)
+	conn, err := net.Dial("tcp", ln.Addr().String())
 	if err != nil {
 		t.Fatalf("dial: %v", err)
 	}
+	if trace != nil {
+		conn = &imapCommandTraceConn{conn, trace}
+	}
+	client := imapclient.New(conn, nil)
 	t.Cleanup(func() { _ = client.Close() })
 	if err := client.Login("tester", "secret").Wait(); err != nil {
 		t.Fatalf("login: %v", err)
@@ -317,7 +321,7 @@ func TestFetchNewInlinesSmallBodiesOnly(t *testing.T) {
 
 func TestExternalIMAPSyncBodyBatchSize(t *testing.T) {
 	trace := &remoteAttachmentTestTrace{}
-	client := newDeliveryIMAPClientWithOptions(t, nil, &imapclient.Options{DebugWriter: trace})
+	client := newDeliveryIMAPClientWithTrace(t, nil, trace)
 	const folder = "INBOX"
 	raw := append([]byte("Subject: large\r\n\r\n"), bytes.Repeat([]byte("x"), externalIMAPInlineBodyMaxBytes)...)
 	size := int64(len(raw))

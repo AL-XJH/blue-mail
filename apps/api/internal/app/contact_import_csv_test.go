@@ -56,6 +56,82 @@ func TestContactImportCSVPreviewApplyAndReplay(t *testing.T) {
 	}
 }
 
+func TestContactImportCSVNoteSeparators(t *testing.T) {
+	owner, _ := searchTestUsers(t, newTestApp(t))
+	t.Run("file", func(t *testing.T) {
+		var data strings.Builder
+		data.WriteString("email,notes\r\n")
+		note := strings.Repeat(",", 50) + "\r\nsecond \"\"line\"\""
+		for i := range maxContactImportRows {
+			fmt.Fprintf(&data, "file%d@example.test,\"%s\"\r\n", i, note)
+		}
+		out := sendContactFile(t, owner, "text/csv", data.String(), 200)
+		if out.Imported != maxContactImportRows || out.Failed != 0 {
+			t.Fatalf("imported %d, failed %d", out.Imported, out.Failed)
+		}
+		want := strings.Repeat(",", 50) + "\nsecond \"line\""
+		if got := importedContacts(t, owner)["file4999@example.test"].Note; got != want {
+			t.Fatalf("last note = %q, want %q", got, want)
+		}
+	})
+	t.Run("text", func(t *testing.T) {
+		var data strings.Builder
+		data.WriteString("email,notes\n")
+		note := strings.Repeat(";", 260)
+		for i := range maxContactImportItems {
+			fmt.Fprintf(&data, "text%d@example.test,%s\n", i, note)
+		}
+		var result contactImportResult
+		owner.check(t, "POST", contactPath, jsonEncode(map[string]string{"csv": data.String()}), 200, &result)
+		if result.Created != maxContactImportItems || importedContacts(t, owner)["text499@example.test"].Note != note {
+			t.Fatalf("created %d, expected all notes to be preserved", result.Created)
+		}
+	})
+}
+
+func TestContactCSVWidthBoundaries(t *testing.T) {
+	for _, sep := range []string{",", ";", "\t"} {
+		// The quoted field spans physical lines and contains escaped quotes.
+		field := "\"first\"\"" + strings.Repeat(sep, 300) + "\r\n\r\nlast\""
+		row := strings.Repeat(sep, 100) + field + strings.Repeat(sep, 155)
+		if contactCSVTooWide(row+"\r\n"+row, sep[0], false) {
+			t.Errorf("rejected two 256-column records with %q", sep)
+		}
+		wide := "\r\n" + row + sep
+		if !contactCSVTooWide(wide, sep[0], true) {
+			t.Errorf("accepted 257-column header with %q", sep)
+		}
+		if !contactCSVTooWide("bad\"quote\n\"bad\"quote\n"+wide, sep[0], false) {
+			t.Errorf("missed wide row after malformed quotes with %q", sep)
+		}
+	}
+	// A semicolon interpretation would accept this row. The comma header wins.
+	data := "email,custom;email\n" + strings.Repeat(",", 130000) + ";a@example.test\n"
+	if _, err := parseContactCSV(data); err == nil {
+		t.Fatal("retried an excessively wide row with another delimiter")
+	}
+	note := strings.Repeat(";", 1300)
+	data = "sep=;\nemail;notes\n" + strings.Repeat("a@example.test;\""+note+"\"\n", 100)
+	if items, err := parseContactCSV(data); err != nil || len(items) != 100 || items[0].Note == nil || *items[0].Note != note {
+		t.Fatalf("quoted separators changed CSV parsing: %d items, err=%v", len(items), err)
+	}
+}
+
+func TestContactUploadCSVWideRowLimit(t *testing.T) {
+	owner, _ := searchTestUsers(t, newTestApp(t))
+	const good = "email,notes\nfirst@example.test,ok\n"
+	sendContactFile(t, owner, "text/csv", good+strings.Repeat(",", 250001), 413)
+	if len(importedContacts(t, owner)) != 0 {
+		t.Fatal("rejected upload wrote contacts")
+	}
+	data := good + "bad\"quote\n" + strings.Repeat("dup@example.test,\"a\nb"+strings.Repeat(",", 110)+"\"\n", 2300) + "wrong,width,here\n"
+	out := sendContactFile(t, owner, "text/csv", data, 200)
+	want := []contactImportError{{3, "invalid CSV record"}, {4604, "invalid CSV record"}}
+	if out.Imported != 2 || out.Duplicates != 2299 || !slices.Equal(out.Errors, want) {
+		t.Fatalf("unexpected partial upload result: %+v", out)
+	}
+}
+
 func TestContactImportCSVRejectsInvalidBatch(t *testing.T) {
 	_, client, _ := newAdminPaginationTest(t)
 	const path = "/api/me/contacts"

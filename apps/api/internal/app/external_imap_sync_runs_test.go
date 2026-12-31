@@ -1,11 +1,85 @@
 package app
 
 import (
+	"context"
+	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
+	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 )
+
+func TestTrimExternalIMAPError(t *testing.T) {
+	const prefix = "远程目录读取失败："
+	for _, tc := range []struct{ name, input, want string }{
+		{"whitespace", " \n\t\u3000", ""},
+		{"short", " \t" + prefix + "\n", prefix},
+		{"exact length", strings.Repeat("a", 497) + "错", strings.Repeat("a", 497) + "错"},
+		{"complete at boundary", strings.Repeat("a", 497) + "错误", strings.Repeat("a", 497) + "错"},
+		{"partial at boundary", strings.Repeat("a", 498) + "错误", strings.Repeat("a", 498)},
+		{"partial four byte rune", strings.Repeat("a", 497) + "📬", strings.Repeat("a", 497)},
+		{"invalid input", "远程\xff返回\x00错误", "远程返回错误"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := trimExternalIMAPError(tc.input); got != tc.want || len(got) > 500 || !utf8.ValidString(got) {
+				t.Errorf("trimExternalIMAPError length=%d valid UTF-8=%t, want length=%d and valid text", len(got), utf8.ValidString(got), len(tc.want))
+			}
+		})
+	}
+}
+
+func TestExternalIMAPSyncPersistsLongErrorPostgres(t *testing.T) {
+	a := labelFixture(t, databaseDriverPostgres)
+	a.log = slog.Default()
+	input := errors.New(strings.Repeat("无法读取目录", 30))
+	want := input.Error()[:498]
+	for i, scope := range []string{"account", "folder"} {
+		t.Run(scope, func(t *testing.T) {
+			started := time.Date(2026, 12, 30, 0, i, 0, 0, time.UTC)
+			finished := started.Add(time.Second)
+			a.setNow(func() time.Time { return started })
+			account := insertExternalIMAPPendingTestAccount(t, a, "ximap_"+scope, "u", "a")
+			a.externalIMAP = &externalIMAPWorkerTestFactory{client: &externalIMAPWorkerTestClient{
+				listFolders: func(context.Context) ([]externalIMAPRemoteFolder, error) {
+					a.setNow(func() time.Time { return finished })
+					return nil, input
+				},
+			}}
+			ctx := t.Context()
+			var run ExternalIMAPSyncRun
+			var err error
+			if scope == "folder" {
+				run, err = a.syncExternalIMAPAccountFolder(ctx, account.ID, "INBOX")
+			} else {
+				run, err = a.syncExternalIMAPAccount(ctx, account.ID)
+			}
+			if !errors.Is(err, input) || run.ID == "" {
+				t.Fatalf("sync returned run ID %q and error %v, want original IMAP failure", run.ID, err)
+			}
+			if run.Error != want {
+				t.Errorf("returned error summary length=%d valid UTF-8=%t, want %d and valid text", len(run.Error), utf8.ValidString(run.Error), len(want))
+			}
+			stored, _, err := scanExternalIMAPSyncRun(a.db.QueryRowContext(ctx,
+				"SELECT id,account_id,folder,status,imported,skipped,failed,error,started_at,finished_at FROM external_imap_sync_runs WHERE id=?", run.ID))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if stored.Status != "failed" || stored.FinishedAt == nil || !stored.FinishedAt.Equal(finished) || stored.Error != want {
+				t.Errorf("stored sync status=%q finishedAt=%v error length=%d, want failed at %s with length %d", stored.Status, stored.FinishedAt, len(stored.Error), finished, len(want))
+			}
+			got, err := a.externalIMAPAccountByID(ctx, account.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got.LastStatus != "error" || got.LastSyncAt == nil || !got.LastSyncAt.Equal(finished) || got.LastError != want {
+				t.Errorf("stored account status=%q lastSyncAt=%v error length=%d, want error at %s with length %d", got.LastStatus, got.LastSyncAt, len(got.LastError), finished, len(want))
+			}
+		})
+	}
+}
 
 func TestExternalIMAPSyncRunsHistory(t *testing.T) {
 	a := newTelegramTestApp(t)

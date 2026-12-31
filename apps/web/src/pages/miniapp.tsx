@@ -16,7 +16,6 @@ import {
 import { useQueryClient } from "@tanstack/react-query"
 import { authSessionGeneration, startAuthSession, useAuthSession } from "@/lib/auth-session"
 import { createMiniAppSession, readTelegramInitData } from "@/lib/miniapp-session"
-import { useMinSpin } from "@/lib/use-min-spin"
 import {
   ArrowLeft,
   Inbox,
@@ -24,7 +23,7 @@ import {
   MailWarning,
   Paperclip,
   PencilLine,
-  RefreshCcw,
+  RotateCcw,
   Search,
   Send,
   Star,
@@ -47,6 +46,7 @@ import {
 } from "@/lib/compose-recipients"
 import { ApiError, errorMessage as safeErrorMessage } from "@/lib/ui-errors"
 import { uiText, useLanguage } from "@/lib/language"
+import { RefreshIcon } from "@/components/refresh-icon"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { Skeleton } from "@/components/ui/skeleton"
@@ -357,6 +357,15 @@ export function MiniAppPage() {
   return <MiniAppSession onReady={setMailGeneration} />
 }
 
+function RetryLabel() {
+  return (
+    <>
+      <RotateCcw aria-hidden="true" />
+      <span className="truncate">{uiText("重试")}</span>
+    </>
+  )
+}
+
 function MiniAppError({ error, retry }: { error: string; retry: () => void }) {
   return (
     <div className="flex min-h-dvh items-center justify-center bg-background px-4">
@@ -365,7 +374,7 @@ function MiniAppError({ error, retry }: { error: string; retry: () => void }) {
         role="alert"
         className="auth-card w-full min-w-0 max-w-sm rounded-lg border border-border/80 bg-card p-6 text-center"
       >
-        <span className="mx-auto grid size-12 place-items-center rounded-lg border border-destructive/25 bg-destructive/10 text-destructive dark:text-rose-300">
+        <span className="mx-auto grid size-12 place-items-center rounded-lg border border-destructive/25 bg-destructive/10 text-destructive">
           <MailWarning aria-hidden="true" className="size-6" />
         </span>
         <p className="mt-3 text-base font-semibold">{uiText("打不开邮箱")}</p>
@@ -373,7 +382,7 @@ function MiniAppError({ error, retry }: { error: string; retry: () => void }) {
           {error ? uiText(error) : uiText("没有找到可用的邮箱。")}
         </p>
         <Button type="button" className="mt-5 h-11 w-full" onClick={retry}>
-          {uiText("重试")}
+          <RetryLabel />
         </Button>
       </div>
     </div>
@@ -467,7 +476,7 @@ function MiniAppSearch({
               type="button"
               variant="ghost"
               size="icon"
-              className="absolute right-0 top-0 size-10 text-muted-foreground"
+              className="absolute right-0 top-0 size-10"
               aria-label={uiText("清除搜索")}
               onClick={clear}
             >
@@ -527,7 +536,6 @@ function MiniAppSession({ onReady }: { onReady: (generation: number) => void }) 
   const [listActivity, setListActivity] = useState<ListAction | null>("initial")
   const refreshing = listActivity === "refresh"
   const loadingMore = listActivity !== null && typeof listActivity === "object"
-  const refreshSpin = useMinSpin(refreshing)
   // 刷新列表时仍可写信。迟到的列表响应只能更新列表提示，不能覆盖发送结果。
   const [listError, setListError] = useState("")
   const [listStarError, setListStarError] = useState("")
@@ -1169,9 +1177,7 @@ function MiniAppSession({ onReady }: { onReady: (generation: number) => void }) 
                 onClick={() => void loadMessages(mailboxId, folder, "refresh")}
                 aria-label={uiText("刷新")}
               >
-                <RefreshCcw
-                  className={refreshSpin ? "size-3.5 motion-safe:animate-spin" : "size-3.5"}
-                />
+                <RefreshIcon active={refreshing} />
               </Button>
             </div>
           ) : null}
@@ -1200,12 +1206,11 @@ function MiniAppSession({ onReady }: { onReady: (generation: number) => void }) 
                   key={item}
                   type="button"
                   variant="ghost"
-                  size="sm"
                   aria-pressed={folder === item}
                   className={
                     folder === item
-                      ? "h-9 flex-1 border-brand/20 bg-card text-sm font-semibold text-brand-strong shadow-[var(--control-shadow)] hover:bg-card hover:text-brand-strong dark:bg-brand-soft dark:hover:bg-brand-soft"
-                      : "h-9 flex-1 text-sm text-muted-foreground hover:bg-card/60"
+                      ? "flex-1 border-brand/20 bg-card px-3 text-brand-strong shadow-[var(--control-shadow)] hover:bg-card hover:text-brand-strong"
+                      : "flex-1 px-3 text-muted-foreground"
                   }
                   onClick={() => setFolder(item)}
                 >
@@ -1228,18 +1233,23 @@ function MiniAppSession({ onReady }: { onReady: (generation: number) => void }) 
       {(view.kind === "list" || (accountId && !externalAccount)) && external.error && (
         <div
           role="alert"
-          className="mx-3 mt-2 flex items-center justify-between gap-2 rounded-lg border border-warning-border bg-warning-soft px-3 text-sm text-warning-strong"
+          className="mx-3 mt-2 flex shrink-0 flex-wrap items-center gap-2 rounded-lg border border-warning-border bg-warning-soft px-3 py-1.5 text-sm text-warning-strong"
         >
-          {uiText(external.error)}
-          <Button variant="ghost" size="sm" onClick={external.retry}>
-            {uiText("重试")}
+          <span className="min-w-0 flex-1 basis-32 wrap-anywhere">{uiText(external.error)}</span>
+          <Button
+            variant="outline"
+            size="lg"
+            className="ml-auto max-w-full shrink-0 px-3"
+            onClick={external.retry}
+          >
+            <RetryLabel />
           </Button>
         </div>
       )}
       {visibleError ? (
         <p
           role="alert"
-          className="mx-3 mt-2 shrink-0 rounded-lg border border-destructive/25 bg-destructive/5 px-3 py-2 text-sm leading-6 wrap-anywhere text-destructive dark:text-rose-300"
+          className="mx-3 mt-2 shrink-0 rounded-lg border border-destructive/25 bg-destructive/5 px-3 py-2 text-sm leading-6 wrap-anywhere text-destructive"
         >
           {uiText(visibleError)}
         </p>
@@ -1285,10 +1295,11 @@ function MiniAppSession({ onReady }: { onReady: (generation: number) => void }) 
             <Button
               type="button"
               variant="outline"
+              size="lg"
               className="w-full"
               onClick={() => void loadMessages(mailboxId, folder)}
             >
-              {uiText("重试")}
+              <RetryLabel />
             </Button>
           ) : messages.length === 0 && !nextCursor ? (
             <div className="flex flex-col items-center rounded-lg border border-dashed border-border/70 bg-card/60 px-4 py-16 text-center">
@@ -1318,10 +1329,12 @@ function MiniAppSession({ onReady }: { onReady: (generation: number) => void }) 
                 <Button
                   type="button"
                   variant="outline"
-                  className="mt-3"
+                  size="lg"
+                  className="mt-3 max-w-full px-4"
                   onClick={() => setFilter("all")}
                 >
-                  {uiText("清除筛选")}
+                  <X aria-hidden="true" />
+                  <span className="truncate">{uiText("清除筛选")}</span>
                 </Button>
               )}
             </div>
@@ -1342,18 +1355,28 @@ function MiniAppSession({ onReady }: { onReady: (generation: number) => void }) 
         {view.kind === "list" && nextCursor ? (
           <div className="mt-3 space-y-2 text-center">
             {moreError ? (
-              <p role="alert" className="text-sm text-destructive dark:text-rose-300">
+              <p role="alert" className="text-sm wrap-anywhere text-destructive">
                 {uiText(moreError)}
               </p>
             ) : null}
             <Button
               type="button"
               variant="outline"
-              className="h-10 w-full"
+              size="lg"
+              className="w-full"
               disabled={listActivity !== null}
               onClick={() => void loadMessages(mailboxId, folder, { cursor: nextCursor })}
             >
-              {uiText(loadingMore ? "加载中…" : moreError ? "重试" : "加载更多")}
+              {loadingMore ? (
+                <>
+                  <LoaderCircle aria-hidden="true" className="motion-safe:animate-spin" />
+                  <span className="truncate">{uiText("加载中…")}</span>
+                </>
+              ) : moreError ? (
+                <RetryLabel />
+              ) : (
+                <span className="truncate">{uiText("加载更多")}</span>
+              )}
             </Button>
           </div>
         ) : null}
@@ -1380,7 +1403,7 @@ function MiniAppSession({ onReady }: { onReady: (generation: number) => void }) 
                     type="button"
                     variant="outline"
                     size="icon"
-                    className="size-10 shrink-0 text-muted-foreground mail-star-hover"
+                    className="size-10 text-icon-muted mail-star-hover"
                     disabled={starring.has(open.id) || !canOrganize}
                     onClick={() => void toggleStar(open)}
                     aria-label={uiText("星标")}
@@ -1494,7 +1517,7 @@ function MiniAppSession({ onReady }: { onReady: (generation: number) => void }) 
                 <p
                   role="status"
                   id="mini-recipient-problem"
-                  className="text-sm leading-6 text-destructive dark:text-rose-300"
+                  className="text-sm leading-6 text-destructive"
                 >
                   {recipients.problem}
                 </p>
@@ -1561,7 +1584,7 @@ function MiniAppSession({ onReady }: { onReady: (generation: number) => void }) 
         <div className="shrink-0 border-t border-border/60 bg-background/95 px-3 pt-2.5 pb-[calc(0.75rem+max(env(safe-area-inset-bottom),var(--tg-safe-area-inset-bottom,0px)))] backdrop-blur">
           <Button
             type="button"
-            className="h-11 w-full gap-2 bg-brand-strong text-base font-semibold text-background hover:bg-brand-strong/90 active:bg-brand-strong/90"
+            className="h-auto min-h-11 w-full wrap-anywhere whitespace-normal text-base"
             onClick={() => startCompose()}
           >
             <PencilLine className="size-4" /> {uiText("写信")}
@@ -1573,7 +1596,7 @@ function MiniAppSession({ onReady }: { onReady: (generation: number) => void }) 
         <div className="shrink-0 border-t border-border/60 bg-background/95 px-3 pt-2.5 pb-[calc(0.75rem+max(env(safe-area-inset-bottom),var(--tg-safe-area-inset-bottom,0px)))] backdrop-blur">
           <Button
             type="button"
-            className="h-11 w-full gap-2 bg-brand-strong text-base font-semibold text-background hover:bg-brand-strong/90 active:bg-brand-strong/90 disabled:border-border disabled:bg-muted disabled:text-muted-foreground disabled:opacity-100 disabled:shadow-none"
+            className="h-auto min-h-11 w-full wrap-anywhere whitespace-normal text-base"
             disabled={sending || confirmDiscard || !recipients.ready || !draftMailbox}
             onClick={() => void sendDraft()}
           >

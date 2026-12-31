@@ -9,6 +9,8 @@ import (
 	"net/http/httptest"
 	"net/textproto"
 	"net/url"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -32,7 +34,9 @@ func TestDecodeMIMEHeaderCharsets(t *testing.T) {
 		enc  encoding.Encoding
 	}{
 		{"utf-8", encoding.Nop},
+		{"utf-8*zh-Hans", encoding.Nop},
 		{"gb2312", simplifiedchinese.GBK},
+		{"gb2312*zh-CN", simplifiedchinese.GBK},
 		{"GB2312", simplifiedchinese.GBK},
 		{"euc-cn", simplifiedchinese.GBK},
 		{"csGB2312", simplifiedchinese.GBK},
@@ -65,9 +69,11 @@ func TestDecodeMIMEHeaderWordSizes(t *testing.T) {
 	for _, size := range []int{8, 1023, 1024, 1025, 8193} {
 		prefix := strings.Repeat("a", size-8)
 		data := prefix + "\xb2\xe2\xca\xd4\xd6\xf7\xcc\xe2"
-		word := "=?gb2312?B?" + base64.StdEncoding.EncodeToString([]byte(data)) + "?="
-		if got := decodeMIMEHeader(word + "\r\n\t=?utf-8?Q?_end?="); got != prefix+"测试主题 end" {
-			t.Errorf("word size=%d: unexpected decoded value (length=%d)", size, len(got))
+		for _, charset := range []string{"gb2312", "gb2312*zh"} {
+			word := "=?" + charset + "?B?" + base64.StdEncoding.EncodeToString([]byte(data)) + "?="
+			if got := decodeMIMEHeader(word + "\r\n\t=?utf-8?Q?_end?="); got != prefix+"测试主题 end" {
+				t.Errorf("charset=%s word size=%d: unexpected decoded value (length=%d)", charset, size, len(got))
+			}
 		}
 	}
 }
@@ -89,6 +95,7 @@ func TestDecodeMIMEHeaderPreservesUndecodableInput(t *testing.T) {
 	for _, value := range []string{
 		"", "Plain ASCII", "普通主题", "Re: 普通主题",
 		"=?unknown-charset?B?suLK1Nb3zOI=?=",
+		"=?UTF-8*fr?Q?Caf=C3=A9?= =?unknown-charset*zh?B?suLK1Nb3zOI=?=",
 		"=?gb2312?B?%%%?=",
 		"=?gb2312?Q?=ZZ?=",
 		"=?gb2312?B?unfinished",
@@ -96,6 +103,38 @@ func TestDecodeMIMEHeaderPreservesUndecodableInput(t *testing.T) {
 		if got := decodeMIMEHeader(value); got != value {
 			t.Errorf("decodeMIMEHeader(%q) = %q, want unchanged input", value, got)
 		}
+	}
+}
+
+func TestMaildirLanguageTaggedSubject(t *testing.T) {
+	a, mb, dir := prepareIncrementalMaildirTest(t)
+	stopTestWorkers(a)
+	const want = "Café"
+	raw := "From: sender@example.test\r\nTo: " + mb.Address + "\r\n" +
+		"Message-ID: <lang@example.test>\r\nSubject: =?UTF-8*fr?Q?Caf=C3=A9?=\r\n\r\nBody"
+	if err := os.WriteFile(filepath.Join(dir, "lang.eml"), []byte(raw), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if counts, err := a.syncMaildirOnceDetailed(t.Context()); err != nil || counts.Imported != 1 || counts.FileErrors != 0 {
+		t.Fatalf("import: %+v err=%v", counts, err)
+	}
+	client := audit118Client(t, a)
+	path := "/api/mail/messages?mailboxId=" + mb.ID + "&folder=INBOX"
+	page := getMailMessagePage(t, client, path)
+	if len(page.Items) != 1 {
+		t.Fatalf("inbox size = %d, want 1", len(page.Items))
+	}
+	item := page.Items[0]
+	if item.Subject != want {
+		t.Errorf("list subject = %q, want %q", item.Subject, want)
+	}
+	var detail MailMessage
+	if code := client.do("GET", "/api/mail/messages/"+item.ID+"?markRead=0", nil, &detail); code != http.StatusOK || detail.Subject != want {
+		t.Errorf("detail status=%d subject=%q, want 200 %q", code, detail.Subject, want)
+	}
+	filtered := getMailMessagePage(t, client, path+"&subject="+url.QueryEscape(want))
+	if len(filtered.Items) != 1 || filtered.Items[0].ID != item.ID {
+		t.Errorf("subject filter returned %d messages, want the imported message", len(filtered.Items))
 	}
 }
 

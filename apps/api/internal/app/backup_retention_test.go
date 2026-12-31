@@ -2,11 +2,13 @@ package app
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -100,6 +102,122 @@ func retentionHistoryFixture(t testing.TB, a *App, entry catalog.Entry, records 
 		t.Fatal(err)
 	}
 	return stored
+}
+
+func TestBackupRetentionOlderArtifactUploadedLater(t *testing.T) {
+	a := newTestApp(t)
+	stopTestWorkers(a)
+	ctx := t.Context()
+	first, records, data := backupJobFixture(t, a)
+	key, err := a.backupMasterKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer clear(key)
+	publish := func(name string) catalog.Entry {
+		t.Helper()
+		path := filepath.Join(t.TempDir(), name+".age")
+		body := append(data, name...)
+		if err := os.WriteFile(path, body, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		entry, err := catalog.Publish(ctx, a.config().BackupArtifactDir, path, fmt.Sprintf("%x", sha256.Sum256(body)), key, backupMaxBytes)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return entry
+	}
+	second := publish("second")
+	one, two := records[0].Config.ID, records[1].Config.ID
+	client := backupLoggedInAdmin(t, a)
+	for i, id := range []string{one, two} {
+		req := backupRetentionRequest{Revision: backupList(t, client).Revision, KeepLast: i + 1, Confirm: true}
+		if err := a.saveBackupRetention(ctx, id, req); err != nil {
+			t.Fatal(err)
+		}
+	}
+	a.backupVerifyRemote = func(context.Context, storage.Destination, string, string, int64, storage.Credentials) error {
+		return nil
+	}
+	deleted := map[string][]string{}
+	a.backupDeleteRemote = func(ctx context.Context, d storage.Destination, object, _ string, _ int64, _ storage.Credentials, guard func(context.Context) error) error {
+		if err := guard(ctx); err != nil {
+			return err
+		}
+		deleted[d.ID] = append(deleted[d.ID], object)
+		return nil
+	}
+	upload := func(entry catalog.Entry, ids ...string) backupJob {
+		t.Helper()
+		job, err := a.enqueueBackupUpload(ctx, "actor", "upload-"+entry.ID, entry.ID, ids)
+		if err != nil {
+			t.Fatal(err)
+		}
+		lease, err := a.claimBackupUpload(ctx)
+		if err != nil || lease == nil || lease.ID != job.ID {
+			t.Fatal("claim", err)
+		}
+		a.backupUploadFile = func(_ context.Context, _ *os.File, _ string, cfg storage.Config, _ storage.Options, _ func(string) (storage.Credentials, error)) (storage.Report, error) {
+			now := a.now().UTC()
+			var report storage.Report
+			for _, d := range cfg.Destinations {
+				report.Destinations = append(report.Destinations, storage.Result{DestinationID: d.ID, State: "succeeded", ObjectKey: entry.ID + ".age", CompletedAt: &now, RecoveryIndexState: "succeeded"})
+			}
+			return report, nil
+		}
+		a.runBackupUpload(ctx, *lease)
+		stored, _, err := a.backupReadJob(ctx, job.ID)
+		if err != nil || stored.Status != "succeeded" || len(stored.Retention) != len(ids) {
+			t.Fatalf("upload status=%s retention=%v err=%v", stored.Status, stored.Retention, err)
+		}
+		for _, result := range stored.Retention {
+			if result.ErrorCode != "" {
+				t.Fatal(result.ErrorCode)
+			}
+		}
+		return stored
+	}
+	upload(second, one, two)
+	late := upload(first, one, two)
+	if len(deleted) != 0 {
+		t.Errorf("uploading the older artifact deleted newer copies: %v", deleted)
+	}
+	var preview struct {
+		Items []struct {
+			JobID       string
+			CompletedAt time.Time
+		}
+	}
+	path := "/api/admin/backups/destinations/" + two + "/retention/preview"
+	req := backupRetentionRequest{Revision: backupList(t, client).Revision, KeepLast: 2}
+	if code := client.do(http.MethodPost, path, req, &preview); code != http.StatusOK || len(preview.Items) != 1 || preview.Items[0].JobID != late.ID || !preview.Items[0].CompletedAt.Equal(*late.Results[0].CompletedAt) {
+		t.Errorf("preview status %d, expected the late upload and its receipt time, got %+v", code, preview.Items)
+	}
+	upload(publish("third"), two)
+	if len(deleted[two]) != 1 || deleted[two][0] != first.ID+".age" {
+		t.Errorf("next backup should prune only the oldest artifact, deleted=%v", deleted[two])
+	}
+}
+
+func TestBackupRetentionPublicationBoundaries(t *testing.T) {
+	published := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	completed := published.Add(time.Hour)
+	current := catalog.Entry{ID: "current", PublishedAt: published}
+	result := storage.Result{ObjectKey: "new.age", CompletedAt: &completed}
+	previous := completed.Add(-time.Minute)
+	items := []backupRetentionCandidate{
+		{Object: "unknown.age", ArtifactID: "missing", CompletedAt: previous},
+		{Object: "tie.age", ArtifactID: "other", PublishedAt: published, CompletedAt: previous},
+		{Object: "repeat.age", ArtifactID: current.ID, PublishedAt: published, CompletedAt: previous},
+		{Object: "concurrent.age", ArtifactID: "older", PublishedAt: published.Add(-time.Hour), CompletedAt: completed},
+	}
+	if candidates, _ := planBackupRetention(items, 1, current, result); len(candidates) != 1 || candidates[0].Object != "repeat.age" {
+		t.Fatalf("only the earlier copy of this artifact is eligible, got %v", candidates)
+	}
+	current.PublishedAt = time.Time{}
+	if candidates, _ := planBackupRetention(items, 1, current, result); len(candidates) != 0 {
+		t.Fatal("pruned without a current publication time")
+	}
 }
 
 func TestBackupRetentionHistoricalRecoveryIndex(t *testing.T) {

@@ -688,12 +688,13 @@ func (a *App) handleOpenAPIMailboxMessages(w http.ResponseWriter, r *http.Reques
 		}
 		item, err := scanMessageSummary(rows)
 		if err != nil {
+			rows.Close()
 			respondError(w, http.StatusInternalServerError, "failed to scan messages")
 			return
 		}
 		items = append(items, item)
 	}
-	if err := rows.Err(); err != nil {
+	if err := errors.Join(rows.Err(), rows.Close()); err != nil {
 		respondError(w, http.StatusInternalServerError, "failed to load messages")
 		return
 	}

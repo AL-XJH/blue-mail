@@ -456,7 +456,9 @@ func postgresFreshSchema() []string {
 			created_at VARCHAR(35) NOT NULL,
 			updated_at VARCHAR(35) NOT NULL,
 			sent_at VARCHAR(35),
-			` + scheduledBatchColumn + `
+			` + scheduledBatchColumn + `,
+			` + scheduledBatchRevokedColumn + `,
+			` + scheduledMailboxRetriesColumn + `
 		)`,
 		`CREATE INDEX ` + scheduledBatchIndex + ` ON scheduled_sends(batch_id)`,
 		`CREATE INDEX idx_scheduled_sends_due ON scheduled_sends(status,send_at)`,

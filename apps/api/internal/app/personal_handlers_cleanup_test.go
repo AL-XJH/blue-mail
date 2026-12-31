@@ -2,6 +2,7 @@ package app
 
 import (
 	"os"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -185,6 +186,80 @@ func TestProfileCleanupArchiveKeepsMailMarkedUnreadWhileWaiting(t *testing.T) {
 				if _, err := os.Stat(unread.RawPath); err != nil {
 					t.Errorf("unread file missing from inbox: %v", err)
 				}
+			}
+		})
+	}
+}
+
+func TestProfileCleanupArchiveKeepsMailMovedBackToInbox(t *testing.T) {
+	for _, storage := range []string{"database", "maildir"} {
+		t.Run(storage, func(t *testing.T) {
+			a := newTestApp(t)
+			stopTestWorkers(a)
+			_, box := defaultAdminUserAndMailbox(t, a)
+			if storage == "maildir" {
+				a.updateConfig(func(c *Config) { c.MaildirRoot = t.TempDir() })
+			}
+			ctx := t.Context()
+			first, _, inbox := insertInboxMessage(t, a, ctx, box.ID, "<first@example.test>", true)
+			second, _, _ := insertInboxMessage(t, a, ctx, box.ID, "<second@example.test>", true)
+			third, _, _ := insertInboxMessage(t, a, ctx, box.ID, "<third@example.test>", true)
+			// The batch visits IDs in order. Hold the first lock so the later
+			// messages can change after selection and before the batch moves them.
+			ids := []string{first, second, third}
+			slices.Sort(ids)
+			blocked, restored, starred := ids[0], ids[1], ids[2]
+			archive, err := a.ensureFolder(ctx, box.ID, "Archive")
+			if err != nil {
+				t.Fatal(err)
+			}
+			unlock := sync.OnceFunc(a.lockMaildirMessage(blocked))
+			defer unlock()
+			finished := make(chan struct{})
+			var moved int64
+			var archiveErr error
+			go func() {
+				defer close(finished)
+				moved, archiveErr = a.archiveReadInbox(ctx, box.ID)
+			}()
+			t.Cleanup(func() { <-finished })
+			waitForMaildirLockWaiters(t, a, blocked, 1)
+
+			before, err := a.maildirMessageState(ctx, restored)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, target := range []string{archive, inbox} {
+				if err := a.moveMessageMaildir(ctx, restored, target); err != nil {
+					t.Fatal(err)
+				}
+			}
+			back, err := a.maildirMessageState(ctx, restored)
+			if err != nil || back.FolderID != inbox || !back.IsRead || back.IMAPUID == before.IMAPUID {
+				t.Fatalf("restored state: %+v, original UID=%d, err=%v", back, before.IMAPUID, err)
+			}
+			star := true
+			if err := a.updateMessageMaildirFlags(ctx, starred, nil, &star); err != nil {
+				t.Fatal(err)
+			}
+			unlock()
+			<-finished
+			if archiveErr != nil || moved != 2 {
+				t.Errorf("archive moved=%d err=%v, want 2 and no error", moved, archiveErr)
+			}
+			if got, err := a.maildirMessageState(ctx, restored); err != nil || got != back {
+				t.Errorf("archive changed restored mail: before=%+v after=%+v err=%v", back, got, err)
+			}
+			if storage == "maildir" {
+				if _, err := os.Stat(back.RawPath); err != nil {
+					t.Errorf("restored file missing from inbox: %v", err)
+				}
+			}
+			if got := messageFolderID(t, a, blocked); got != archive {
+				t.Errorf("unchanged message folder=%s, want archive", got)
+			}
+			if got, err := a.maildirMessageState(ctx, starred); err != nil || got.FolderID != archive || !got.IsStarred {
+				t.Errorf("starred message after archive: %+v err=%v", got, err)
 			}
 		})
 	}

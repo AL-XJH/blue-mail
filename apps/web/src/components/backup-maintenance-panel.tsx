@@ -1,6 +1,6 @@
 import * as React from "react"
 import { useQuery, useQueryClient } from "@tanstack/react-query"
-import { LoaderCircle, TriangleAlert } from "lucide-react"
+import { Check, LoaderCircle, TriangleAlert } from "lucide-react"
 import { backupApi } from "@/lib/backup-api"
 import type { BackupMaintenanceStatus, BackupUploadJob } from "@/lib/api-types"
 import { formatDateTime } from "@/lib/utils"
@@ -211,7 +211,7 @@ export function BackupMaintenanceProgress({
                   aria-hidden="true"
                   className={`flex size-5 shrink-0 items-center justify-center rounded-full border text-xs ${complete || current ? "border-foreground bg-foreground text-background" : "text-muted-foreground"}`}
                 >
-                  {complete ? "✓" : index + 1}
+                  {complete ? <Check className="size-3.5" /> : index + 1}
                 </span>
                 <span className={current ? "font-medium" : complete ? "" : "text-muted-foreground"}>
                   {uiText(label)}
@@ -626,7 +626,7 @@ export function BackupMaintenancePanel({
               </div>
               <div
                 role="note"
-                className="flex items-start gap-2.5 rounded-md border border-amber-200 bg-amber-50/80 p-3 text-sm text-amber-950 dark:border-amber-900/60 dark:bg-amber-950/40 dark:text-amber-100"
+                className="flex items-start gap-2.5 rounded-md border border-warning-border bg-warning-soft p-3 text-sm text-warning-strong"
               >
                 <TriangleAlert className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
                 <span>

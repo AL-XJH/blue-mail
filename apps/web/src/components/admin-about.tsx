@@ -67,14 +67,14 @@ export default function AboutProjectCard() {
         <AboutRow label={uiText("版本")}>
           {projectTag ? (
             <div className="flex flex-wrap items-center gap-2">
-              <Button type="button" variant="outline" className="justify-start font-normal" asChild>
+              <Button variant="outline" className="max-w-full" asChild>
                 <a href={projectReleaseUrl} target="_blank" rel="noreferrer">
-                  <GitBranch className="h-4 w-4 text-primary" />
-                  {projectTag}
+                  <GitBranch />
+                  <span className="truncate">{projectTag}</span>
                 </a>
               </Button>
               {updateAvailable && latestRelease.data && (
-                <Button type="button" variant="default" className="font-normal" asChild>
+                <Button className="max-w-full" asChild>
                   <a
                     href={
                       safeExternalRedirectUrl(latestRelease.data.html_url, ["github.com"]) ??
@@ -83,8 +83,10 @@ export default function AboutProjectCard() {
                     target="_blank"
                     rel="noreferrer"
                   >
-                    <ExternalLink className="h-4 w-4" />
-                    {uiText("新版本 {0}", [latestRelease.data.tag_name])}
+                    <ExternalLink />
+                    <span className="truncate">
+                      {uiText("新版本 {0}", [latestRelease.data.tag_name])}
+                    </span>
                   </a>
                 </Button>
               )}
@@ -93,60 +95,62 @@ export default function AboutProjectCard() {
               )}
             </div>
           ) : (
-            <Button type="button" variant="outline" className="justify-start font-normal" disabled>
-              <GitBranch className="h-4 w-4 text-muted-foreground" />
+            <Button type="button" variant="outline" disabled>
+              <GitBranch />
               {uiText("未发布版本")}
             </Button>
           )}
         </AboutRow>
         <AboutRow label={uiText("字体")}>
-          <a
-            className="text-brand-strong underline underline-offset-4"
-            href="/fonts/misans/LICENSE"
-            download="MiSans-LICENSE.txt"
+          <Button
+            asChild
+            variant="link"
+            className="h-auto max-w-full justify-start p-0 text-left wrap-anywhere whitespace-normal underline"
           >
-            {uiText("使用了 MiSans 字体")} · {uiText("下载许可")}
-          </a>
+            <a href="/fonts/misans/LICENSE" download="MiSans-LICENSE.txt">
+              {uiText("使用了 MiSans 字体")} · {uiText("下载许可")}
+            </a>
+          </Button>
         </AboutRow>
         <AboutRow label={uiText("交流")}>
           <div className="flex flex-wrap gap-3">
-            <Button type="button" variant="outline" className="justify-start font-normal" asChild>
+            <Button variant="outline" className="max-w-full" asChild>
               <a href={projectRepositoryUrl} target="_blank" rel="noreferrer">
-                <GitBranch className="h-4 w-4" />
+                <GitBranch />
                 GitHub
               </a>
             </Button>
-            <Button type="button" variant="outline" className="justify-start font-normal" asChild>
+            <Button variant="outline" className="max-w-full" asChild>
               <a href={`${projectRepositoryUrl}/issues`} target="_blank" rel="noreferrer">
-                <Bug className="h-4 w-4 text-muted-foreground" />
+                <Bug />
                 {uiText("问题反馈")}
               </a>
             </Button>
           </div>
         </AboutRow>
         <AboutRow label={uiText("支持")}>
-          <Button type="button" variant="outline" className="justify-start font-normal" asChild>
+          <Button variant="outline" className="max-w-full" asChild>
             <a href={projectRepositoryUrl} target="_blank" rel="noreferrer">
-              <Star className="h-4 w-4 mail-star-color" />
+              <Star />
               {uiText("给项目点 Star")}
             </a>
           </Button>
         </AboutRow>
         <AboutRow label={uiText("帮助")}>
           <div className="flex flex-wrap gap-3">
-            <Button type="button" variant="outline" className="justify-start font-normal" asChild>
+            <Button variant="outline" className="max-w-full" asChild>
               <a href={`${projectRepositoryUrl}#readme`} target="_blank" rel="noreferrer">
-                <BookOpen className="h-4 w-4 text-primary" />
+                <BookOpen />
                 {uiText("项目文档")}
               </a>
             </Button>
-            <Button type="button" variant="outline" className="justify-start font-normal" asChild>
+            <Button variant="outline" className="max-w-full" asChild>
               <a
                 href={`${projectRepositoryUrl}/blob/main/LICENSE`}
                 target="_blank"
                 rel="noreferrer"
               >
-                <Scale className="h-4 w-4 text-success-strong dark:text-success" />
+                <Scale />
                 {uiText("开源协议")}
               </a>
             </Button>

@@ -1,6 +1,6 @@
 import * as React from "react"
 import { useQuery, useQueryClient } from "@tanstack/react-query"
-import { Clock3, Download, Plus, RefreshCcw, Trash2, Upload } from "lucide-react"
+import { Clock3, Download, Plus, Trash2, Upload } from "lucide-react"
 import { backupApi } from "@/lib/backup-api"
 import type { BackupDestination, BackupUploadJob } from "@/lib/api-types"
 import {
@@ -14,11 +14,11 @@ import { ApiError, errorMessage } from "@/lib/ui-errors"
 import { authSessionGeneration } from "@/lib/auth-session"
 import { refreshAfterWrite } from "@/lib/query-cache"
 import { savedAttempt } from "@/lib/backup-maintenance-attempt"
-import { cn, formatBytes, formatDateTime } from "@/lib/utils"
-import { useMinSpin } from "@/lib/use-min-spin"
+import { formatBytes, formatDateTime } from "@/lib/utils"
 import { Empty, ListSkeleton } from "@/components/admin-fields"
 import { StatusBadge, type StatusTone } from "@/components/status-badge"
 import { ConfirmDialog } from "@/components/confirm-dialog"
+import { RefreshIcon } from "@/components/refresh-icon"
 import { Button } from "@/components/ui/button"
 import { Checkbox } from "@/components/ui/checkbox"
 import {
@@ -294,9 +294,9 @@ const BackupJobRow = React.memo(function BackupJobRow({
       </Button>
       {canDelete && (
         <Button
-          variant="ghost"
+          variant="destructive"
           size="icon"
-          className="size-8 shrink-0 text-muted-foreground hover:bg-destructive/10 hover:text-destructive"
+          className="size-8"
           aria-label={uiText("删除备份任务 {0}", [job.id])}
           title={uiText("删除备份")}
           disabled={deletePending}
@@ -316,14 +316,16 @@ export const BackupUploadPanel = React.memo(function BackupUploadPanel({
   revision,
   preferredId,
   canUpload,
-  inspectedJob,
+  jobToOpen = null,
+  onJobOpened,
 }: {
   userId: string
   destinations: BackupDestination[]
   revision: string
   preferredId?: string
   canUpload: boolean
-  inspectedJob?: BackupUploadJob | null
+  jobToOpen?: BackupUploadJob | null
+  onJobOpened?: (job: BackupUploadJob) => void
 }) {
   useLanguage()
   const client = useQueryClient()
@@ -337,6 +339,7 @@ export const BackupUploadPanel = React.memo(function BackupUploadPanel({
   const cursor = pageCursors[pageCursors.length - 1]
   const pageIndex = pageCursors.length - 1
   const [detailId, setDetailId] = React.useState("")
+  const handledJob = React.useRef<BackupUploadJob | null>(null)
   const jobsKey = ["admin", "backup-jobs", userId, cursor]
   const jobs = useQuery({
     queryKey: jobsKey,
@@ -360,8 +363,8 @@ export const BackupUploadPanel = React.memo(function BackupUploadPanel({
   const showJob = React.useCallback(
     (job: BackupUploadJob) => {
       const detailKey = ["admin", "backup-job", userId, job.id]
-      void client.cancelQueries({ queryKey: detailKey, exact: true })
-      client.setQueryData(detailKey, job)
+      // 创建回执只用于填充空缓存，保留已有进度和正在进行的查询。
+      if (!client.getQueryData<BackupUploadJob>(detailKey)) client.setQueryData(detailKey, job)
       setDetailId(job.id)
       setPageCursors([""])
       // 新任务回到首页。所有旧游标都失效，但切换前仍在观察的历史页无需重读。
@@ -373,10 +376,13 @@ export const BackupUploadPanel = React.memo(function BackupUploadPanel({
     [client, userId]
   )
   React.useEffect(() => {
-    if (!inspectedJob) return
-    void showJob(inspectedJob)
+    if (handledJob.current === jobToOpen) return
+    handledJob.current = jobToOpen
+    if (!jobToOpen) return
+    onJobOpened?.(jobToOpen)
+    void showJob(jobToOpen)
     void client.invalidateQueries({ queryKey: ["admin", "backup-destinations", userId] })
-  }, [client, inspectedJob, showJob, userId])
+  }, [client, jobToOpen, onJobOpened, showJob, userId])
   const detail = useQuery({
     queryKey: ["admin", "backup-job", userId, detailId],
     queryFn: ({ signal }) => backupApi.backupUploadJob(detailId, signal),
@@ -385,7 +391,6 @@ export const BackupUploadPanel = React.memo(function BackupUploadPanel({
     refetchInterval: (q) => (active(q.state.data) ? 2000 : false),
   })
   const jobsRefreshing = jobs.isFetching || capabilities.isFetching
-  const jobsSpin = useMinSpin(jobsRefreshing)
   // 父组件按用户 ID 挂载。即使当前页没有恢复任务，也要继续跟踪刷新前发出的请求。
   const [initialAttempt] = React.useState(() => savedAttempt(userId))
   const [maintenanceSource, setMaintenanceSource] = React.useState<BackupUploadJob>()
@@ -674,6 +679,7 @@ export const BackupUploadPanel = React.memo(function BackupUploadPanel({
         </div>
         <div className="flex flex-wrap items-center gap-2">
           <Button
+            className="size-8"
             variant="ghost"
             size="icon"
             aria-label={uiText("刷新上传任务")}
@@ -684,26 +690,28 @@ export const BackupUploadPanel = React.memo(function BackupUploadPanel({
               void capabilities.refetch()
             }}
           >
-            <RefreshCcw className={cn("h-4 w-4", jobsSpin && "motion-safe:animate-spin")} />
+            <RefreshIcon active={jobsRefreshing} />
           </Button>
           <Button
             size="sm"
+            className="min-w-0 max-w-full"
             variant="outline"
             onClick={() => openUpload("upload")}
             disabled={!canUpload || pending || !destinations.some(backupDestinationReady)}
           >
-            <Upload className="h-4 w-4" />
-            {uiText("上传归档")}
+            <Upload aria-hidden="true" />
+            <span className="truncate">{uiText("上传归档")}</span>
           </Button>
           <Button
             size="sm"
+            className="min-w-0 max-w-full"
             onClick={() => openUpload("snapshot")}
             disabled={
               !canUpload || pending || !snapshotReady || !destinations.some(backupDestinationReady)
             }
           >
-            <Plus className="h-4 w-4" />
-            {uiText("新建备份")}
+            <Plus aria-hidden="true" />
+            <span className="truncate">{uiText("新建备份")}</span>
           </Button>
         </div>
       </header>
@@ -752,19 +760,21 @@ export const BackupUploadPanel = React.memo(function BackupUploadPanel({
           />
         ))}
         {(pageIndex > 0 || jobs.data?.nextCursor) && (
-          <div className="flex flex-wrap items-center gap-2">
+          <div className="@container flex flex-wrap items-center gap-2">
             <Button
               variant="outline"
+              size="sm"
               disabled={pageIndex === 0 || jobs.isFetching}
               onClick={() => setPageCursors((prev) => prev.slice(0, -1))}
             >
               {uiText("上一页")}
             </Button>
-            <span className="px-1 text-sm tabular-nums text-muted-foreground">
+            <span className="min-w-0 text-xs wrap-anywhere tabular-nums text-muted-foreground @max-[14rem]:order-first @max-[14rem]:w-full">
               {uiText("第 {0} 页", [pageIndex + 1])}
             </span>
             <Button
               variant="outline"
+              size="sm"
               disabled={!jobs.data?.nextCursor || jobs.isFetching}
               onClick={() => setPageCursors((prev) => [...prev, jobs.data?.nextCursor || ""])}
             >

@@ -12,7 +12,8 @@ export type AddressListRequest = {
 
 export function useAddressList<T extends MailboxType | Alias | Domain>(
   items: T[],
-  domainNames?: Map<string, string>
+  domainNames?: Map<string, string>,
+  request?: AddressListRequest
 ) {
   const [keyword, setKeyword] = React.useState("")
   const [status, setStatus] = React.useState("all")
@@ -45,8 +46,13 @@ export function useAddressList<T extends MailboxType | Alias | Domain>(
     setKeyword(next)
     setPage(1)
   }, [])
+  const slice = paginateSlice(filtered, page)
+  // 末页消失时记住实际展示页，避免数据回升后跳回旧页。请求期间的占位数据不改页码。
+  if (page !== slice.page && !request?.isPending && !request?.isError && !request?.isFetching) {
+    setPage(slice.page)
+  }
   return {
-    slice: paginateSlice(filtered, page),
+    slice,
     setPage,
     filters: {
       onSearch,

@@ -846,17 +846,30 @@ func (a *App) completeLocalDelivery(ctx context.Context, id, token string, attem
  AND m.status='active' AND d.status='active' AND u.disabled=0`, id, token, target, owner, address).Scan(&messageID); err != nil {
 		return err
 	}
-	// #14：先前插入的行若已被删除，沿用旧 id 会让 Maildir 与库分叉、后续引用反复失败。
+	finishDelivery := func(tx *sql.Tx) error {
+		recipients := []string{address}
+		if err := a.finishLocalDelivery(ctx, tx, id, token, sourceID, msg.MessageID, recipients); err != nil {
+			return err
+		}
+		if err := tx.Commit(); err != nil {
+			return err
+		}
+		if a.config().DBDriver != databaseDriverSQLite {
+			a.recordLocalDeliveryEvent(ctx, id, sourceID, msg.MessageID, recipients, "delivered", "")
+		}
+		return nil
+	}
 	if messageID != "" {
 		var exists int
 		qerr := tx.QueryRowContext(ctx, "SELECT 1 FROM messages WHERE id=?", messageID).Scan(&exists)
 		if errors.Is(qerr, sql.ErrNoRows) {
-			messageID = ""
-		} else if qerr != nil {
+			// 副本和任务中的 ID 同事务提交。副本已被删除时只补交终态和回执，不能重新投递。
+			return finishDelivery(tx)
+		}
+		if qerr != nil {
 			return qerr
 		}
-	}
-	if messageID == "" {
+	} else {
 		// 正文和附件一次核算总配额，首条 INSERT 即写入完整大小和附件标志。
 		messageID, err = a.insertMessageWithDB(ctx, tx, msg, payload.Attachments)
 		if err != nil {
@@ -883,15 +896,8 @@ func (a *App) completeLocalDelivery(ctx context.Context, id, token string, attem
 		return err
 	}
 	defer finish.Rollback()
-	recipients := []string{address}
-	if err := a.finishLocalDelivery(ctx, finish, id, token, sourceID, msg.MessageID, recipients); err != nil {
+	if err := finishDelivery(finish); err != nil {
 		return err
-	}
-	if err := finish.Commit(); err != nil {
-		return err
-	}
-	if a.config().DBDriver != databaseDriverSQLite {
-		a.recordLocalDeliveryEvent(ctx, id, sourceID, msg.MessageID, recipients, "delivered", "")
 	}
 	a.applyInboundControls(ctx, messageID, target, msg.From, msg.Subject)
 	a.maybeReplyVacation(ctx, messageID, msg, address, owner)

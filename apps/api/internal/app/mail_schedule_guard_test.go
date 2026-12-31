@@ -181,8 +181,8 @@ func TestScheduledBatchCapSerializesConcurrentInsertions(t *testing.T) {
 		go func(i int) {
 			defer workers.Done()
 			start.Wait()
-			item := ScheduledSend{ID: fmt.Sprintf("sched_concurrent_%d", i), MailboxID: mailboxID, SendAt: a.now().UTC(), Status: "pending"}
-			inserted, capped, err := a.insertScheduledSend(ctx, userID, item, batchID, "{}", now, nil)
+			item := ScheduledSend{MailboxID: mailboxID, SendAt: a.now().UTC(), Status: "pending"}
+			inserted, capped, err := a.insertScheduledSend(ctx, userID, &item, scheduledSendPayload{BatchID: batchID, To: []string{fmt.Sprintf("r%d@example.test", i)}}, now, nil)
 			results <- outcome{inserted: inserted, capped: capped, err: err}
 		}(i)
 	}

@@ -19,6 +19,7 @@ import { removeCachedExternalAccount } from "@/lib/mail-message-cache"
 type MailboxSettingsProps = Omit<
   ComponentProps<typeof MailboxManagement>,
   | "externalPending"
+  | "externalTestingId"
   | "externalSyncingId"
   | "onCreateExternal"
   | "onUpdateExternal"
@@ -36,16 +37,18 @@ export default function MailboxSettings(props: MailboxSettingsProps) {
     retry: false,
     onMutate: authSessionGeneration,
   }
-  // 切走再返回时原来的 mutation observer 已卸载。按共享写入键恢复锁和同步进度，
+  // 切走再返回时原来的 mutation observer 已卸载。按共享写入键恢复锁和测试、同步进度，
   // 不订阅创建或修改账号时提交的凭据。
   const pendingAccounts = useMutationState({
     filters: { mutationKey: externalAccountWriteKey, status: "pending" },
-    select: (mutation) =>
-      mutation.options.mutationKey?.at(-1) === "sync" &&
-      typeof mutation.state.variables === "string"
-        ? mutation.state.variables
-        : "",
+    select: (mutation) => {
+      const action = mutation.options.mutationKey?.at(-1)
+      if (action !== "sync" && action !== "test") return null
+      const id = mutation.state.variables
+      return typeof id === "string" ? { action, id } : null
+    },
   })
+  const progress = pendingAccounts[0]
   const folderPending = useIsMutating({ mutationKey: externalFolderWriteKey }) > 0
   function canWriteExternal(account?: ExternalImapAccount) {
     if (qc.isMutating(externalWrites) || qc.isMutating({ mutationKey: externalFolderWriteKey }))
@@ -118,6 +121,7 @@ export default function MailboxSettings(props: MailboxSettingsProps) {
   })
   const testExternalImap = useMutation({
     ...externalWrites,
+    mutationKey: [...externalAccountWriteKey, "test"],
     mutationFn: api.testExternalImapAccount,
     // 测试会写入连接状态，成功时还会更新远端文件夹快照。
     onSettled: (result, error, id, generation) => {
@@ -154,7 +158,8 @@ export default function MailboxSettings(props: MailboxSettingsProps) {
     <MailboxManagement
       {...props}
       externalPending={pendingAccounts.length > 0 || folderPending}
-      externalSyncingId={pendingAccounts[0] || ""}
+      externalTestingId={progress?.action === "test" ? progress.id : ""}
+      externalSyncingId={progress?.action === "sync" ? progress.id : ""}
       onCreateExternal={async (payload) => {
         if (!canWriteExternal()) return false
         try {

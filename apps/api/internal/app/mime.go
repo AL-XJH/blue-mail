@@ -24,6 +24,7 @@ import (
 )
 
 const smtpSessionTimeout = 45 * time.Second
+const smtpQuitTimeout = time.Second
 
 // errDeliveryUnknown 表示「正文字节已经写完、但没读到服务器的最终响应」。
 // 这时邮件可能已经被接受，重试会造成重复投递，必须当成不可重试处理。
@@ -37,12 +38,16 @@ type idleConn struct {
 }
 
 func (c *idleConn) Read(p []byte) (int, error) {
-	_ = c.Conn.SetReadDeadline(time.Now().Add(c.d))
+	if c.d > 0 {
+		_ = c.Conn.SetReadDeadline(time.Now().Add(c.d))
+	}
 	return c.Conn.Read(p)
 }
 
 func (c *idleConn) Write(p []byte) (int, error) {
-	_ = c.Conn.SetWriteDeadline(time.Now().Add(c.d))
+	if c.d > 0 {
+		_ = c.Conn.SetWriteDeadline(time.Now().Add(c.d))
+	}
 	return c.Conn.Write(p)
 }
 
@@ -577,11 +582,18 @@ type smtpSendResult struct {
 	Deferred map[string]string
 }
 
+// Queue callbacks run synchronously around DATA. Once the relay accepts the
+// message, persist its result before waiting for any more network I/O.
+type smtpDataHooks struct {
+	beforeData func() error
+	onAccepted func(smtpSendResult)
+}
+
 func (a *App) sendSMTP(from string, recipients []string, mimeBytes []byte) (smtpSendResult, error) {
 	return sendSMTPWithConfig(*a.config(), from, recipients, mimeBytes, nil)
 }
 
-func sendSMTPWithConfig(cfg Config, from string, recipients []string, mimeBytes []byte, beforeData func() error) (smtpSendResult, error) {
+func sendSMTPWithConfig(cfg Config, from string, recipients []string, mimeBytes []byte, hooks *smtpDataHooks) (smtpSendResult, error) {
 	host, tlsConfig := smtpRelayConfig(cfg)
 	addr := net.JoinHostPort(host, cfg.SMTPPort)
 	var auth smtp.Auth
@@ -589,9 +601,9 @@ func sendSMTPWithConfig(cfg Config, from string, recipients []string, mimeBytes 
 		auth = smtp.PlainAuth("", cfg.SMTPUsername, cfg.SMTPPassword, host)
 	}
 	if cfg.SMTPRequireTLS && cfg.SMTPPort == "465" {
-		return sendSMTPImplicitTLS(addr, host, tlsConfig, auth, from, recipients, mimeBytes, beforeData)
+		return sendSMTPImplicitTLS(addr, host, tlsConfig, auth, from, recipients, mimeBytes, hooks)
 	}
-	return sendSMTPWithSTARTTLS(addr, host, tlsConfig, cfg.SMTPRequireTLS, auth, from, recipients, mimeBytes, beforeData)
+	return sendSMTPWithSTARTTLS(addr, host, tlsConfig, cfg.SMTPRequireTLS, auth, from, recipients, mimeBytes, hooks)
 }
 
 // net/smtp 的客户端与 PlainAuth 必须使用相同的中继主机名。回环投递时
@@ -621,12 +633,13 @@ func sendSMTPPlain(addr, host string, auth smtp.Auth, from string, recipients []
 	return sendSMTPWithSTARTTLS(addr, host, &tls.Config{ServerName: host, MinVersion: tls.VersionTLS12}, false, auth, from, recipients, mimeBytes, nil)
 }
 
-func sendSMTPWithSTARTTLS(addr, host string, tlsConfig *tls.Config, requireTLS bool, auth smtp.Auth, from string, recipients []string, mimeBytes []byte, beforeData func() error) (smtpSendResult, error) {
+func sendSMTPWithSTARTTLS(addr, host string, tlsConfig *tls.Config, requireTLS bool, auth smtp.Auth, from string, recipients []string, mimeBytes []byte, hooks *smtpDataHooks) (smtpSendResult, error) {
 	conn, err := net.DialTimeout("tcp", addr, 10*time.Second)
 	if err != nil {
 		return smtpSendResult{}, err
 	}
-	client, err := smtp.NewClient(&idleConn{Conn: conn, d: smtpSessionTimeout}, host)
+	session := &idleConn{Conn: conn, d: smtpSessionTimeout}
+	client, err := smtp.NewClient(session, host)
 	if err != nil {
 		_ = conn.Close()
 		return smtpSendResult{}, err
@@ -641,7 +654,7 @@ func sendSMTPWithSTARTTLS(addr, host string, tlsConfig *tls.Config, requireTLS b
 	} else if requireTLS {
 		return smtpSendResult{}, errors.New("smtp server does not support STARTTLS")
 	}
-	return sendSMTPMessage(client, auth, from, recipients, mimeBytes, beforeData)
+	return session.sendAndQuit(client, auth, from, recipients, mimeBytes, hooks)
 }
 
 // implicitTLSAuth 告诉 net/smtp 连接已经是 TLS：idleConn 嵌入 *tls.Conn 后，
@@ -656,7 +669,7 @@ func (a implicitTLSAuth) Start(server *smtp.ServerInfo) (string, []byte, error) 
 	return a.Auth.Start(&info)
 }
 
-func sendSMTPImplicitTLS(addr, host string, tlsConfig *tls.Config, auth smtp.Auth, from string, recipients []string, mimeBytes []byte, beforeData func() error) (smtpSendResult, error) {
+func sendSMTPImplicitTLS(addr, host string, tlsConfig *tls.Config, auth smtp.Auth, from string, recipients []string, mimeBytes []byte, hooks *smtpDataHooks) (smtpSendResult, error) {
 	if auth != nil {
 		auth = implicitTLSAuth{Auth: auth}
 	}
@@ -665,13 +678,34 @@ func sendSMTPImplicitTLS(addr, host string, tlsConfig *tls.Config, auth smtp.Aut
 	if err != nil {
 		return smtpSendResult{}, err
 	}
-	client, err := smtp.NewClient(&idleConn{Conn: conn, d: smtpSessionTimeout}, host)
+	session := &idleConn{Conn: conn, d: smtpSessionTimeout}
+	client, err := smtp.NewClient(session, host)
 	if err != nil {
 		_ = conn.Close()
 		return smtpSendResult{}, err
 	}
 	defer client.Close()
-	return sendSMTPMessage(client, auth, from, recipients, mimeBytes, beforeData)
+	return session.sendAndQuit(client, auth, from, recipients, mimeBytes, hooks)
+}
+
+func (c *idleConn) sendAndQuit(client *smtp.Client, auth smtp.Auth, from string, recipients []string, mimeBytes []byte, hooks *smtpDataHooks) (smtpSendResult, error) {
+	var beforeData func() error
+	if hooks != nil {
+		beforeData = hooks.beforeData
+	}
+	result, err := sendSMTPMessage(client, auth, from, recipients, mimeBytes, beforeData)
+	if err != nil {
+		return result, err
+	}
+	if hooks != nil && hooks.onAccepted != nil {
+		hooks.onAccepted(result)
+	}
+	// QUIT 只做收尾。停止逐次刷新空闲超时，读写共用一个截止时间。
+	c.d = 0
+	if c.SetDeadline(time.Now().Add(smtpQuitTimeout)) == nil {
+		_ = client.Quit()
+	}
+	return result, nil
 }
 
 func sendSMTPMessage(client *smtp.Client, auth smtp.Auth, from string, recipients []string, mimeBytes []byte, beforeData func() error) (smtpSendResult, error) {
@@ -756,9 +790,6 @@ func sendSMTPMessage(client *smtp.Client, auth smtp.Auth, from string, recipient
 		}
 		return result, fmt.Errorf("%w: %v", errDeliveryUnknown, err)
 	}
-	// 走到这里服务器已经返回 250，邮件确定被接受。QUIT 只是礼貌收尾：
-	// 把它的错误当成发送失败会让上层重试，收件人收到两封一样的信。
-	_ = client.Quit()
 	return result, nil
 }
 

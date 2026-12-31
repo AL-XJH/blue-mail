@@ -99,18 +99,26 @@ func TestBackupDailyScheduleAtomicAdmissionAndMultiInstanceDedup(t *testing.T) {
 	}
 }
 
+func fillBackupScheduleQueue(t *testing.T, a *App, id string) {
+	t.Helper()
+	_, raw, err := a.loadBackupDestinationState(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for n := range backupQueueLimit {
+		if _, err := a.enqueueBackupSnapshot(t.Context(), "synthetic-filler", fmt.Sprintf("filler-request-%04d", n), []string{id}, backupRevision(raw), backupTestRecipient(t, a)); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
 func TestBackupDailyScheduleQueueFullDoesNotConsumeOccurrence(t *testing.T) {
 	a, id, setTime := scheduleFixture(t)
 	setDailySchedule(t, a, id, true)
 	state, _, _ := a.loadBackupSchedules(t.Context())
 	due := *state.Items[0].NextRunAt
 	setTime(due)
-	_, raw, _ := a.loadBackupDestinationState(t.Context())
-	for n := range 16 {
-		if _, err := a.enqueueBackupSnapshot(t.Context(), "synthetic-filler", fmt.Sprintf("filler-request-%04d", n), []string{id}, backupRevision(raw), backupTestRecipient(t, a)); err != nil {
-			t.Fatal(err)
-		}
-	}
+	fillBackupScheduleQueue(t, a, id)
 	if err := a.runDueBackupSchedules(t.Context()); err != nil {
 		t.Fatal(err)
 	}
@@ -128,6 +136,137 @@ func TestBackupDailyScheduleQueueFullDoesNotConsumeOccurrence(t *testing.T) {
 	state, _, _ = a.loadBackupSchedules(t.Context())
 	if state.Items[0].LastJobID == "" {
 		t.Fatal("due work lost after capacity released")
+	}
+}
+
+func TestBackupScheduleResaveWhileQueueFull(t *testing.T) {
+	a, id, setTime := scheduleFixture(t)
+	ctx := t.Context()
+	req := backupScheduleRequest{Period: "monthly", DayOfMonth: 31, Time: "09:00", Timezone: "UTC"}
+	savePeriodSchedule(t, a, id, req)
+	fillBackupScheduleQueue(t, a, id)
+	before, raw, err := a.loadBackupSchedules(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	old := before.Items[0]
+	setTime(old.NextRunAt.Add(time.Minute))
+	if err := a.runDueBackupSchedules(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	client := backupLoggedInAdmin(t, a)
+	path := "/api/admin/backups/destinations/" + id + "/schedule"
+	_, vault, err := a.loadBackupDestinationState(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Enabled, req.Revision, req.DestinationsRevision, req.ExpectedRecipient = true, backupRevision(raw), backupRevision(vault), backupTestRecipient(t, a)
+	next := time.Date(2026, 11, 30, 9, 0, 0, 0, time.UTC)
+	var preview struct{ Items []struct{ RunAt time.Time } }
+	if status := client.do("POST", path+"/preview", req, &preview); status != http.StatusOK || len(preview.Items) != 5 || !preview.Items[0].RunAt.Equal(next) {
+		t.Fatal("preview should start with the next future date", status, preview)
+	}
+	if status := client.do("POST", path, req, nil); status != http.StatusOK {
+		t.Fatal("resave", status)
+	}
+	state, _, err := a.loadBackupSchedules(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p := state.Items[0]; p.NextRunAt == nil || !p.NextRunAt.Equal(*old.NextRunAt) || p.Generation != old.Generation {
+		t.Errorf("resave moved due time from %v to %v, generation changed=%t", old.NextRunAt, p.NextRunAt, p.Generation != old.Generation)
+	}
+	registry, _, err := a.backupRegistry(ctx)
+	if err != nil || len(registry.Pending) != backupQueueLimit {
+		t.Fatal("expected full queue", err)
+	}
+	for _, job := range registry.Pending[:2] {
+		if err := a.cancelBackupUpload(ctx, job); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for range 2 {
+		if err := a.runDueBackupSchedules(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	registry, _, err = a.backupRegistry(ctx)
+	if err != nil || len(registry.Pending) != backupQueueLimit-1 {
+		t.Fatalf("admitted %d jobs after releasing two slots, want 1, err=%v", len(registry.Pending)-(backupQueueLimit-2), err)
+	}
+	state, _, err = a.loadBackupSchedules(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p := state.Items[0]; p.LastJobID != registry.Pending[len(registry.Pending)-1] || p.NextRunAt == nil || !p.NextRunAt.Equal(next) {
+		t.Fatal("admission did not advance the monthly schedule with the queued job")
+	}
+}
+
+func TestBackupScheduleResaveAtDueTime(t *testing.T) {
+	for _, period := range []string{"daily", "hourly", "weekly", "monthly", "interval", "destination", "recipient", "reenable"} {
+		t.Run(period, func(t *testing.T) {
+			a, id, setTime := scheduleFixture(t)
+			req := backupScheduleRequest{Time: "09:00", Timezone: "UTC"}
+			switch period {
+			case "hourly":
+				req.Period, req.Time, req.Minute = period, "", 15
+			case "weekly":
+				req.Period, req.Weekdays = period, []int{1, 5}
+			case "monthly":
+				req.Period, req.DayOfMonth = period, 31
+			case "interval":
+				req.Period, req.Time, req.Interval, req.Unit = period, "", 5, "minutes"
+			}
+			save := func() backupSchedule {
+				t.Helper()
+				savePeriodSchedule(t, a, id, req)
+				state, _, err := a.loadBackupSchedules(t.Context())
+				if err != nil {
+					t.Fatal(err)
+				}
+				return state.Items[0]
+			}
+			old := save()
+			setTime(*old.NextRunAt)
+			// The list endpoint expands the default period and clock. Weekday order is immaterial.
+			req.Period, req.Time = backupSchedulePeriod(old), old.Time
+			if period == "weekly" {
+				req.Weekdays = []int{5, 1}
+			}
+			if p := save(); p.Generation != old.Generation || !p.NextRunAt.Equal(*old.NextRunAt) {
+				t.Fatal("equivalent save consumed pending occurrence")
+			}
+			switch period {
+			case "daily":
+				req.Time = "08:00"
+			case "hourly":
+				req.Minute++
+			case "weekly":
+				req.Weekdays = []int{1, 2}
+			case "monthly":
+				req.DayOfMonth--
+			case "interval":
+				req.Interval++
+			case "destination":
+				vault, raw, err := a.loadBackupDestinationState(t.Context())
+				if err != nil {
+					t.Fatal(err)
+				}
+				vault.Items[0].Credentials.SecretAccessKey = "rotated-synthetic"
+				if err := a.saveBackupDestinationState(t.Context(), raw, vault); err != nil {
+					t.Fatal(err)
+				}
+			case "recipient":
+				setBackupTestPassword(t, a, "synthetic rotated configuration")
+			case "reenable":
+				setDailySchedule(t, a, id, false)
+			}
+			if p := save(); p.Generation == old.Generation || !p.NextRunAt.After(a.now()) {
+				t.Fatal("changed plan inherited pending occurrence")
+			}
+		})
 	}
 }
 
@@ -207,6 +346,82 @@ func TestBackupDailyScheduleTimezoneDSTAndValidation(t *testing.T) {
 		if _, _, err := parseBackupSchedule("09:00", zone); err == nil {
 			t.Fatal("invalid zone accepted")
 		}
+	}
+}
+
+func TestBackupScheduleUnavailableTimezone(t *testing.T) {
+	for _, enabled := range []bool{false, true} {
+		t.Run(fmt.Sprintf("enabled=%t", enabled), func(t *testing.T) {
+			a, id, setTime := scheduleFixture(t)
+			stopTestWorkers(a)
+			ctx := t.Context()
+			vault, vaultRaw, err := a.loadBackupDestinationState(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			setDailySchedule(t, a, id, enabled)
+			savePeriodSchedule(t, a, vault.Items[1].Config.ID, backupScheduleRequest{Time: "09:00", Timezone: "UTC"})
+			state, raw, err := a.loadBackupSchedules(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			// Simulate a zone alias that disappeared after a host migration.
+			const missing = "Test/RetiredZone"
+			state.Items[0].Timezone = missing
+			if err := a.backupCAS(ctx, a.db, backupSchedulesKey, raw, state); err != nil {
+				t.Fatal(err)
+			}
+			setTime(*state.Items[1].NextRunAt)
+			for range 2 {
+				err := a.runDueBackupSchedules(ctx)
+				if (!enabled && err != nil) || (enabled && !errors.Is(err, errBackupInvalid)) {
+					t.Errorf("scan error = %v", err)
+				}
+			}
+			registry, _, err := a.backupRegistry(ctx)
+			if err != nil || len(registry.Pending) != 1 {
+				t.Errorf("pending jobs = %d, want 1, err = %v", len(registry.Pending), err)
+			}
+			var stored backupSchedules
+			raw, err = a.backupRead(ctx, backupSchedulesKey, &stored)
+			if err != nil || len(stored.Items) != 2 {
+				t.Fatalf("stored schedules = %d, want 2, err = %v", len(stored.Items), err)
+			}
+			if jsonEncode(stored.Items[0]) != jsonEncode(state.Items[0]) || stored.Items[1].LastJobID == "" {
+				t.Error("expected only the UTC schedule to advance")
+			}
+
+			client := backupLoggedInAdmin(t, a)
+			var list struct {
+				Revision string
+				Items    []backupScheduleView
+			}
+			if status := client.do("GET", "/api/admin/backups/schedules", nil, &list); status != 200 || list.Revision != backupRevision(raw) || len(list.Items) != 2 || list.Items[0].Timezone != missing {
+				t.Errorf("list status = %d, expected both schedules and current revision", status)
+			}
+			path := "/api/admin/backups/destinations/" + id + "/schedule"
+			req := backupScheduleRequest{
+				Revision: backupRevision(raw), DestinationsRevision: backupRevision(vaultRaw),
+				ExpectedRecipient: backupTestRecipient(t, a), Enabled: enabled, Time: "09:00", Timezone: missing,
+			}
+			for _, endpoint := range []string{path + "/preview", path} {
+				if status := client.do("POST", endpoint, req, nil); status != 400 {
+					t.Fatalf("unavailable zone status = %d, want 400", status)
+				}
+			}
+			req.Timezone = "UTC"
+			if status := client.do("POST", path+"/preview", req, nil); status != 200 {
+				t.Errorf("preview status = %d", status)
+			}
+			if status := client.do("POST", path, req, nil); status != 200 {
+				t.Fatalf("save status = %d", status)
+			}
+			fixed, _, err := a.loadBackupSchedules(ctx)
+			if err != nil || len(fixed.Items) != 2 || fixed.Items[0].Timezone != "UTC" || fixed.Items[0].Enabled != enabled ||
+				jsonEncode(fixed.Items[1]) != jsonEncode(stored.Items[1]) {
+				t.Fatal("failed to repair one schedule independently", err)
+			}
+		})
 	}
 }
 

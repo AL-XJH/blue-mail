@@ -93,9 +93,9 @@ export const MailListSearch = React.memo(function MailListSearch({
       <div className="group relative min-w-0 flex-1 @max-[11rem]/search:basis-full">
         <SearchIcon
           className={cn(
-            "pointer-events-none absolute top-1/2 z-10 -translate-y-1/2 text-icon-muted transition-colors group-focus-within:text-icon-hover",
+            "pointer-events-none absolute top-1/2 z-10 size-4 -translate-y-1/2 text-icon-muted transition-colors group-focus-within:text-icon-hover",
             pending && "motion-safe:animate-spin text-icon-selected",
-            compact ? "left-2.5 size-3.5" : "left-3 size-4"
+            compact ? "left-2" : "left-3"
           )}
         />
         <Input
@@ -169,10 +169,10 @@ export const MailListSearch = React.memo(function MailListSearch({
           aria-label={uiText(taskFilter ? "搜索主题、收件人..." : "搜索邮件")}
           maxLength={MAX_SEARCH_QUERY_LENGTH}
           className={cn(
-            "h-9 min-w-0 text-ellipsis bg-muted/40 shadow-none hover:border-brand/45 focus-visible:bg-card focus-visible:border-brand focus-visible:ring-brand/30",
+            "min-w-0 text-ellipsis bg-muted/40 shadow-none hover:border-brand/45 focus-visible:bg-card focus-visible:border-brand focus-visible:ring-brand/30",
             query && "border-brand/40 bg-card",
-            compact ? "pl-8" : "pl-9",
-            query ? "pr-9" : "pr-2",
+            compact ? "h-8 px-8" : "px-9",
+            !query && "pr-2",
             !query && singleKeys && "@min-[20rem]/search:pr-8"
           )}
         />
@@ -193,20 +193,24 @@ export const MailListSearch = React.memo(function MailListSearch({
               search.setInput("", true)
               inputRef.current?.focus()
             }}
-            className="absolute inset-y-0 right-1 my-auto size-7 text-muted-foreground hover:bg-brand-soft hover:text-brand-strong focus-visible:ring-offset-0 [&_svg]:size-3.5"
+            className={cn(
+              "absolute right-0 top-0 focus-visible:ring-inset focus-visible:ring-offset-0",
+              compact && "size-8"
+            )}
             aria-label={uiText("清除搜索")}
           >
-            <X className="size-3.5" />
+            <X />
           </Button>
         )}
       </div>
       {taskFilter ?? (
         <div
           className={cn(
-            "flex shrink-0 items-center rounded-lg border shadow-[var(--control-shadow)] transition-colors hover:border-brand/45 focus-within:border-brand @max-[11rem]/search:w-full @max-[11rem]/search:[&>button:first-child]:flex-1",
+            "flex max-w-full shrink-0 items-center rounded-lg border shadow-[var(--control-shadow)] transition-colors hover:border-brand/45 focus-within:border-brand @max-[11rem]/search:w-full @max-[11rem]/search:[&>button:first-child]:flex-1 @min-[16rem]/search:max-w-1/2",
+            compact ? "h-8" : "h-9",
             active
-              ? "border-brand/30 bg-brand-soft text-brand-strong"
-              : "border-input bg-card text-muted-foreground"
+              ? "border-brand/30 bg-brand-soft text-icon-selected"
+              : "border-input bg-card text-icon-muted"
           )}
         >
           <DropdownMenu>
@@ -215,17 +219,19 @@ export const MailListSearch = React.memo(function MailListSearch({
                 ref={trigger}
                 type="button"
                 variant="ghost"
+                size="sm"
                 title={menuLabel}
                 aria-label={menuLabel}
                 className={cn(
-                  "h-[34px] gap-1.5 rounded-[inherit] px-2 text-xs hover:bg-accent hover:text-foreground focus-visible:ring-inset focus-visible:ring-offset-0 data-[state=open]:bg-brand-soft data-[state=open]:text-brand-strong",
-                  active && "rounded-r-none pr-1.5 hover:bg-brand/10 hover:text-brand-strong"
+                  "h-full min-w-0 rounded-[inherit] hover:text-icon-hover focus-visible:text-icon-hover focus-visible:ring-inset focus-visible:ring-offset-0 data-[state=open]:bg-brand-soft data-[state=open]:text-icon-selected",
+                  compact ? "px-1.5" : "px-2",
+                  active && "rounded-r-none pr-1.5 hover:bg-brand/10"
                 )}
               >
-                <FilterIcon className="size-4" />
+                <FilterIcon />
                 <span
                   className={cn(
-                    "hidden @max-[11rem]/search:inline",
+                    "hidden truncate @max-[11rem]/search:inline",
                     compact ? "@[16rem]/search:inline" : "@[21rem]/search:inline"
                   )}
                 >
@@ -266,7 +272,7 @@ export const MailListSearch = React.memo(function MailListSearch({
                     className="min-h-9 gap-3 px-2.5"
                     onSelect={() => setAdvanced(true)}
                   >
-                    <Search className="text-muted-foreground" />
+                    <Search />
                     {uiText("高级搜索")}
                     <kbd className="ml-auto hidden rounded border border-border bg-muted px-1.5 py-0.5 font-sans text-[11px] leading-none text-muted-foreground sm:inline">
                       Ctrl+Enter
@@ -282,13 +288,13 @@ export const MailListSearch = React.memo(function MailListSearch({
               size="icon"
               variant="ghost"
               aria-label={uiText("清除筛选 {0}", [label])}
-              className="relative mr-0.5 size-7 rounded-l-none before:absolute before:left-0 before:h-3.5 before:w-px before:bg-brand/30 hover:bg-brand/10 hover:text-brand-strong focus-visible:ring-inset focus-visible:ring-offset-0 [&_svg]:size-3.5"
+              className="relative aspect-square h-full w-auto rounded-l-none before:absolute before:left-0 before:h-4 before:w-px before:bg-brand/30 hover:bg-brand/10 focus-visible:ring-inset focus-visible:ring-offset-0"
               onClick={() => {
                 onFilterChange("all")
                 trigger.current?.focus()
               }}
             >
-              <X className="size-3.5" />
+              <X />
             </Button>
           )}
         </div>

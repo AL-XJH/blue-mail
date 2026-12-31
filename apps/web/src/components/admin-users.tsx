@@ -8,19 +8,10 @@ import { ApiError, errorMessage } from "@/lib/ui-errors"
 import { useDebouncedValue } from "@/lib/use-debounced-value"
 import * as React from "react"
 import { useIsMutating, useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query"
-import {
-  CircleCheck,
-  Circle,
-  MoreHorizontal,
-  Plus,
-  RefreshCcw,
-  Search,
-  ShieldCheck,
-  Users,
-} from "lucide-react"
+import { CircleCheck, Circle, Ellipsis, Plus, Search, ShieldCheck, Users } from "lucide-react"
 import type { AdminUser, User } from "@/lib/api-types"
 import { cn, formatDateTime } from "@/lib/utils"
-import { useMinSpin } from "@/lib/use-min-spin"
+import { RefreshIcon } from "@/components/refresh-icon"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { NativeSelect } from "@/components/ui/native-select"
@@ -72,7 +63,7 @@ import { hasPermission } from "@/lib/permissions"
 import { authSessionGeneration } from "@/lib/auth-session"
 import { refreshAfterWrite } from "@/lib/query-cache"
 import { cacheCreatedUser, invalidateAdmin } from "@/lib/admin-cache"
-import { Empty, ListSkeleton } from "@/components/admin-fields"
+import { adminDetailButtonClass, Empty, ListSkeleton } from "@/components/admin-fields"
 import { PaginationBar } from "@/components/ui/pagination-bar"
 import { Field, SelectField } from "@/components/admin-form-fields"
 
@@ -149,7 +140,6 @@ export default function UsersSection({
   onRefresh: () => void
 }) {
   useUiLanguage()
-  const refreshSpin = useMinSpin(refreshing)
 
   const me = useMe()
   const currentUser = me.data?.user
@@ -242,6 +232,9 @@ export default function UsersSection({
     setUserPage(1)
   }, [keyword, groupFilter, roleFilter, statusFilter, securityFilter])
   const userSlice = paginateSlice(filteredUsers, userPage)
+  if (userPage !== userSlice.page && !loading && !failed && !refreshing) {
+    setUserPage(userSlice.page)
+  }
   const removalChanged =
     removal && (!users.includes(removal) || removal.protected || !canDelete || failed)
   const remove = useUserWrite(removal, {
@@ -281,12 +274,20 @@ export default function UsersSection({
       )}
       <Card>
         <CardHeader>
-          <div className="flex flex-col gap-3 md:flex-row md:items-center md:justify-between">
+          <div className="flex flex-col gap-3 md:flex-row md:flex-wrap md:items-center md:justify-between">
             <CardTitle>{uiText("用户管理")}</CardTitle>
-            <div className="flex flex-wrap gap-2">
-              <Button variant="outline" size="sm" onClick={onRefresh} disabled={refreshing}>
-                <RefreshCcw className={cn("h-4 w-4", refreshSpin && "animate-spin")} />
-                {refreshing ? uiText("刷新中...") : uiText("刷新")}
+            <div className="flex min-w-0 max-w-full flex-wrap items-center gap-2">
+              <Button
+                variant="outline"
+                size="sm"
+                className="min-w-0 max-w-full"
+                onClick={onRefresh}
+                disabled={refreshing}
+              >
+                <RefreshIcon active={refreshing} />
+                <span className="truncate">
+                  {refreshing ? uiText("刷新中...") : uiText("刷新")}
+                </span>
               </Button>
               {canCreate && <CreateUserDialog />}
             </div>
@@ -303,8 +304,11 @@ export default function UsersSection({
             <>
               <div className="grid grid-cols-2 gap-2 md:grid-cols-4">
                 <div className="col-span-full flex min-w-0 flex-wrap items-center gap-2">
-                  <div className="relative min-w-0 basis-full sm:max-w-md sm:flex-1">
-                    <Search className="absolute left-3 top-2.5 h-4 w-4 text-muted-foreground" />
+                  <div className="relative min-w-0 basis-full sm:max-w-md sm:flex-1 sm:basis-48">
+                    <Search
+                      aria-hidden="true"
+                      className="pointer-events-none absolute left-3 top-1/2 size-4 -translate-y-1/2 text-icon-muted"
+                    />
                     <Input
                       ref={searchInput}
                       type="search"
@@ -316,7 +320,7 @@ export default function UsersSection({
                     />
                   </div>
                   {filtering && (
-                    <Button type="button" size="sm" variant="outline" onClick={resetFilters}>
+                    <Button type="button" variant="outline" onClick={resetFilters}>
                       {uiText("清除筛选")}
                     </Button>
                   )}
@@ -465,19 +469,18 @@ const UserRow = React.memo(function UserRow({
   return (
     <TableRow className="max-md:flex max-md:flex-wrap max-md:items-center max-md:gap-x-2 max-md:rounded-lg max-md:border-0 max-md:bg-muted/40 max-md:p-4 max-md:after:order-1 max-md:after:w-full max-md:[&>td]:p-0">
       <TableCell className="max-md:min-w-0 max-md:flex-1">
-        <div className="min-h-9">
-          <Button
-            variant="link"
-            className="h-auto max-w-full justify-start p-0 text-left md:max-w-64"
-            onClick={(event) => onDetails(user.id, event.currentTarget)}
-            aria-label={uiText("查看用户详情：{0}", [user.displayName || user.email])}
-          >
-            <span className="truncate">{user.displayName || user.email}</span>
-          </Button>
-          {user.displayName && (
-            <div className="truncate text-xs text-muted-foreground">{user.email}</div>
-          )}
-        </div>
+        <Button
+          variant="link"
+          size="sm"
+          className={cn(adminDetailButtonClass, "md:max-w-64")}
+          onClick={(event) => onDetails(user.id, event.currentTarget)}
+          aria-label={uiText("查看用户详情：{0}", [user.displayName || user.email])}
+        >
+          <span className="truncate py-1">{user.displayName || user.email}</span>
+        </Button>
+        {user.displayName && (
+          <div className="truncate text-xs text-muted-foreground">{user.email}</div>
+        )}
       </TableCell>
       <TableCell className="max-md:mt-3 max-md:order-2">
         <RoleBadge user={user} />
@@ -502,7 +505,7 @@ const UserRow = React.memo(function UserRow({
         {formatDateTime(user.createdAt)}
       </TableCell>
       <TableCell
-        className="max-md:bg-transparent! max-md:empty:hidden md:sticky md:right-0"
+        className="max-md:self-start max-md:bg-transparent! max-md:empty:hidden md:sticky md:right-0"
         data-sticky-column
       >
         <UserActions
@@ -931,7 +934,9 @@ function UserActions({
           aria-label={uiText(user.disabled ? "启用用户：{0}" : "停用用户：{0}", [user.email])}
           onClick={() => setConfirmation({ action: "status", target: user })}
         >
-          {user.protected ? uiText("不可停用") : user.disabled ? uiText("启用") : uiText("停用")}
+          <span className="truncate">
+            {user.protected ? uiText("不可停用") : user.disabled ? uiText("启用") : uiText("停用")}
+          </span>
         </Button>
       )}
       <DropdownMenu>
@@ -939,11 +944,11 @@ function UserActions({
           <Button
             variant="ghost"
             size="icon"
-            className="h-8 w-8 text-muted-foreground hover:text-foreground"
+            className="size-8"
             disabled={busy}
             aria-label={uiText("用户操作：{0}", [user.email])}
           >
-            <MoreHorizontal className="h-4 w-4" />
+            <Ellipsis className="h-4 w-4" />
           </Button>
         </DropdownMenuTrigger>
         <DropdownMenuContent align="end">
@@ -976,7 +981,7 @@ function UserActions({
           {!user.protected && onDelete && (
             <>
               <DropdownMenuSeparator />
-              <DropdownMenuItem className="text-destructive" onSelect={onDelete}>
+              <DropdownMenuItem variant="destructive" onSelect={onDelete}>
                 {uiText("删除用户")}
               </DropdownMenuItem>
             </>
@@ -1116,9 +1121,9 @@ function CreateUserDialog() {
       }}
     >
       <DialogTrigger asChild>
-        <Button size="sm">
-          <Plus className="h-4 w-4" />
-          {uiText("用户")}
+        <Button size="sm" className="min-w-0 max-w-full">
+          <Plus aria-hidden="true" />
+          <span className="truncate">{uiText("用户")}</span>
         </Button>
       </DialogTrigger>
       <DialogContent>

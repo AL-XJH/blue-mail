@@ -34,6 +34,7 @@ type queueFakeSMTP struct {
 	rcptCode        map[string]int
 	beforeDataReply func()
 	beforeReply     func()
+	beforeQuitReply func()
 	final           int // DATA 之后返回的状态码；0 表示直接断开（模拟结果未知）
 	attempts        []fakeSMTPAttempt
 	accepted        [][]byte
@@ -112,6 +113,7 @@ func (f *queueFakeSMTP) serve(conn net.Conn) {
 			f.mu.Lock()
 			final := f.final
 			beforeReply := f.beforeReply
+			beforeQuitReply := f.beforeQuitReply
 			f.mu.Unlock()
 			if beforeReply != nil {
 				beforeReply()
@@ -124,6 +126,12 @@ func (f *queueFakeSMTP) serve(conn net.Conn) {
 			attempt.Final = final
 			f.record(attempt, data)
 			fmt.Fprintf(conn, "%d done\r\n", final)
+			if final == 250 && beforeQuitReply != nil {
+				if line, err := rd.ReadLine(); err == nil && line == "QUIT" {
+					beforeQuitReply()
+					fmt.Fprint(conn, "221 bye\r\n")
+				}
+			}
 			return
 		case line == "QUIT":
 			fmt.Fprint(conn, "221 bye\r\n")
@@ -695,6 +703,59 @@ func TestSendQueueShutdownWaitsForInFlightSMTP(t *testing.T) {
 	}
 	if status, _, _, _ := queueRow(t, a, id); status != "delivered" {
 		t.Fatalf("shutdown status=%s", status)
+	}
+}
+
+func TestSendQueueRecoversAcceptedDataWhileQuitStalls(t *testing.T) {
+	smtp := startQueueFakeSMTP(t)
+	a, id := queueFixture(t, smtp)
+	// Simulate a failed database write followed by shutdown before the relay
+	// answers QUIT. Recovery must be possible from the DATA result alone.
+	if _, err := a.db.Exec("CREATE TRIGGER block_delivered BEFORE UPDATE ON send_queue WHEN NEW.status='delivered' BEGIN SELECT RAISE(ABORT,'offline'); END"); err != nil {
+		t.Fatal(err)
+	}
+	quit, reply := make(chan struct{}), make(chan struct{})
+	smtp.mu.Lock()
+	smtp.beforeQuitReply = func() { close(quit); <-reply }
+	smtp.mu.Unlock()
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		a.processSendQueueItem(ctx, id)
+	}()
+	defer func() {
+		cancel()
+		close(reply)
+		<-done
+	}()
+	select {
+	case <-quit:
+	case <-time.After(3 * time.Second):
+		t.Fatal("relay did not receive QUIT")
+	}
+	cancel()
+	if _, err := a.db.Exec("DROP TRIGGER block_delivered"); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		if _, err := a.db.Exec("UPDATE send_queue SET lease_until='' WHERE id=? AND status='sending'", id); err != nil {
+			t.Fatal(err)
+		}
+		if err := a.processDueSendQueue(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if status, tries, reason, _ := queueRow(t, a, id); status != sendQueueStatusDelivered || tries != 1 {
+		t.Errorf("recovered status=%s attempts=%d reason=%q", status, tries, reason)
+	}
+	if sessions, accepted := smtp.snapshot(); len(sessions) != 1 || accepted != 1 {
+		t.Errorf("sessions=%d accepted=%d", len(sessions), accepted)
+	}
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("worker still waiting for QUIT")
 	}
 }
 

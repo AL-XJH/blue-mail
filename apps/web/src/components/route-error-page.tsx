@@ -173,7 +173,7 @@ function GlobalEffectsNotice() {
         type="button"
         size="icon"
         variant={collapsed ? "outline" : "ghost"}
-        className="col-start-3 row-start-1 shrink-0 self-start text-warning-strong min-[420px]:self-center"
+        className="col-start-3 row-start-1 size-8 self-start text-warning-strong min-[420px]:self-center"
         aria-controls={messageId}
         aria-expanded={!collapsed}
         aria-label={uiText(collapsed ? "查看功能加载失败提示" : "收起功能加载失败提示")}

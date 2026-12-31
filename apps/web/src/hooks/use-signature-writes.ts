@@ -1,4 +1,9 @@
-import { useIsMutating, useMutation, useQueryClient, type QueryClient } from "@tanstack/react-query"
+import {
+  useMutation,
+  useMutationState,
+  useQueryClient,
+  type QueryClient,
+} from "@tanstack/react-query"
 import { toast } from "@/hooks/use-toast"
 import { api, type ListResponse, type MailSignature, type SignaturePayload } from "@/lib/api"
 import { authSessionGeneration } from "@/lib/auth-session"
@@ -76,7 +81,14 @@ function checkSubmission(client: QueryClient, submission: Submission) {
 export function useSignatureWrites(items: MailSignature[]) {
   const client = useQueryClient()
   const generation = authSessionGeneration()
-  const pending = useIsMutating(writes) > 0
+  // 切回签名页时仍按共享写入键禁用操作，并恢复目标行的进度。
+  const pendingWrites = useMutationState({
+    filters: { ...writes, status: "pending" },
+    select: (mutation) => {
+      const change = (mutation.state.variables as Submission | undefined)?.change
+      return change?.action === "default" ? change.id : undefined
+    },
+  })
   const mutation = useMutation({
     ...writes,
     networkMode: "always",
@@ -134,5 +146,11 @@ export function useSignatureWrites(items: MailSignature[]) {
       return false
     }
   }
-  return { pending, submit }
+  return {
+    pending: pendingWrites.length > 0,
+    pendingDefaultId: pendingWrites[0],
+    // 新挂载的空表单不显示上一次提交的保存进度。
+    creating: mutation.isPending && mutation.variables.change.action === "create",
+    submit,
+  }
 }

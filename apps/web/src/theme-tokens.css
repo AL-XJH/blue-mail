@@ -44,6 +44,7 @@
   --success-strong: 140 70% 24%;
   --success-soft: 140 45% 95%;
   --success-border: 140 35% 78%;
+  --star: 42 96% 31%;
   --warning: 26 90% 37%;
   --warning-strong: 26 90% 37%;
   --warning-soft: 48 100% 96%;
@@ -106,6 +107,7 @@
   --success-strong: 140 50% 72%;
   --success-soft: 145 28% 15%;
   --success-border: 142 30% 30%;
+  --star: 49.5 91.4% 63.3%;
   --warning: 46 97% 65%;
   --warning-strong: 46 97% 65%;
   --warning-soft: 21 92% 15%;
@@ -291,6 +293,7 @@
     --icon-muted: var(--foreground);
     --icon-hover: var(--foreground);
     --icon-selected: var(--foreground);
+    --star-outline: 1px solid currentColor;
   }
 }
 :root[data-contrast="more"]:not(.dark) {
@@ -307,8 +310,10 @@
 }
 :root[data-contrast="more"] {
   --icon-stroke: 2;
+  --icon-muted: var(--foreground);
   --icon-hover: var(--foreground);
   --icon-selected: var(--foreground);
+  --star-outline: 1px solid currentColor;
   --sidebar-foreground: var(--foreground);
   --card-foreground: var(--foreground);
   --popover-foreground: var(--foreground);

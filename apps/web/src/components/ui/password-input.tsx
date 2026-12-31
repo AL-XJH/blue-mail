@@ -99,9 +99,9 @@ export const PasswordInput = React.forwardRef<HTMLInputElement, PasswordInputPro
             variant="ghost"
             size="icon"
             className={cn(
-              "absolute inset-y-0 right-1 my-auto h-8 w-8 text-muted-foreground hover:text-foreground",
+              "absolute inset-y-0 right-1 my-auto size-8",
               "focus-visible:inset-ring-2 focus-visible:inset-ring-ring focus-visible:ring-0 focus-visible:ring-offset-0",
-              "aria-pressed:bg-brand-soft aria-pressed:text-brand-strong aria-pressed:hover:bg-brand-soft aria-pressed:hover:text-brand-strong",
+              "aria-pressed:bg-brand-soft aria-pressed:hover:bg-brand-soft",
               "forced-colors:focus-visible:outline-solid forced-colors:focus-visible:outline-2 forced-colors:focus-visible:-outline-offset-2 forced-colors:focus-visible:outline-[ButtonText] forced-colors:aria-pressed:border-[ButtonText]"
             )}
             disabled={disabled}

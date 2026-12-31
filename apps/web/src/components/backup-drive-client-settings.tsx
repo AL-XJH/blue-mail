@@ -1,16 +1,15 @@
 import * as React from "react"
 import { useQuery, useQueryClient } from "@tanstack/react-query"
-import { Check, Copy, KeyRound, PencilLine, RefreshCcw, ShieldCheck } from "lucide-react"
+import { Check, Copy, KeyRound, PencilLine, RotateCcw, ShieldCheck } from "lucide-react"
 import { backupApi } from "@/lib/backup-api"
 import type { BackupDriveClientConfiguration } from "@/lib/api-types"
 import { copyToClipboard } from "@/lib/clipboard"
 import { uiText, useLanguage } from "@/lib/language"
 import { ApiError, errorMessage } from "@/lib/ui-errors"
-import { cn } from "@/lib/utils"
 import { refreshAfterWrite } from "@/lib/query-cache"
-import { useMinSpin } from "@/lib/use-min-spin"
 import { StatusBadge } from "@/components/status-badge"
 import { Badge } from "@/components/ui/badge"
+import { RefreshIcon } from "@/components/refresh-icon"
 import { Button } from "@/components/ui/button"
 import {
   Dialog,
@@ -52,7 +51,6 @@ export function BackupDriveClientSettings({ userId }: { userId: string }) {
     enabled: !!userId,
     retry: false,
   })
-  const configurationSpin = useMinSpin(configuration.isFetching)
   const value = configuration.data || emptyConfiguration
   const locked = value.source === "environment" && !value.editable
   const configured = value.configured && value.clientSecretSet
@@ -172,21 +170,25 @@ export function BackupDriveClientSettings({ userId }: { userId: string }) {
             )}
           </div>
         </div>
-        <div className="flex shrink-0 items-center gap-2">
+        <div className="flex min-w-0 max-w-full flex-wrap items-center gap-2">
           <Button
             type="button"
             size="sm"
             variant="outline"
+            className="min-w-0 max-w-full"
             disabled={
               !value.editable || configuration.isPending || configuration.isError || pending
             }
             onClick={() => setDialog(true)}
           >
             {configured ? <PencilLine className="h-4 w-4" /> : <KeyRound className="h-4 w-4" />}
-            {uiText(configured ? "编辑 OAuth 客户端" : "配置 OAuth 客户端")}
+            <span className="truncate">
+              {uiText(configured ? "编辑 OAuth 客户端" : "配置 OAuth 客户端")}
+            </span>
           </Button>
           {configuration.isError && (
             <Button
+              className="size-8"
               type="button"
               size="icon"
               variant="ghost"
@@ -195,7 +197,7 @@ export function BackupDriveClientSettings({ userId }: { userId: string }) {
               disabled={configuration.isFetching}
               onClick={() => void configuration.refetch()}
             >
-              <RefreshCcw className={cn("h-4 w-4", configurationSpin && "animate-spin")} />
+              <RefreshIcon active={configuration.isFetching} icon={RotateCcw} />
             </Button>
           )}
         </div>
@@ -263,14 +265,19 @@ export function BackupDriveClientSettings({ userId }: { userId: string }) {
               {uiText("此客户端用于全部 Google Drive 备份地点；保存更改后，请重新授权各地点")}
             </div>
             <div className="flex flex-wrap gap-2 text-sm">
-              <a
-                href="https://console.cloud.google.com/auth/clients"
-                target="_blank"
-                rel="noreferrer"
-                className="underline underline-offset-4"
+              <Button
+                asChild
+                variant="link"
+                className="h-auto max-w-full justify-start p-0 text-left wrap-anywhere whitespace-normal underline"
               >
-                {uiText("打开 Google Cloud OAuth 客户端")}
-              </a>
+                <a
+                  href="https://console.cloud.google.com/auth/clients"
+                  target="_blank"
+                  rel="noreferrer"
+                >
+                  {uiText("打开 Google Cloud OAuth 客户端")}
+                </a>
+              </Button>
             </div>
             {error && (
               <div role="alert" className="text-sm text-destructive">

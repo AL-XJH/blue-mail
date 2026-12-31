@@ -685,14 +685,13 @@ func (a *App) discoverMaildirFolders(ctx context.Context, mailboxID, base string
 	out := known
 	for _, entry := range entries {
 		name := entry.Name()
-		// cur/new/tmp are the mailbox itself, and dotfiles are Dovecot bookkeeping
-		// (dovecot-uidlist, .subscriptions, .dovecot.sieve).
+		// Maildir++ folders are dot directories, unlike cur/new/tmp and files such as .subscriptions.
 		if !entry.IsDir() || !strings.HasPrefix(name, ".") {
 			continue
 		}
 		name = strings.TrimSpace(strings.TrimPrefix(name, "."))
 		key := strings.ToLower(name)
-		if name == "" || strings.HasPrefix(key, "dovecot") {
+		if name == "" {
 			continue
 		}
 		// 与 API 建文件夹同一套校验。保留名（已删除/已发送/收件箱…）以前会被
@@ -715,6 +714,11 @@ func (a *App) discoverMaildirFolders(ctx context.Context, mailboxID, base string
 		if parents[key] || existing[key] {
 			continue
 		}
+		// Dovecot also stores metadata here. Accept names like "Dovecot Notes"
+		// only when the folder has an actual message directory, even if empty.
+		if strings.HasPrefix(key, "dovecot") && !hasMaildirMessageDirectory(filepath.Join(base, entry.Name())) {
+			continue
+		}
 		// 外部 IMAP 镜像目录由账号同步创建，不是 IMAP 客户端新建的个人文件夹。
 		// 旧版本删账号时可能留下空目录；这里必须跳过，否则每轮扫描都会把
 		// `.External …` / `.外部 · Gmail（旧账号） · …` 重新 ensureFolder 回来。
@@ -734,6 +738,15 @@ func (a *App) discoverMaildirFolders(ctx context.Context, mailboxID, base string
 		out = append(out, maildirFolder{ID: id, Name: name, Role: key})
 	}
 	return out, nil
+}
+
+func hasMaildirMessageDirectory(folder string) bool {
+	for _, sub := range []string{"cur", "new"} {
+		if info, err := os.Lstat(filepath.Join(folder, sub)); err == nil && info.IsDir() {
+			return true
+		}
+	}
+	return false
 }
 
 func (a *App) maildirScanTargets(ctx context.Context, root string, mailboxes []maildirMailbox) ([]maildirScanTarget, map[string]map[string]maildirDirectorySignature, error) {
@@ -1414,8 +1427,7 @@ func (a *App) syncExistingMaildirMessageState(ctx context.Context, mb maildirMai
 	if strings.TrimSpace(messageID) == "" {
 		return false, nil
 	}
-	// 没有旧路径就没有改名或移动的证据。仅用 Message-ID 匹配占位行时，
-	// 只认同目录的本地邮件，否则来信会挪走草稿并取消排期，或被并入外部镜像。
+	// 空路径只允许同目录的本地邮件参与内容比对，避免挪走草稿或并入外部镜像。
 	// 带内部 ID 的投递和崩溃恢复已在 handleOwnOrphanedMaildirFile 中处理。
 	rows, err := a.db.QueryContext(ctx, `SELECT id,COALESCE(folder_id,''),raw_path,imap_uid,imap_modseq,is_read,is_starred FROM messages
  WHERE mailbox_id=? AND message_id=? AND message_id <> ''
@@ -1425,7 +1437,7 @@ func (a *App) syncExistingMaildirMessageState(ctx context.Context, mb maildirMai
 		return false, err
 	}
 	name := maildirUniqueName(rawPath)
-	var renames []maildirSyncCandidate
+	var candidates []maildirSyncCandidate
 	for rows.Next() {
 		var c maildirSyncCandidate
 		if err := rows.Scan(&c.ID, &c.FolderID, &c.RawPath, &c.UID, &c.ModSeq, &c.Read, &c.Starred); err != nil {
@@ -1436,18 +1448,6 @@ func (a *App) syncExistingMaildirMessageState(ctx context.Context, mb maildirMai
 			chosen = c
 			break
 		}
-		if c.RawPath == "" {
-			// 保留同目录、创建时间优先的占位行顺序，稳定文件名仍可覆盖它。
-			if chosen.ID == "" && len(renames) == 0 {
-				c.localPlaceholder = true
-				chosen = c
-			}
-			continue
-		}
-		matchesName := name != "" && maildirUniqueName(c.RawPath) == name
-		if chosen.localPlaceholder && !matchesName {
-			continue
-		}
 		missing, err := a.maildirSourceMissing(c.RawPath)
 		if err != nil {
 			rows.Close()
@@ -1456,12 +1456,14 @@ func (a *App) syncExistingMaildirMessageState(ctx context.Context, mb maildirMai
 		if !missing {
 			continue
 		}
-		if matchesName {
+		if name != "" && maildirUniqueName(c.RawPath) == name {
 			chosen = c
 			break
 		}
+		// 站内投递已入库但还未写盘时，同 Message-ID 的文件也可能是另一封来信。
+		c.localPlaceholder = c.RawPath == ""
 		c.checkContent = true
-		renames = append(renames, c)
+		candidates = append(candidates, c)
 	}
 	if err := rows.Err(); err != nil {
 		rows.Close()
@@ -1471,17 +1473,17 @@ func (a *App) syncExistingMaildirMessageState(ctx context.Context, mb maildirMai
 		return false, err
 	}
 	if chosen.ID == "" {
-		if len(renames) == 0 {
+		if len(candidates) == 0 {
 			return false, nil
 		}
-		chosen, err = a.selectMaildirRename(ctx, renames, msg, attachments)
+		chosen, err = a.selectMaildirContentMatch(ctx, candidates, msg, attachments)
 		if err == nil && chosen.ID == "" {
 			// 多条旧记录的内容相同，不能任意继承其中一封的标签。
 			err = a.verifyMaildirCopy(mb, rawPath, raw)
 		}
 		if err != nil {
 			// 尚不能确定哪条旧路径对应当前文件，留到下一轮重新核对。
-			return false, &maildirMoveSyncError{previousPath: renames[0].RawPath, otherCandidates: renames[1:], err: err}
+			return false, &maildirMoveSyncError{previousPath: candidates[0].RawPath, otherCandidates: candidates[1:], err: err}
 		}
 		if chosen.ID == "" {
 			return false, nil
@@ -1511,9 +1513,9 @@ type maildirSyncCandidate struct {
 	checkContent          bool
 }
 
-// 旧路径同时消失时，只有内容唯一匹配的行可以沿用原 ID 和标签。
+// 占位行和旧路径已消失的邮件中，只有内容唯一匹配的行可以沿用原 ID 和标签。
 // 游标已关闭，每次只持有一把邮件锁。写回前仍在选中行的锁内复核内容和路径。
-func (a *App) selectMaildirRename(ctx context.Context, candidates []maildirSyncCandidate, msg *storedMessage, attachments []AttachmentInput) (maildirSyncCandidate, error) {
+func (a *App) selectMaildirContentMatch(ctx context.Context, candidates []maildirSyncCandidate, msg *storedMessage, attachments []AttachmentInput) (maildirSyncCandidate, error) {
 	var match maildirSyncCandidate
 	for i, c := range candidates {
 		// 只剩一个可能的候选时，直接留给写回前的比对，避免重复读取正文和附件。
@@ -1555,7 +1557,7 @@ func (a *App) maildirSourceMissing(path string) (bool, error) {
 	return false, err
 }
 
-// 只有无法按文件名确定身份的改名才读取旧正文。复用本轮已经解析的 MIME，
+// 只有无法按文件名确定身份时才读取旧正文。复用本轮已经解析的 MIME，
 // 忽略文件夹、标志和接收时间等会随移动或扫描变化的字段。
 func (a *App) maildirContentMatches(ctx context.Context, old maildirSyncCandidate, msg *storedMessage, attachments []AttachmentInput) (bool, error) {
 	row := a.db.QueryRowContext(ctx, `SELECT `+storedMessageColumns+`,reply_to,in_reply_to,msg_references,has_attachments
@@ -1677,7 +1679,7 @@ func (a *App) applyMaildirSyncCandidate(ctx context.Context, old maildirSyncCand
 			_, err := a.syncMaildirPathAliasLocked(ctx, old, mb, msg.FolderID, msg.RawPath, msg.IsRead, msg.IsStarred)
 			return err == nil, err
 		}
-		// 旧原文已消失且文件名也变了。仅凭 Message-ID 不能把新信绑定到旧正文。
+		// 仅凭 Message-ID 不能把新信绑定到旧正文。
 		same := true
 		if old.checkContent {
 			var err error
@@ -2178,10 +2180,20 @@ func unnamedTextAttachment(mediaType string) string {
 
 func parseMailPartDepth(header textproto.MIMEHeader, body io.Reader, parsed *parsedMail, depth int, partsRemaining *int, bytesRemaining *int64, resourcePart, namedBodyAllowed bool) error {
 	var path [maxMIMEMultipartDepth]int
-	return parseMIMEPart(header, body, parsed, path[:0], depth, partsRemaining, bytesRemaining, resourcePart, namedBodyAllowed, false, false)
+	return parseMIMEPart(header, body, parsed, path[:0], depth, partsRemaining, bytesRemaining, mimePartContext{
+		resourcePart: resourcePart, namedBodyAllowed: namedBodyAllowed,
+	})
 }
 
-func parseMIMEPart(header textproto.MIMEHeader, body io.Reader, parsed *parsedMail, path []int, depth int, partsRemaining *int, bytesRemaining *int64, resourcePart, namedBodyAllowed, insideAlternative, relatedResource bool) error {
+type mimePartContext struct {
+	resourcePart      bool
+	namedBodyAllowed  bool
+	insideAlternative bool
+	relatedResource   bool
+	relatedRoot       bool
+}
+
+func parseMIMEPart(header textproto.MIMEHeader, body io.Reader, parsed *parsedMail, path []int, depth int, partsRemaining *int, bytesRemaining *int64, partContext mimePartContext) error {
 	if depth >= maxMIMEMultipartDepth {
 		return nil
 	}
@@ -2196,14 +2208,19 @@ func parseMIMEPart(header textproto.MIMEHeader, body io.Reader, parsed *parsedMa
 		filename = mailPartFilename(typeHeader, "name", params)
 	}
 	isBodyType := mediaType == "text/html" || mediaType == "text/plain"
+	isMultipart := strings.HasPrefix(mediaType, "multipart/")
+	// RFC 2387 gives the selected root's role precedence over its disposition.
+	// Keep unsupported root media types and containers without a boundary on
+	// the existing path, which can preserve them as downloads.
+	relatedBody := partContext.relatedRoot && (isBodyType || (isMultipart && params["boundary"] != ""))
 	// A filename on a mixed part can be the only attachment marker. Keep
 	// accepting named text at the message root and in explicit body slots.
-	namedBody := isBodyType && namedBodyAllowed
-	if !namedBody && filename == "" && (hasMIMEFilenameHint(dispositionHeader, "filename") || hasMIMEFilenameHint(typeHeader, "name")) {
+	namedBody := isBodyType && partContext.namedBodyAllowed
+	if !relatedBody && !namedBody && filename == "" && (hasMIMEFilenameHint(dispositionHeader, "filename") || hasMIMEFilenameHint(typeHeader, "name")) {
 		filename = "attachment.bin"
 	}
-	isAttachment := disposition == "attachment" || resourcePart || (filename != "" && !namedBody)
-	if !isAttachment && strings.HasPrefix(mediaType, "multipart/") {
+	isAttachment := partContext.resourcePart || (!relatedBody && (disposition == "attachment" || (filename != "" && !namedBody)))
+	if !isAttachment && isMultipart {
 		boundary := params["boundary"]
 		if boundary == "" {
 			return nil
@@ -2238,8 +2255,9 @@ func parseMIMEPart(header textproto.MIMEHeader, body io.Reader, parsed *parsedMa
 			// but must never contribute text or HTML to the message body.
 			// multipart/report 只有首部件供阅读，后续诊断和退回原文
 			// 都是独立附件，不能占用缺失的另一种正文格式。
+			isRelated := mediaType == "multipart/related"
 			resource := mediaType == "multipart/report" && !firstPart
-			if mediaType == "multipart/related" {
+			if isRelated {
 				root := firstPart
 				if start != "" {
 					root = normalizeContentID(part.Header.Get("Content-ID")) == start
@@ -2248,9 +2266,13 @@ func parseMIMEPart(header textproto.MIMEHeader, body io.Reader, parsed *parsedMa
 				foundRoot = foundRoot || root
 			}
 			firstPart = false
-			allowNamedBody := (mediaType == "multipart/related" || mediaType == "multipart/report") && !resource
-			if err := parseMIMEPart(part.Header, part, parsed, append(path, partNumber), depth+1, partsRemaining, bytesRemaining,
-				resource, allowNamedBody, insideAlternative, mediaType == "multipart/related" && resource); err != nil {
+			if err := parseMIMEPart(part.Header, part, parsed, append(path, partNumber), depth+1, partsRemaining, bytesRemaining, mimePartContext{
+				resourcePart:      resource,
+				namedBodyAllowed:  mediaType == "multipart/report" && !resource,
+				insideAlternative: partContext.insideAlternative,
+				relatedResource:   isRelated && resource,
+				relatedRoot:       isRelated && !resource,
+			}); err != nil {
 				return err
 			}
 			if collectText && parsed.Text != "" {
@@ -2286,7 +2308,7 @@ func parseMIMEPart(header textproto.MIMEHeader, body io.Reader, parsed *parsedMa
 		contentID = normalizeContentID(header.Get("Content-ID"))
 	}
 	var alternativeResource string
-	if insideAlternative && parsed.selection != mimeHTMLOnly && (relatedResource || (contentID != "" && disposition != "attachment")) {
+	if partContext.insideAlternative && parsed.selection != mimeHTMLOnly && (partContext.relatedResource || (contentID != "" && disposition != "attachment")) {
 		alternativeResource = encodeExternalIMAPPartID(path)
 		// Keep the section even if decoding rejects the resource. A remote
 		// BODYSTRUCTURE listing can still include it and reuse its Content-ID.
@@ -2366,7 +2388,7 @@ func parseMIMEPart(header textproto.MIMEHeader, body io.Reader, parsed *parsedMa
 			filename = unnamedTextAttachment(mediaType)
 		}
 	}
-	if disposition != "attachment" && filename == "" && ((!resourcePart && strings.HasPrefix(mediaType, "text/")) || len(decoded) == 0) {
+	if disposition != "attachment" && filename == "" && ((!partContext.resourcePart && strings.HasPrefix(mediaType, "text/")) || len(decoded) == 0) {
 		return nil
 	}
 	if decodeErr != nil {
@@ -2413,7 +2435,9 @@ func parseMIMEAlternatives(mr *multipart.Reader, parsed *parsedMail, path []int,
 			selection: parsed.selection, Text: parsed.Text, HTML: parsed.HTML,
 			Attachments: parsed.Attachments, discardedAlternativeResources: parsed.discardedAlternativeResources,
 		}
-		if err := parseMIMEPart(part.Header, part, &candidate, append(path, branch), depth+1, partsRemaining, bytesRemaining, false, true, true, false); err != nil {
+		if err := parseMIMEPart(part.Header, part, &candidate, append(path, branch), depth+1, partsRemaining, bytesRemaining, mimePartContext{
+			namedBodyAllowed: true, insideAlternative: true,
+		}); err != nil {
 			return err
 		}
 		if parsed.Text == "" && candidate.Text != "" {
@@ -2752,6 +2776,8 @@ func decodeMIMEHeader(value string) string {
 // WordDecoder 给每个编码词传入独立的 bytes.Reader。短词直接转换，避免为每个词
 // 分配流式转换缓冲区和 io.Copy 的临时缓冲区。超长词和未知长度仍走流式路径。
 func headerCharsetReader(charset string, input io.Reader) (io.Reader, error) {
+	// RFC 2231 §5 允许编码词使用 charset*language，只有星号前的字符集参与解码。
+	charset, _, _ = strings.Cut(charset, "*")
 	src, ok := input.(*bytes.Reader)
 	if !ok || src.Len() > 1024 {
 		return charsetReader(charset, input)

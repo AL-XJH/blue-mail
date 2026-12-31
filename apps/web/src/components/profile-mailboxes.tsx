@@ -3,19 +3,22 @@ import { ApiError, errorMessage } from "@/lib/ui-errors"
 import * as React from "react"
 import { useIsMutating, useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
 import {
-  Copy,
-  Eye,
   ArrowDown,
   ArrowUp,
+  Check,
+  Copy,
+  Ellipsis,
+  Eye,
   GripVertical,
   KeyRound,
   Link2,
-  MoreHorizontal,
+  Mail,
+  PencilLine,
   Plus,
-  RefreshCcw,
+  Save,
   Search,
-  X,
   Trash2,
+  X,
 } from "lucide-react"
 import {
   api,
@@ -30,6 +33,8 @@ import {
   MailboxApplyOptions,
 } from "@/lib/api"
 import { cn } from "@/lib/utils"
+import { ActionLabel } from "@/components/action-label"
+import { RefreshIcon } from "@/components/refresh-icon"
 import { Button } from "@/components/ui/button"
 import { PasswordInput } from "@/components/ui/password-input"
 import { Input } from "@/components/ui/input"
@@ -71,7 +76,7 @@ import {
 import { ConfirmDialog } from "@/components/confirm-dialog"
 import { useOAuthRedirect } from "@/hooks/use-oauth-redirect"
 import { toast } from "@/hooks/use-toast"
-import { Field, EmptyState } from "@/components/profile-fields"
+import { Field, EmptyState, ProfileRetryAlert } from "@/components/profile-fields"
 import { refreshExternalImap } from "@/lib/profile-cache"
 import { authSessionGeneration } from "@/lib/auth-session"
 import {
@@ -96,6 +101,9 @@ export function MailboxManagement({
   failed,
   onRetry,
   applyOptions,
+  applyOptionsLoading,
+  applyOptionsFailed,
+  onRetryApplyOptions,
   applyPending,
   mailboxQuota,
   selectedMailboxId,
@@ -104,7 +112,11 @@ export function MailboxManagement({
   externalOutlookOAuthConfigured,
   externalAccounts,
   externalPending: accountPending,
+  externalLoading,
+  externalPaused,
   externalFailed,
+  onRetryExternal,
+  externalTestingId,
   externalSyncingId,
   onSelect,
   onCopy,
@@ -116,11 +128,15 @@ export function MailboxManagement({
   onTestExternal,
   onSyncExternal,
 }: {
-  mailboxes: Mailbox[]
+  // 仅能自助申请时不提供目录，不能把它当作已查到的空列表。
+  mailboxes: Mailbox[] | null
   loading: boolean
   failed: boolean
   onRetry: () => void
   applyOptions?: MailboxApplyOptions
+  applyOptionsLoading: boolean
+  applyOptionsFailed: boolean
+  onRetryApplyOptions: () => void
   applyPending: boolean
   mailboxQuota?: { used: number; limit: number }
   selectedMailboxId: string
@@ -129,7 +145,11 @@ export function MailboxManagement({
   externalOutlookOAuthConfigured: boolean
   externalAccounts: ExternalImapAccount[]
   externalPending: boolean
+  externalLoading: boolean
+  externalPaused: boolean
   externalFailed: boolean
+  onRetryExternal: () => void
+  externalTestingId: string
   externalSyncingId: string
   onSelect: (id: string) => void
   onCopy: (text: string) => void
@@ -164,8 +184,8 @@ export function MailboxManagement({
     }
   }, [folderVisibilityTarget, folderAccount])
   const canApply = !!applyOptions?.enabled && (applyOptions.domains || []).length > 0
-  const selectedMailbox = mailboxes.find((item) => item.id === selectedMailboxId)
-  const externalMailbox = selectedMailbox ?? mailboxes[0]
+  const selectedMailbox = mailboxes?.find((item) => item.id === selectedMailboxId)
+  const externalMailbox = selectedMailbox ?? mailboxes?.[0]
   const qc = useQueryClient()
   const reauthorizing = React.useRef<ExternalImapAccount | null>(null)
   const oauth = useOAuthRedirect(
@@ -233,11 +253,13 @@ export function MailboxManagement({
         <div className="flex flex-wrap items-end justify-between gap-3">
           <div className="min-w-0">
             <h2 className="text-base font-semibold tracking-tight">{uiText("邮箱账号")}</h2>
-            <p className="text-sm text-muted-foreground">
-              {uiText("管理可用于收发信的邮箱地址与当前发件身份。")}
-            </p>
+            {mailboxes && (
+              <p className="text-sm text-muted-foreground">
+                {uiText("管理可用于收发信的邮箱地址与当前发件身份。")}
+              </p>
+            )}
           </div>
-          <div className="flex flex-wrap items-center gap-2">
+          <div className="flex min-w-0 max-w-full flex-wrap items-center gap-2">
             {mailboxQuota && (
               <Badge variant="secondary" className="font-normal">
                 {uiText("邮箱额度{0}{1}", [
@@ -248,20 +270,31 @@ export function MailboxManagement({
                 ])}
               </Badge>
             )}
+            {applyOptionsLoading && !applyOptions && (
+              <span role="status" className="text-sm text-muted-foreground">
+                {uiText("正在加载邮箱申请选项…")}
+              </span>
+            )}
             {applyOptions?.enabled && (
               <ApplyMailboxDialog options={applyOptions} pending={applyPending} onApply={onApply} />
             )}
           </div>
         </div>
-        {failed && (
-          <div role="alert" className="flex items-center justify-between gap-2 text-sm">
-            {uiText("邮箱账号加载失败")}
-            <Button type="button" variant="outline" size="sm" onClick={onRetry} disabled={loading}>
-              {uiText("重试")}
-            </Button>
-          </div>
+        {applyOptionsFailed && (
+          <ProfileRetryAlert
+            retryLabel={uiText("重试加载申请选项")}
+            onRetry={onRetryApplyOptions}
+            disabled={applyOptionsLoading}
+          >
+            {uiText(applyOptions ? "邮箱申请选项刷新失败" : "邮箱申请选项加载失败")}
+          </ProfileRetryAlert>
         )}
-        {mailboxes.length > 0 ? (
+        {failed && (
+          <ProfileRetryAlert onRetry={onRetry} disabled={loading}>
+            {uiText("邮箱账号加载失败")}
+          </ProfileRetryAlert>
+        )}
+        {mailboxes?.length ? (
           <OwnedMailboxList
             key={selectedMailbox?.id}
             mailboxes={mailboxes}
@@ -275,6 +308,7 @@ export function MailboxManagement({
             {uiText("加载中...")}
           </div>
         ) : (
+          mailboxes &&
           !failed && (
             <EmptyState text={canApply ? "暂无邮箱账号，点击申请邮箱创建" : "暂无邮箱账号"} />
           )
@@ -283,14 +317,14 @@ export function MailboxManagement({
       {externalImapEnabled && (
         <Card className="overflow-hidden">
           <CardHeader className="gap-3 border-b border-border/70 pb-4">
-            <div className="flex flex-col gap-4 sm:flex-row sm:items-start sm:justify-between">
-              <div className="min-w-0">
+            <div className="flex flex-wrap items-start justify-between gap-4">
+              <div className="min-w-0 grow basis-60">
                 <CardTitle>{uiText("外部 IMAP 接入")}</CardTitle>
                 <p className="text-sm text-muted-foreground">
                   {uiText("接入其他邮箱，可选择同步到本地，或每次打开时直接从远端读取。")}
                 </p>
               </div>
-              <div className="shrink-0">
+              <div className="min-w-0 max-w-full">
                 <ExternalImapDialog
                   mailboxId={externalMailbox?.id || ""}
                   disabled={!externalMailbox}
@@ -299,9 +333,9 @@ export function MailboxManagement({
                 />
               </div>
             </div>
-            <div className="flex flex-col gap-2 text-xs text-muted-foreground sm:flex-row sm:items-center">
-              <span className="shrink-0">{uiText("或使用 OAuth")}</span>
-              <div className="flex flex-wrap items-center gap-2">
+            <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
+              <span>{uiText("或使用 OAuth")}</span>
+              <div className="flex min-w-0 max-w-full flex-wrap items-center gap-2">
                 <ExternalImapOAuthDialog
                   key={"gmail:" + externalMailbox?.id}
                   provider="gmail"
@@ -328,11 +362,7 @@ export function MailboxManagement({
             </div>
           </CardHeader>
           <CardContent className="p-0">
-            {externalAccounts.length === 0 && (
-              <div className="p-6">
-                <EmptyState text={uiText("暂无外部 IMAP 账号")} />
-              </div>
-            )}
+            {renderExternalAccountStatus()}
             {externalAccounts.length > 0 && (
               <>
                 <div className="border-b border-border/70 px-4 py-2 text-xs font-medium text-muted-foreground sm:px-5">
@@ -341,14 +371,16 @@ export function MailboxManagement({
                 <div className="divide-y divide-border/70">
                   {externalAccounts.map((account) => {
                     const local = account.storageMode === "local"
+                    const testing = externalTestingId === account.id
+                    const syncing = externalSyncingId === account.id
                     return (
                       <div
                         key={account.id}
                         data-external-account-id={account.id}
                         className="p-4 sm:p-5"
                       >
-                        <div className="flex flex-col gap-4 lg:flex-row lg:items-start lg:justify-between">
-                          <div className="min-w-0 space-y-1">
+                        <div className="flex flex-wrap items-start justify-between gap-4">
+                          <div className="min-w-0 grow basis-60 space-y-1">
                             <div className="flex flex-wrap items-center gap-2">
                               <div className="min-w-0 truncate text-sm font-medium">
                                 {account.name}
@@ -364,13 +396,12 @@ export function MailboxManagement({
                               {account.username}
                             </div>
                             <div className="truncate text-xs text-muted-foreground">
-                              {account.host}:{uiText("{0}", [account.port])} ·{" "}
-                              {account.tlsMode.toUpperCase()}
+                              {account.host}:{account.port} · {account.tlsMode.toUpperCase()}
                               {account.authMode === "oauth2"
                                 ? ` · ${externalOAuthProviderLabel(account.oauthProvider)}`
                                 : ""}
                             </div>
-                            {mailboxes.length > 1 && (
+                            {mailboxes && mailboxes.length > 1 && (
                               <div className="truncate text-xs text-muted-foreground">
                                 {uiText("归属邮箱：{0}", [
                                   mailboxes.find((item) => item.id === account.mailboxId)
@@ -392,35 +423,36 @@ export function MailboxManagement({
                           </div>
                           <div
                             data-external-account-actions
-                            className="flex shrink-0 flex-wrap items-center gap-2"
+                            className="flex min-w-0 max-w-full flex-wrap items-center gap-2"
                           >
                             <Button
                               type="button"
                               variant="outline"
                               size="sm"
+                              className="min-w-0 max-w-full"
                               disabled={externalPending}
                               onClick={() => onTestExternal(account)}
                             >
-                              <Link2 className="h-4 w-4" />
-                              {uiText("测试")}
+                              <ActionLabel
+                                icon={Link2}
+                                pendingText={testing ? uiText("测试中...") : undefined}
+                              >
+                                {uiText("测试")}
+                              </ActionLabel>
                             </Button>
                             {local && (
                               <Button
                                 type="button"
                                 variant="outline"
                                 size="sm"
+                                className="min-w-0 max-w-full"
                                 disabled={externalPending}
                                 onClick={() => onSyncExternal(account)}
                               >
-                                <RefreshCcw
-                                  className={cn(
-                                    "h-4 w-4",
-                                    externalSyncingId === account.id && "animate-spin"
-                                  )}
-                                />
-                                {externalSyncingId === account.id
-                                  ? uiText("同步中...")
-                                  : uiText("同步")}
+                                <RefreshIcon active={syncing} />
+                                <span className="truncate">
+                                  {syncing ? uiText("同步中...") : uiText("同步")}
+                                </span>
                               </Button>
                             )}
                             <ExternalImapDialog
@@ -435,13 +467,14 @@ export function MailboxManagement({
                             <DropdownMenu>
                               <DropdownMenuTrigger asChild>
                                 <Button
+                                  className="size-8"
                                   type="button"
                                   variant="ghost"
                                   size="icon"
                                   aria-label={uiText("更多操作")}
                                   disabled={externalPending}
                                 >
-                                  <MoreHorizontal className="h-4 w-4" />
+                                  <Ellipsis aria-hidden="true" />
                                 </Button>
                               </DropdownMenuTrigger>
                               <DropdownMenuContent align="end">
@@ -470,7 +503,7 @@ export function MailboxManagement({
                                 </DropdownMenuItem>
                                 <DropdownMenuSeparator />
                                 <DropdownMenuItem
-                                  className="text-destructive focus:text-destructive"
+                                  variant="destructive"
                                   onSelect={() => setDeleteExternalTarget(account)}
                                 >
                                   <Trash2 className="h-4 w-4" />
@@ -522,6 +555,39 @@ export function MailboxManagement({
       )}
     </div>
   )
+
+  function renderExternalAccountStatus() {
+    if (!mailboxes) return null
+    if (externalPaused || (externalLoading && !externalFailed)) {
+      return (
+        <div role="status" className="p-4 text-sm text-muted-foreground sm:p-5">
+          {uiText(externalPaused ? "联网后将继续加载外部 IMAP 账号" : "正在加载外部 IMAP 账号…")}
+        </div>
+      )
+    }
+    if (externalFailed) {
+      return (
+        <ProfileRetryAlert
+          className="p-4 sm:p-5"
+          retryLabel={uiText("重试加载外部账号")}
+          onRetry={onRetryExternal}
+          disabled={externalLoading}
+        >
+          {uiText(
+            externalAccounts.length
+              ? "外部 IMAP 账号刷新失败，当前显示上次加载的账号"
+              : "外部 IMAP 账号加载失败"
+          )}
+        </ProfileRetryAlert>
+      )
+    }
+    if (externalAccounts.length) return null
+    return (
+      <div className="p-6">
+        <EmptyState text={uiText("暂无外部 IMAP 账号")} />
+      </div>
+    )
+  }
 }
 
 const mailboxesPerPage = 25
@@ -603,18 +669,18 @@ function OwnedMailboxList({
         </div>
       )}
       {selectedMailbox && !rows.includes(selectedMailbox) && (
-        <div className="flex items-center gap-2 text-sm">
-          <span className="min-w-0 truncate" title={selectedMailbox.address}>
+        <div className="flex flex-wrap items-center gap-2 text-sm">
+          <span className="min-w-0 max-w-full truncate" title={selectedMailbox.address}>
             {uiText("当前发件身份：{0}", [selectedMailbox.address])}
           </span>
           <Button
             type="button"
             size="sm"
             variant="outline"
-            className="shrink-0"
+            className="min-w-0 max-w-full"
             onClick={() => changeSearch("")}
           >
-            {uiText("定位当前邮箱")}
+            <span className="truncate">{uiText("定位当前邮箱")}</span>
           </Button>
         </div>
       )}
@@ -624,7 +690,7 @@ function OwnedMailboxList({
         totalItems={matches.length}
         onPageChange={setPage}
       />
-      <div className="grid gap-2">
+      <div className="grid grid-cols-1 gap-2">
         {rows.map((m) => {
           const current = selectedMailbox?.id === m.id
           return (
@@ -633,8 +699,8 @@ function OwnedMailboxList({
               data-mailbox-id={m.id}
               className={cn("overflow-hidden", current && "border-brand/60")}
             >
-              <CardContent className="flex flex-col gap-3 p-4 sm:flex-row sm:items-center sm:justify-between">
-                <div className="flex min-w-0 items-center gap-3">
+              <CardContent className="flex flex-wrap items-center justify-between gap-3 p-4">
+                <div className="flex min-w-0 grow basis-52 items-center gap-3">
                   <div className="min-w-0">
                     <div className="truncate text-sm font-medium">{m.address}</div>
                     {m.displayName && (
@@ -645,25 +711,30 @@ function OwnedMailboxList({
                   </div>
                   {current && <Badge className="shrink-0">{uiText("当前")}</Badge>}
                 </div>
-                <div className="flex shrink-0 flex-wrap items-center gap-2 sm:justify-end">
+                <div className="flex min-w-0 max-w-full flex-wrap items-center gap-2">
                   {!current && (
                     <Button
                       variant="outline"
                       size="sm"
+                      className="min-w-0 max-w-full"
                       onClick={() => {
                         list.current?.scrollIntoView({ block: "start" })
                         onSelect(m.id)
                       }}
                     >
-                      {uiText("设为当前")}
+                      <ActionLabel icon={Check}>{uiText("设为当前")}</ActionLabel>
                     </Button>
                   )}
-                  <Button variant="outline" size="sm" onClick={() => onCopy(m.address)}>
-                    <Copy className="h-4 w-4" />
-                    {uiText("复制")}
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    className="min-w-0 max-w-full"
+                    onClick={() => onCopy(m.address)}
+                  >
+                    <ActionLabel icon={Copy}>{uiText("复制")}</ActionLabel>
                   </Button>
-                  <Button size="sm" onClick={() => onOpen(m.id)}>
-                    {uiText("进入邮箱")}
+                  <Button size="sm" className="min-w-0 max-w-full" onClick={() => onOpen(m.id)}>
+                    <ActionLabel icon={Mail}>{uiText("进入邮箱")}</ActionLabel>
                   </Button>
                 </div>
               </CardContent>
@@ -733,14 +804,14 @@ function ApplyMailboxDialog({
       {first && (
         <Button
           type="button"
+          className="min-w-0 max-w-full"
           disabled={pending}
           onClick={() => {
             setReviewed(first)
             setOpen(true)
           }}
         >
-          <Plus className="h-4 w-4" />
-          {uiText("申请邮箱")}
+          <ActionLabel icon={Plus}>{uiText("申请邮箱")}</ActionLabel>
         </Button>
       )}
       <DialogContent className="max-h-[92dvh] overflow-y-auto sm:max-w-lg">
@@ -794,7 +865,9 @@ function ApplyMailboxDialog({
               {uiText("取消")}
             </Button>
             <Button disabled={pending || !selected}>
-              {pending ? uiText("申请中...") : uiText("申请")}
+              <ActionLabel icon={Plus} pendingText={pending ? uiText("申请中...") : undefined}>
+                {uiText("申请")}
+              </ActionLabel>
             </Button>
           </DialogFooter>
         </form>
@@ -853,6 +926,7 @@ function ExternalImapOAuthDialog({
         type="button"
         variant={compact ? "ghost" : "outline"}
         size={compact ? "sm" : "default"}
+        className="min-w-0 max-w-full"
         disabled={disabled || pending || !configured}
         title={
           configured
@@ -861,7 +935,8 @@ function ExternalImapOAuthDialog({
         }
         onClick={() => setOpen(true)}
       >
-        {configured ? uiText(label) : `${uiText(label)} ${uiText("（未配置）")}`}
+        <span className="truncate">{uiText(label)}</span>
+        {!configured && <span className="shrink-0">{uiText("（未配置）")}</span>}
       </Button>
       <DialogContent className="max-h-[92dvh] overflow-y-auto sm:max-w-lg">
         <DialogHeader>
@@ -891,27 +966,29 @@ function ExternalImapOAuthDialog({
               "留空时用 OAuth 返回的授权身份。Outlook 建议填邮箱主地址（如 al-xjh@outlook.com）——微软返回的常常只是登录别名，别名连不上 IMAP；填了会优先用它登录。"
             )}
           </div>
-          <Field label={uiText("存储模式")}>
-            <Select
-              disabled={pending}
-              value={storageMode}
-              onValueChange={(value) => setStorageMode(value as ExternalImapStorageMode)}
-            >
+          <Select
+            disabled={pending}
+            value={storageMode}
+            onValueChange={(value) => setStorageMode(value as ExternalImapStorageMode)}
+          >
+            <Field label={uiText("存储模式")}>
               <SelectTrigger>
                 <SelectValue />
               </SelectTrigger>
-              <SelectContent>
-                <SelectItem value="local">{uiText("同步到本地")}</SelectItem>
-                <SelectItem value="remote">{uiText("远端直连")}</SelectItem>
-              </SelectContent>
-            </Select>
-          </Field>
+            </Field>
+            <SelectContent>
+              <SelectItem value="local">{uiText("同步到本地")}</SelectItem>
+              <SelectItem value="remote">{uiText("远端直连")}</SelectItem>
+            </SelectContent>
+          </Select>
           <DialogFooter className="gap-2 [&>button]:w-full sm:[&>button]:w-auto">
             <Button type="button" variant="outline" onClick={() => changeOpen(false)}>
               {uiText("取消")}
             </Button>
             <Button disabled={pending || !configured || !selectedMailbox}>
-              {pending ? uiText("跳转中...") : uiText("前往授权")}
+              <ActionLabel icon={KeyRound} pendingText={pending ? uiText("跳转中...") : undefined}>
+                {uiText("前往授权")}
+              </ActionLabel>
             </Button>
           </DialogFooter>
         </form>
@@ -1040,17 +1117,13 @@ function ExternalImapDialog({
         type="button"
         variant={account ? "outline" : "default"}
         size={account ? "sm" : "default"}
+        className="min-w-0 max-w-full"
         disabled={disabled || pending}
         onClick={openDialog}
       >
-        {account ? (
-          uiText("编辑")
-        ) : (
-          <>
-            <Plus className="h-4 w-4" />
-            {uiText("添加外部邮箱")}
-          </>
-        )}
+        <ActionLabel icon={account ? PencilLine : Plus}>
+          {account ? uiText("编辑") : uiText("添加外部邮箱")}
+        </ActionLabel>
       </Button>
       <DialogContent className="max-h-[92dvh] overflow-y-auto sm:max-w-xl">
         <DialogHeader>
@@ -1101,45 +1174,45 @@ function ExternalImapDialog({
                 onChange={(event) => setPort(event.target.value)}
               />
             </Field>
-            <Field label={uiText("加密方式")}>
-              <Select
-                value={tlsMode}
-                disabled={pending || conflict || oauthAccount}
-                onValueChange={(value) => {
-                  const next = value as ExternalImapTlsMode
-                  setPort((current) =>
-                    Number(current) === defaultExternalPort(tlsMode)
-                      ? String(defaultExternalPort(next))
-                      : current
-                  )
-                  setTlsMode(next)
-                }}
-              >
+            <Select
+              value={tlsMode}
+              disabled={pending || conflict || oauthAccount}
+              onValueChange={(value) => {
+                const next = value as ExternalImapTlsMode
+                setPort((current) =>
+                  Number(current) === defaultExternalPort(tlsMode)
+                    ? String(defaultExternalPort(next))
+                    : current
+                )
+                setTlsMode(next)
+              }}
+            >
+              <Field label={uiText("加密方式")}>
                 <SelectTrigger>
                   <SelectValue />
                 </SelectTrigger>
-                <SelectContent>
-                  <SelectItem value="tls">SSL/TLS</SelectItem>
-                  <SelectItem value="starttls">STARTTLS</SelectItem>
-                  <SelectItem value="plain">{uiText("不加密")}</SelectItem>
-                </SelectContent>
-              </Select>
-            </Field>
-            <Field label={uiText("存储模式")}>
-              <Select
-                disabled={pending || conflict}
-                value={storageMode}
-                onValueChange={(value) => setStorageMode(value as ExternalImapStorageMode)}
-              >
+              </Field>
+              <SelectContent>
+                <SelectItem value="tls">SSL/TLS</SelectItem>
+                <SelectItem value="starttls">STARTTLS</SelectItem>
+                <SelectItem value="plain">{uiText("不加密")}</SelectItem>
+              </SelectContent>
+            </Select>
+            <Select
+              disabled={pending || conflict}
+              value={storageMode}
+              onValueChange={(value) => setStorageMode(value as ExternalImapStorageMode)}
+            >
+              <Field label={uiText("存储模式")}>
                 <SelectTrigger>
                   <SelectValue />
                 </SelectTrigger>
-                <SelectContent>
-                  <SelectItem value="local">{uiText("同步到本地")}</SelectItem>
-                  <SelectItem value="remote">{uiText("远端直连")}</SelectItem>
-                </SelectContent>
-              </Select>
-            </Field>
+              </Field>
+              <SelectContent>
+                <SelectItem value="local">{uiText("同步到本地")}</SelectItem>
+                <SelectItem value="remote">{uiText("远端直连")}</SelectItem>
+              </SelectContent>
+            </Select>
           </div>
           {!oauthAccount && (
             <Field label={account ? uiText("密码（留空则不修改）") : uiText("密码")}>
@@ -1179,7 +1252,9 @@ function ExternalImapDialog({
               {uiText("取消")}
             </Button>
             <Button disabled={conflict || pending || !mailboxId}>
-              {pending ? uiText("保存中...") : uiText("保存")}
+              <ActionLabel icon={Save} pendingText={pending ? uiText("保存中...") : undefined}>
+                {uiText("保存")}
+              </ActionLabel>
             </Button>
           </DialogFooter>
         </form>
@@ -1364,7 +1439,7 @@ function ExternalFolderVisibilityDialog({
         </div>
         {items.length > 0 && (
           <div className="space-y-2">
-            <div className="flex items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center justify-between gap-2">
               <span role="status" className="text-xs tabular-nums text-muted-foreground">
                 {uiText("显示 {0} · 隐藏 {1}", [
                   items.length - changes.hiddenCount,
@@ -1375,10 +1450,11 @@ function ExternalFolderVisibilityDialog({
                 type="button"
                 variant="outline"
                 size="sm"
+                className="min-w-0 max-w-full"
                 disabled={saving || !changed}
                 onClick={() => setDraft(null)}
               >
-                {uiText("撤销全部更改")}
+                <span className="truncate">{uiText("撤销全部更改")}</span>
               </Button>
             </div>
             {(items.length > 8 || search) && (
@@ -1411,17 +1487,9 @@ function ExternalFolderVisibilityDialog({
             <div className="py-4 text-sm text-muted-foreground">{uiText("加载中...")}</div>
           )}
           {!loading && folders.isError && (
-            <div role="alert" className="flex items-center justify-between gap-2 text-sm">
+            <ProfileRetryAlert disabled={saving} onRetry={() => void folders.refetch()}>
               {uiText("文件夹加载失败")}
-              <Button
-                type="button"
-                variant="outline"
-                disabled={saving}
-                onClick={() => void folders.refetch()}
-              >
-                {uiText("重试")}
-              </Button>
-            </div>
+            </ProfileRetryAlert>
           )}
           {!loading && folders.isSuccess && items.length === 0 && (
             <div className="py-4 text-sm text-muted-foreground">{uiText("没有可显示的文件夹")}</div>
@@ -1487,25 +1555,25 @@ function ExternalFolderVisibilityDialog({
                     type="button"
                     variant="ghost"
                     size="icon"
-                    className="h-7 w-7"
+                    className="size-8"
                     disabled={!canSort || index === 0}
                     aria-label={uiText("上移")}
                     title={uiText("上移")}
                     onClick={() => moveFolderBy(item.name, -1)}
                   >
-                    <ArrowUp className="h-4 w-4" />
+                    <ArrowUp aria-hidden="true" />
                   </Button>
                   <Button
                     type="button"
                     variant="ghost"
                     size="icon"
-                    className="h-7 w-7"
+                    className="size-8"
                     disabled={!canSort || index === items.length - 1}
                     aria-label={uiText("下移")}
                     title={uiText("下移")}
                     onClick={() => moveFolderBy(item.name, 1)}
                   >
-                    <ArrowDown className="h-4 w-4" />
+                    <ArrowDown aria-hidden="true" />
                   </Button>
                 </div>
                 <Switch
@@ -1542,7 +1610,9 @@ function ExternalFolderVisibilityDialog({
               save.mutate({ ...changes, generation: authSessionGeneration(), baseline: original })
             }}
           >
-            {saving ? uiText("保存中...") : uiText("保存")}
+            <ActionLabel icon={Save} pendingText={saving ? uiText("保存中...") : undefined}>
+              {uiText("保存")}
+            </ActionLabel>
           </Button>
         </DialogFooter>
       </DialogContent>

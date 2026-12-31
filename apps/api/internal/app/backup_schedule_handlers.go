@@ -116,7 +116,8 @@ func (a *App) handlePreviewBackupSchedule(w http.ResponseWriter, r *http.Request
 	after := a.now()
 	for len(items) < 5 {
 		var next time.Time
-		if len(items) == 0 && plan.NextRunAt != nil {
+		// A saved plan may have a pending occurrence. Preview only future dates.
+		if len(items) == 0 && plan.NextRunAt != nil && plan.NextRunAt.After(after) {
 			next = *plan.NextRunAt
 		} else {
 			next, err = nextBackupSchedulePeriod(after, plan)

@@ -34,6 +34,26 @@ export function constrainMailStyleSheets(doc: Document) {
   }
 }
 
+// 先从内到外露出查找命中或目录锚点，再把正文中的实际位置交给外层阅读器。
+export function revealMailTarget(target: Range | Element) {
+  const node = "nodeType" in target ? target : target.startContainer
+  const root = node.ownerDocument?.scrollingElement
+  const view = node.ownerDocument?.defaultView
+  let rect = target.getBoundingClientRect()
+  for (let box = node.parentElement; box && box !== root; box = box.parentElement) {
+    const height = box.clientHeight
+    if (!height || box.scrollHeight <= height) continue
+    const overflow = view?.getComputedStyle(box).overflowY
+    if (overflow !== "auto" && overflow !== "scroll" && overflow !== "overlay") continue
+    const top = rect.top - box.getBoundingClientRect().top - box.clientTop
+    if (top >= 0 && top < height && top + rect.height <= height) continue
+    // 邮件可能设置平滑滚动。立即定位并重新测量，计入边界处实际能滚动的距离。
+    box.scrollBy({ top: top - Math.max(0, (height - rect.height) / 2), behavior: "instant" })
+    rect = target.getBoundingClientRect()
+  }
+  return rect.top
+}
+
 // 样式类和仅有高度的高清图要等解码、布局后才能判断是否被压窄。
 // 宽度改变时先还原发件人的高度，让媒体查询重新决定横幅的尺寸。
 export function createMailBannerFitter(doc: Document) {
@@ -223,7 +243,7 @@ const plainTextBlockTags = new Set([
   "H6",
 ])
 
-function elementPlainText(root: Element) {
+function elementPlainText(root: Element, preserveWhitespace = false) {
   const parts: string[] = []
   const walk = (node: Node) => {
     if (node.nodeType === Node.TEXT_NODE) {
@@ -239,6 +259,10 @@ function elementPlainText(root: Element) {
     if (element.tagName === "SCRIPT" || element.tagName === "STYLE") return
     element.childNodes.forEach(walk)
     if (plainTextBlockTags.has(element.tagName)) parts.push("\n")
+  }
+  if (preserveWhitespace) {
+    root.childNodes.forEach(walk)
+    return parts.join("")
   }
   walk(root)
   return parts.join("").trim()
@@ -312,7 +336,8 @@ function foldMailQuotes(doc: Document, language: Language) {
   }
   for (const element of Array.from(doc.body.children)) {
     if (!["P", "PRE"].includes(element.tagName)) continue
-    const text = elementPlainText(element)
+    const preformatted = element.tagName === "PRE"
+    const text = elementPlainText(element, preformatted)
     const markerMatch = markerPattern.exec(text)
     const marker = markerMatch?.index ?? -1
     if (marker < 0 || (marker > 0 && text[marker - 1] !== "\n")) continue
@@ -332,9 +357,18 @@ function foldMailQuotes(doc: Document, language: Language) {
     if ([element, ...siblings].some((node) => node.querySelector(":not(br)"))) continue
     const history = [tail, ...siblingTexts].join("\n\n")
     const quote = doc.createElement("blockquote")
-    quote.innerHTML = plainTextToHtml(history.replace(/^> ?/gm, ""))
-    if (marker > 0) {
-      element.innerHTML = plainTextToHtmlFragment(text.slice(0, marker))
+    const quotedText = history.replace(/^> ?/gm, "")
+    if (preformatted) {
+      // 保留纯文本布局，同时让引用中的裸链接沿用阅读器的链接处理。
+      quote.className = "mail-plain-quote"
+      quote.textContent = quotedText
+    } else {
+      quote.innerHTML = plainTextToHtml(quotedText)
+    }
+    const reply = text.slice(0, marker)
+    if (reply.trim()) {
+      if (preformatted) element.textContent = reply
+      else element.innerHTML = plainTextToHtmlFragment(reply)
       element.after(quote)
     } else {
       element.replaceWith(quote)
@@ -383,7 +417,7 @@ function mailFrameBaseStyle() {
   /* 只对长串启用换行，不折叠 pre 的换行与缩进。 */
   [data-lq-wrap] { overflow-wrap: anywhere !important; text-wrap-mode: wrap !important; }
   @supports not (text-wrap-mode: wrap) {
-    [data-lq-wrap]:not(pre, pre *) { white-space: normal !important; }
+    [data-lq-wrap]:not(pre, pre *, .mail-plain-quote, .mail-plain-quote *) { white-space: normal !important; }
   }
   body {
     box-sizing: border-box;
@@ -408,6 +442,7 @@ function mailFrameBaseStyle() {
   ::highlight(mail-find) { color: #422006; background-color: #fde68a; }
   ::highlight(mail-current) { color: #fff; background-color: #2332a9; }
   blockquote { margin: 16px 0; padding-inline-start: 16px; border-inline-start: 3px solid #d1d5db; }
+  .mail-plain-quote { white-space: pre-wrap; }
   .mail-quoted-history { margin-top: 20px; }
   .mail-quoted-history > summary { cursor: pointer; color: #6b7280; font-size: 13px; }
   @media (max-width: 640px) {

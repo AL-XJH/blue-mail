@@ -38,7 +38,7 @@ const suggestions = [
 type Preview = { title: string; text: string; sourceId?: string }
 
 const errorNotice =
-  "rounded-lg border border-destructive/25 bg-destructive/10 px-3 py-2 text-sm leading-5 text-destructive dark:text-rose-300"
+  "rounded-lg border border-destructive/25 bg-destructive/10 px-3 py-2 text-sm leading-5 text-destructive"
 
 type TemplateProps = {
   replacing: boolean
@@ -210,8 +210,8 @@ function Templates({
               <Button
                 ref={draftEntry}
                 type="button"
-                variant="secondary"
-                className="h-auto min-w-0 justify-start gap-3 rounded-xl border-brand/20 bg-brand-soft px-3 py-2 text-left whitespace-normal text-foreground hover:bg-brand-soft/70 sm:col-span-2 motion-reduce:transition-none"
+                variant="outline"
+                className="h-auto min-w-0 justify-start gap-3 px-3 py-2 text-left whitespace-normal sm:col-span-2"
                 onClick={() => {
                   lastSuggestion.current = null
                   setDrafts(true)
@@ -237,7 +237,7 @@ function Templates({
                 type="button"
                 variant="outline"
                 aria-label={uiText(title)}
-                className="grid h-auto min-w-0 grid-cols-[1fr_auto] justify-stretch gap-x-2 gap-y-1 rounded-xl px-3 py-2.5 text-left motion-reduce:transition-none"
+                className="grid h-auto min-w-0 grid-cols-[1fr_auto] justify-stretch gap-x-2 gap-y-1 px-3 py-2.5 text-left"
                 onClick={() => {
                   lastSuggestion.current = title
                   setPreview({ title, text })
@@ -427,7 +427,7 @@ const DraftTemplates = React.memo(function DraftTemplates({
             variant="ghost"
             aria-label={uiText("清除草稿搜索")}
             className={cn(
-              "absolute top-1/2 right-1 size-8 -translate-y-1/2 text-muted-foreground",
+              "absolute top-1/2 right-1 size-8 -translate-y-1/2",
               !page.q && "peer-placeholder-shown:hidden"
             )}
             onClick={clearSearch}
@@ -469,7 +469,7 @@ const DraftTemplates = React.memo(function DraftTemplates({
             type="button"
             key={id}
             variant="outline"
-            className="grid h-auto min-w-0 grid-cols-[1fr_auto] justify-stretch gap-x-2 gap-y-1 rounded-xl border-border/80 px-3 py-2 text-left shadow-none hover:shadow-none disabled:opacity-100 motion-reduce:transition-none"
+            className="grid h-auto min-w-0 grid-cols-[1fr_auto] justify-stretch gap-x-2 gap-y-1 px-3 py-2 text-left"
             aria-label={uiText("预览草稿 {0}", [subject])}
             disabled={loadingId === id}
             onClick={(event) => {

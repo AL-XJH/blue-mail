@@ -1,5 +1,7 @@
 import * as React from "react"
 import { useMutation, useQueryClient } from "@tanstack/react-query"
+import { Upload, X } from "lucide-react"
+import { ActionLabel } from "@/components/action-label"
 import { Button } from "@/components/ui/button"
 import { Checkbox } from "@/components/ui/checkbox"
 import { DialogContent, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog"
@@ -257,7 +259,9 @@ export default function ContactImport({
               setStopping(true)
             }}
           >
-            {uiText(stopping ? "正在停止…" : "停止后续导入")}
+            <ActionLabel icon={X} pendingText={stopping ? uiText("正在停止…") : undefined}>
+              {uiText("停止后续导入")}
+            </ActionLabel>
           </Button>
         ) : (
           <>
@@ -265,7 +269,12 @@ export default function ContactImport({
               {uiText("关闭")}
             </Button>
             <Button type="button" disabled={disabled || reading || !chosen.length} onClick={start}>
-              {uiText("导入已选（{0}）", [chosen.length])}
+              <ActionLabel
+                icon={Upload}
+                pendingText={reading ? uiText("正在读取文件…") : undefined}
+              >
+                {uiText("导入已选（{0}）", [chosen.length])}
+              </ActionLabel>
             </Button>
           </>
         )}

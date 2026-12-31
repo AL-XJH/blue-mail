@@ -287,9 +287,10 @@ func (a *App) cleanupExpiredRows(ctx context.Context) {
 	if err := a.pruneBeforeUTC(ctx, "mailbox_creation_events", "created_at", now.Add(-mailboxCreationEventRetention)); err != nil {
 		a.log.Warn("failed to prune mailbox creation events", "error", err)
 	}
-	// Only terminal rows: queued and sending items are still the worker's business.
+	// 中继暂停时，待重试的 failed 行可能长期不更新。清理记录和报文都要保留它们。
+	excludeRetries := " AND NOT (" + a.sendQueueOutcomeSQL(sendQueueRetryWhere) + ")"
 	queueCutoff := queueTimestamp(now.Add(-sendQueueRetention))
-	if _, err := a.db.ExecContext(ctx, `DELETE FROM send_queue WHERE updated_at<? AND status IN ('delivered','failed','canceled')`, queueCutoff); err != nil {
+	if _, err := a.db.ExecContext(ctx, `DELETE FROM send_queue WHERE updated_at<? AND status IN ('delivered','failed','canceled')`+excludeRetries, queueCutoff); err != nil {
 		a.log.Warn("failed to prune terminal send queue rows", "error", err)
 	}
 	// 审计行含 recipients_json、mail_from 和错误文本；每封外发写 1–3 行，
@@ -304,12 +305,10 @@ func (a *App) cleanupExpiredRows(ctx context.Context) {
 	if err := a.pruneBeforeUTC(ctx, "external_imap_pending_fetches", "updated_at", now.Add(-externalIMAPPendingRetention)); err != nil {
 		a.log.Warn("failed to prune external imap pending fetches", "error", err)
 	}
-	// 永久失败的行留着是为了「重试」，但整封 base64（含附件）没必要留 30 天：
-	// 一周后清报文，重试入口会明确报「报文已清理，请重新发送」，claim 路径也有
-	// 空报文守卫，不会发空信。
 	a.pruneBackupHistory(ctx, now.Add(-backupHistoryRetention))
+	// 终态失败的报文保留一周供手动重试。
 	failedPayloadCutoff := queueTimestamp(now.Add(-failedSendPayloadRetention))
-	if _, err := a.db.ExecContext(ctx, `UPDATE send_queue SET mime_base64='' WHERE status='failed' AND updated_at<? AND mime_base64<>''`, failedPayloadCutoff); err != nil {
+	if _, err := a.db.ExecContext(ctx, `UPDATE send_queue SET mime_base64='' WHERE status='failed' AND updated_at<? AND mime_base64<>''`+excludeRetries, failedPayloadCutoff); err != nil {
 		a.log.Warn("failed to prune failed send payloads", "error", err)
 	}
 }

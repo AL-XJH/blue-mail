@@ -5,7 +5,7 @@ import { cva, type VariantProps } from "class-variance-authority"
 import { cn } from "@/lib/utils"
 
 const buttonVariants = cva(
-  "inline-flex items-center justify-center gap-2 whitespace-nowrap rounded-lg text-sm font-medium transition-[color,background-color,border-color,box-shadow,translate,scale] focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-background disabled:pointer-events-none disabled:opacity-50 disabled:active:translate-y-0 disabled:active:scale-100 motion-safe:active:translate-y-px motion-safe:active:scale-[0.99] active:shadow-none [&_svg]:pointer-events-none [&_svg]:size-4 [&_svg]:shrink-0",
+  "ui-button inline-flex items-center justify-center gap-2 whitespace-nowrap rounded-lg text-sm font-medium transition-[color,background-color,border-color,box-shadow,translate,scale] focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-background disabled:pointer-events-none disabled:opacity-50 disabled:active:translate-y-0 disabled:active:scale-100 motion-safe:active:translate-y-px motion-safe:active:scale-[0.99] active:shadow-none [&_svg]:pointer-events-none [&_svg]:size-4 [&_svg]:shrink-0",
   {
     variants: {
       variant: {
@@ -19,15 +19,30 @@ const buttonVariants = cva(
           "border border-transparent bg-secondary text-secondary-foreground shadow-[var(--control-shadow)] hover:bg-secondary/75 hover:shadow-[var(--control-shadow-hover)] active:bg-secondary",
         ghost:
           "border border-transparent hover:bg-accent/80 hover:text-accent-foreground active:bg-accent",
-        link: "text-primary underline-offset-4 hover:underline motion-safe:active:translate-y-0 motion-safe:active:scale-100",
+        link: "text-brand-strong underline-offset-4 hover:underline motion-safe:active:translate-y-0 motion-safe:active:scale-100",
       },
       size: {
         default: "h-9 px-4 py-2",
-        sm: "h-8 rounded-lg px-3 text-xs",
-        lg: "h-10 rounded-lg px-8",
-        icon: "h-9 w-9",
+        sm: "h-8 gap-1.5 px-3 text-xs",
+        lg: "h-10 px-8",
+        icon: "size-9 shrink-0",
       },
     },
+    compoundVariants: [
+      {
+        variant: "ghost",
+        size: "icon",
+        className:
+          "text-icon-muted hover:text-icon-hover focus-visible:text-icon-hover aria-pressed:text-icon-selected data-[state=open]:text-icon-selected",
+      },
+      // 列表与工具栏保留轻量的危险图标，带文字的删除与确认仍使用实心底色。
+      {
+        variant: "destructive",
+        size: "icon",
+        className:
+          "bg-transparent text-destructive hover:bg-destructive/10 active:bg-destructive/20",
+      },
+    ],
     defaultVariants: {
       variant: "default",
       size: "default",

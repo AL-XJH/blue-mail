@@ -88,7 +88,7 @@ func TestExternalDatabasePermanentDelete(t *testing.T) {
 			count(a, "SELECT COUNT(*) FROM messages WHERE id='m'", 1)
 			count(a, "SELECT COUNT(*) FROM external_imap_messages WHERE local_message_id='m'", 2)
 			count(a, "SELECT COUNT(*) FROM "+tombstones, 1)
-			count(a, "SELECT COUNT(*) FROM scheduled_sends WHERE mailbox_id='a' AND payload_json='{}'", 3)
+			count(a, "SELECT COUNT(*) FROM scheduled_sends WHERE mailbox_id='a' AND payload_json='{}' AND batch_revoked=0", 3)
 			exec("DROP TABLE delete_guard")
 			if err := deleteMail(expected); err != nil {
 				t.Fatal("permanent delete with mappings:", err)
@@ -97,7 +97,7 @@ func TestExternalDatabasePermanentDelete(t *testing.T) {
 			count(a, "SELECT COUNT(*) FROM external_imap_messages WHERE local_message_id='m'", 0)
 			count(a, "SELECT COUNT(*) FROM "+tombstones, 2)
 			count(a, "SELECT COUNT(*) FROM "+tombstones+" WHERE remote_folder='Trash' AND created_at='2000-01-01T00:00:00Z'", 1)
-			count(a, "SELECT COUNT(*) FROM scheduled_sends WHERE mailbox_id='a' AND status='canceled' AND draft_id IS NULL AND payload_json=''", 2)
+			count(a, "SELECT COUNT(*) FROM scheduled_sends WHERE mailbox_id='a' AND status='canceled' AND draft_id IS NULL AND payload_json='' AND batch_revoked=1", 2)
 			count(a, "SELECT COUNT(*) FROM scheduled_sends WHERE id='claimed' AND status='sending' AND updated_at='claim' AND payload_json=''", 1)
 			count(a, "SELECT COUNT(*) FROM scheduled_sends WHERE id='other' AND status='pending' AND payload_json='{}'", 1)
 			dst = restore()

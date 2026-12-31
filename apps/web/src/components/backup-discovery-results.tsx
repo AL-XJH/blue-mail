@@ -5,7 +5,7 @@ import type { BackupDestination, BackupUploadJob } from "@/lib/api-types"
 import { uiText, useLanguage } from "@/lib/language"
 import { errorMessage } from "@/lib/ui-errors"
 import { formatBytes, formatDateTime } from "@/lib/utils"
-import { Empty, ListSkeleton } from "@/components/admin-fields"
+import { AdminRetryButton, Empty, ListSkeleton } from "@/components/admin-fields"
 import { BackupRestoreDialog } from "@/components/backup-restore-dialog"
 import { Button } from "@/components/ui/button"
 
@@ -66,13 +66,7 @@ export function BackupDiscoveryResults({
           <div role="alert">
             <Empty state="error" text={errorMessage(entries.error)} />
           </div>
-          <Button
-            variant="outline"
-            disabled={entries.isFetching}
-            onClick={() => void entries.refetch()}
-          >
-            {uiText("重试")}
-          </Button>
+          <AdminRetryButton disabled={entries.isFetching} onClick={() => void entries.refetch()} />
         </div>
       )}
       {entries.data && !entries.data.items.length && (
@@ -120,9 +114,10 @@ export function BackupDiscoveryResults({
         </div>
       ))}
       {(cursors.length > 1 || entries.data?.nextCursor) && (
-        <div className="flex flex-wrap gap-2">
+        <div className="flex flex-wrap items-center gap-2">
           <Button
             variant="outline"
+            size="sm"
             disabled={cursors.length === 1 || entries.isFetching}
             onClick={() =>
               setCursors((current) => (current.length > 1 ? current.slice(0, -1) : current))
@@ -132,6 +127,7 @@ export function BackupDiscoveryResults({
           </Button>
           <Button
             variant="outline"
+            size="sm"
             disabled={!entries.data?.nextCursor || entries.isFetching}
             onClick={() => {
               const next = entries.data?.nextCursor
@@ -144,7 +140,7 @@ export function BackupDiscoveryResults({
             {uiText("下一页")}
           </Button>
           {entries.isFetching && !entries.isPending && (
-            <span role="status" className="self-center text-sm text-muted-foreground">
+            <span role="status" className="text-xs text-muted-foreground">
               {uiText("正在加载...")}
             </span>
           )}

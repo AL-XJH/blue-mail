@@ -61,12 +61,11 @@ export default function MiniAppMessageBody({
             <Button
               asChild
               key={item.id}
-              variant="ghost"
-              size="sm"
-              className="h-auto min-h-11 w-full justify-start gap-2 whitespace-normal border-border/80 bg-card px-3 py-2 text-left text-sm font-normal hover:border-brand/30 hover:bg-brand-soft/50"
+              variant="outline"
+              className="h-auto min-h-11 w-full justify-start whitespace-normal px-3 text-left"
             >
               <a href={attachmentHref(message, item.id)} download={item.filename}>
-                <Paperclip className="size-4 shrink-0 text-brand-strong" />
+                <Paperclip />
                 <span className="min-w-0 wrap-anywhere leading-5">{item.filename}</span>
               </a>
             </Button>
@@ -77,7 +76,7 @@ export default function MiniAppMessageBody({
         <div className="border-t border-border/70 p-3 pb-[calc(0.75rem+max(env(safe-area-inset-bottom),var(--tg-safe-area-inset-bottom,0px)))]">
           <Button
             type="button"
-            className="h-11 w-full bg-brand-strong text-base font-semibold text-background hover:bg-brand-strong/90 active:bg-brand-strong/90"
+            className="h-auto min-h-11 w-full wrap-anywhere whitespace-normal text-base"
             onClick={() => onReply(replyTarget(message, sent))}
           >
             <Reply className="size-4" /> {uiText("回复")}

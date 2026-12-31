@@ -344,11 +344,19 @@ func (a *App) translateTexts(ctx context.Context, texts []string, target string)
 
 	if provider == translateProviderAI {
 		translated, err := cfg.aiTranslateTexts(ctx, gather(texts, pending), target)
-		if err == nil {
+		if err == nil || err == errTranslateAIBudget {
+			remaining := pending[:0]
 			for n, i := range pending {
+				if translated[n] == "" {
+					remaining = append(remaining, i)
+					continue
+				}
 				save(i, translated[n])
 			}
-			return out, "ai", translateProviderAI, nil
+			pending = remaining
+			if len(pending) == 0 {
+				return out, "ai", translateProviderAI, nil
+			}
 		}
 		// 退回内置引擎时用 builtin 的缓存键，别把免费接口的译文写进 AI 的缓存位。
 		if a.log != nil {
@@ -356,8 +364,8 @@ func (a *App) translateTexts(ctx context.Context, texts []string, target string)
 		}
 		// 冷却一小段时间：AI 端点挂了（密钥错、限流、网络不通）时不能让每个
 		// 请求都白等 30 秒超时再退回免费接口。
-		// 请求上下文结束（客户端断开、总预算耗尽）不是上游健康信号，不触发冷却。
-		if ctx.Err() == nil {
+		// 客户端断开或本地时限耗尽不代表上游异常。
+		if ctx.Err() == nil && err != errTranslateAIBudget {
 			translateAIStartCooldown(scope, a.now())
 		}
 		scope = translateProviderBuiltin

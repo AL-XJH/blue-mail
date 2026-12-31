@@ -1,9 +1,11 @@
 package app
 
 import (
+	"encoding/base64"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"net/mail"
 	"strings"
 	"testing"
 	"time"
@@ -54,12 +56,58 @@ func TestPlainMailHTMLReadingDirection(t *testing.T) {
 	}
 }
 
+func composeTestClient(t *testing.T, a *App) *testClient {
+	t.Helper()
+	server := httptest.NewServer(a.Router())
+	t.Cleanup(server.Close)
+	return loginAs(t, server, "admin@blue-mail.local", "ChangeMe123!")
+}
+
+func TestHTMLComposePlainText(t *testing.T) {
+	a := newTestApp(t)
+	stopTestWorkers(a)
+	client := composeTestClient(t, a)
+	mailboxID := adminMailboxIDForTest(t, a)
+	const rich = "<table><tr><td>12</td><td>34</td></tr></table><p>R&amp;D<br>&amp;lt;</p>"
+	for _, tc := range []struct{ name, text, want string }{
+		{"html_only", "", "12 34\n\nR&D\n&lt;"},
+		{"explicit_text", "Notes  A &amp; B", "Notes  A &amp; B"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			payload := map[string]any{"mailboxId": mailboxID, "to": []string{"reader@example.test"}, "subject": tc.name, "html": rich}
+			if tc.text != "" {
+				payload["text"] = tc.text
+			}
+			var sent MailMessage
+			if code := client.do("POST", "/api/mail/send", payload, &sent); code != http.StatusCreated {
+				t.Fatalf("send status=%d", code)
+			}
+			var encoded string
+			if err := a.db.QueryRow("SELECT mime_base64 FROM send_queue WHERE sent_message_id=?", sent.ID).Scan(&encoded); err != nil {
+				t.Fatal(err)
+			}
+			msg, err := mail.ReadMessage(base64.NewDecoder(base64.StdEncoding, strings.NewReader(encoded)))
+			if err != nil {
+				t.Fatal(err)
+			}
+			parts, err := a.readMaildirParts(msg, mimeFullMessage)
+			if err != nil {
+				t.Fatal(err)
+			}
+			draft, scheduled := saveAndScheduleCompose(t, a, client, payload)
+			for path, got := range map[string]string{"sent": sent.BodyText, "text/plain": parts.Text, "draft": draft.BodyText, "scheduled": scheduled.Text} {
+				if got != tc.want {
+					t.Errorf("%s = %q, want %q", path, got, tc.want)
+				}
+			}
+		})
+	}
+}
+
 func TestPlainMailHTMLComposePaths(t *testing.T) {
 	a := newTestApp(t)
 	user, mb := defaultAdminUserAndMailbox(t, a)
-	server := httptest.NewServer(a.Router())
-	defer server.Close()
-	client := loginAs(t, server, "admin@blue-mail.local", "ChangeMe123!")
+	client := composeTestClient(t, a)
 	const text = "Notes\n  A    2\n  B    4"
 	compose := mailComposeInput{MailboxID: mb.ID, To: []string{mb.Address}, Subject: "Plain report", Text: text}
 	sent, err := a.sendMailNow(t.Context(), user, mb, compose)
@@ -70,8 +118,19 @@ func TestPlainMailHTMLComposePaths(t *testing.T) {
 		t.Fatalf("sent html=%q", sent.BodyHTML)
 	}
 	payload := map[string]any{"mailboxId": mb.ID, "to": compose.To, "subject": compose.Subject, "text": text}
+	draft, scheduled := saveAndScheduleCompose(t, a, client, payload)
+	if draft.BodyHTML != sent.BodyHTML || draft.BodyText != text {
+		t.Fatalf("draft html=%q", draft.BodyHTML)
+	}
+	if scheduled.HTML != sent.BodyHTML || scheduled.Text != text {
+		t.Fatalf("scheduled html=%q", scheduled.HTML)
+	}
+}
+
+func saveAndScheduleCompose(t *testing.T, a *App, client *testClient, payload map[string]any) (MailMessage, scheduledSendPayload) {
+	t.Helper()
 	var draft MailMessage
-	if code := client.do("POST", "/api/mail/drafts", payload, &draft); code != http.StatusCreated || draft.BodyHTML != sent.BodyHTML || draft.BodyText != text {
+	if code := client.do("POST", "/api/mail/drafts", payload, &draft); code != http.StatusCreated {
 		t.Fatalf("draft status=%d html=%q", code, draft.BodyHTML)
 	}
 	var item ScheduledSend
@@ -84,9 +143,10 @@ func TestPlainMailHTMLComposePaths(t *testing.T) {
 		t.Fatal(err)
 	}
 	var scheduled scheduledSendPayload
-	if err := json.Unmarshal([]byte(raw), &scheduled); err != nil || scheduled.HTML != sent.BodyHTML || scheduled.Text != text {
-		t.Fatalf("scheduled html=%q err=%v", scheduled.HTML, err)
+	if err := json.Unmarshal([]byte(raw), &scheduled); err != nil {
+		t.Fatal(err)
 	}
+	return draft, scheduled
 }
 
 func TestPlainMailHTMLTypography(t *testing.T) {

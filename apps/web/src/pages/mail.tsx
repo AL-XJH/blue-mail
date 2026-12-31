@@ -19,7 +19,6 @@ import { copyToClipboard } from "@/lib/clipboard"
 import * as React from "react"
 import {
   mutationOptions,
-  onlineManager,
   type QueryKey,
   useInfiniteQuery,
   useMutation,
@@ -28,7 +27,7 @@ import {
   useQueryClient,
   type UseQueryResult,
 } from "@tanstack/react-query"
-import { useNavigate, useSearchParams } from "react-router-dom"
+import { useLocation, useNavigate, useNavigationType, useSearchParams } from "react-router-dom"
 import {
   Archive,
   ArchiveRestore,
@@ -49,6 +48,7 @@ import {
   Plus,
   Reply,
   ReplyAll,
+  RotateCcw,
   Search,
   Send,
   Settings,
@@ -58,6 +58,7 @@ import {
   Trash2,
   TriangleAlert,
   WifiOff,
+  X,
 } from "lucide-react"
 import {
   api,
@@ -73,7 +74,7 @@ import {
   SendQueueStatus,
 } from "@/lib/api"
 import { cn, formatDateTime } from "@/lib/utils"
-import { useMinSpin } from "@/lib/use-min-spin"
+import { isMailOffline } from "@/lib/use-online"
 import { SidebarCollapse, SidebarAccountActions } from "@/components/sidebar-account-actions"
 import { useDisplayMode } from "@/lib/display-mode"
 import { SELECTED_MAILBOX_STORAGE_KEY } from "@/lib/mail-storage"
@@ -260,6 +261,7 @@ import {
   MailPageSelection,
   MailPagination,
   MailReaderNavigation,
+  MailStateButton,
   MessageSkeleton,
   ReaderEmptyState,
 } from "@/components/mail-list-parts"
@@ -420,10 +422,6 @@ type PendingConfirm = {
   confirmText: string
   destructive?: boolean
   onConfirm: () => void
-}
-
-function isMailOffline() {
-  return !onlineManager.isOnline() || navigator.onLine === false
 }
 
 type OnlineWrite = {
@@ -621,15 +619,28 @@ export function MailPage() {
   const deepLinkExternalAccountId = urlParams.get("externalAccountId") || ""
   // 路由守卫已在本次会话校验过用户。复用仍新鲜的偏好，过期或失效时照常刷新。
   const me = useMe({ refetchOnMount: true })
-  // 首次渲染从 localStorage 恢复导航状态；只有和上次选中的邮箱一致才恢复，
-  // 避免切换过邮箱后把另一个邮箱的文件夹/标签套过来。
-  const initialMailboxId = React.useMemo(() => readMailStorage(SELECTED_MAILBOX_STORAGE_KEY), [])
-  const savedNavigation = React.useMemo(() => {
+  // 仅本次「进入邮箱」优先使用卡片的选择。刷新和历史回退不重放旧的跳转。
+  const location = useLocation()
+  const navigationType = useNavigationType()
+  const [openingMailboxId, setOpeningMailboxId] = React.useState(() => {
+    const id: unknown = location.state?.openMailboxId
+    return navigationType === "PUSH" &&
+      typeof id === "string" &&
+      isMailRouteId(id) &&
+      id !== ALL_MAILBOXES_ID
+      ? id
+      : ""
+  })
+  const [selectedMailboxId, setSelectedMailboxId] = React.useState(
+    () => openingMailboxId || readMailStorage(SELECTED_MAILBOX_STORAGE_KEY)
+  )
+  const [savedNavigation] = React.useState(() => {
     const saved = readMailNavigation()
     if (!saved) return null
-    if (saved.mailboxId && initialMailboxId && saved.mailboxId !== initialMailboxId) return null
+    if (openingMailboxId && saved.mailView === "external") return null
+    if (saved.mailboxId && selectedMailboxId && saved.mailboxId !== selectedMailboxId) return null
     return saved
-  }, [initialMailboxId])
+  })
   const [folder, setFolder] = React.useState(() => savedNavigation?.folder || "Inbox")
   const [mailView, setMailView] = React.useState<MailView>(
     () => savedNavigation?.mailView || "folder"
@@ -674,7 +685,6 @@ export function MailPage() {
   const [requestedFilter, setMailFilter] = React.useState<MailFilter>(
     () => savedNavigation?.mailFilter || "all"
   )
-  const [selectedMailboxId, setSelectedMailboxId] = React.useState(() => initialMailboxId)
   const [selectedExternalAccountId, setSelectedExternalAccountId] = React.useState(
     () => savedNavigation?.selectedExternalAccountId || ""
   )
@@ -865,6 +875,11 @@ export function MailPage() {
     queryKey: ["mailboxes", "mine"],
     queryFn: api.myMailboxes,
     enabled: canAccessMail,
+    // 个人中心使用独立的自有邮箱目录。邮件页的缓存即使未过期也可能缺少新邮箱。
+    refetchOnMount: (query) =>
+      openingMailboxId && !query.state.data?.items.some((item) => item.id === openingMailboxId)
+        ? "always"
+        : true,
   })
   const externalMailAccounts = useQuery({
     queryKey: ["mail-external-accounts"],
@@ -932,11 +947,16 @@ export function MailPage() {
   )
   const externalArchiveAvailable = mailView !== "external" || externalMirrorRoles.has("archive")
   const allMailboxesView = selectedMailboxId === ALL_MAILBOXES_ID
+  const openingMailbox =
+    !!openingMailboxId && openingMailboxId === selectedMailboxId && mailView !== "external"
   const selectedMailbox = React.useMemo(() => {
     if (allMailboxesView) return undefined
     const items = mailboxList.data?.items || []
-    return items.find((item) => item.id === selectedMailboxId) || items[0]
-  }, [mailboxList.data?.items, selectedMailboxId, allMailboxesView])
+    return (
+      items.find((item) => item.id === selectedMailboxId) ?? (openingMailbox ? undefined : items[0])
+    )
+  }, [mailboxList.data?.items, selectedMailboxId, allMailboxesView, openingMailbox])
+  const waitingForMailbox = openingMailbox && !selectedMailbox
   const activeMailboxId = selectedMailbox?.id || ""
   const shareScope = mailShareScope(selectedMailbox, user?.id)
   const shareSuffix = shareScope ? [shareScope] : []
@@ -1556,7 +1576,6 @@ export function MailPage() {
   const autoRefreshing = Boolean(
     publicSettings.data?.mailAutoRefresh && (listAutoRefreshing || inboxProbe.isRefetching)
   )
-  const mailRefreshSpin = useMinSpin(refreshing || autoRefreshing)
   // 串行队列中的旧意图可能在账号重配后才轮到发送。发送前重新读取目录，
   // 也不能用已经撤销的已读同步权限发请求。
   function checkRemoteTarget(target: RemoteMailTarget, read = false) {
@@ -2331,6 +2350,11 @@ export function MailPage() {
   const folderActionPending = clearFolder.isPending || markReadPending
 
   React.useEffect(() => {
+    if (waitingForMailbox) {
+      if (!mailboxList.isSuccess || !mailboxList.isFetchedAfterMount) return
+      toast({ title: uiText("所选邮箱已不可用") })
+    }
+    if (openingMailboxId) setOpeningMailboxId("")
     if (!mailboxList.isSuccess) return
     const items = mailboxList.data?.items || []
     if (items.length === 0) {
@@ -2349,7 +2373,15 @@ export function MailPage() {
     ) {
       setSelectedMailboxId(items[0].id)
     }
-  }, [mailboxList.isSuccess, mailboxList.data?.items, selectedMailboxId, setSelectedId])
+  }, [
+    waitingForMailbox,
+    openingMailboxId,
+    mailboxList.isSuccess,
+    mailboxList.isFetchedAfterMount,
+    mailboxList.data?.items,
+    selectedMailboxId,
+    setSelectedId,
+  ])
 
   const pendingOpenIdRef = React.useRef<string | null>(null)
   const selectionQueryRef = React.useRef(debouncedQuery)
@@ -4726,7 +4758,7 @@ export function MailPage() {
   )
   const sidebarContent = (
     <Sidebar collapsible="none" collapsed={sidebarCollapsed} className="w-full">
-      <SidebarHeader className="py-3">
+      <SidebarHeader>
         <AccountHeader
           collapsed={sidebarCollapsed}
           name={me.data?.user.displayName || selectedMailbox?.address || "LapisMail"}
@@ -4748,7 +4780,6 @@ export function MailPage() {
               type="button"
               variant="outline"
               size="icon"
-              className="h-9 w-9 shrink-0 rounded-lg"
               onClick={copyCurrentMailbox}
               disabled={!selectedMailbox}
               aria-label={uiText("复制邮箱地址")}
@@ -4760,8 +4791,8 @@ export function MailPage() {
         </div>
         {canComposeMail && (
           <Button
-            className={cn("mt-2 h-10 w-full rounded-lg text-sm", sidebarCollapsed && "px-0")}
-            size={sidebarCollapsed ? "icon" : "default"}
+            className="mt-2 w-full"
+            size={sidebarCollapsed ? "icon" : "lg"}
             aria-label={sidebarCollapsed ? uiText("写邮件") : undefined}
             onClick={() => openCompose()}
             disabled={!selectedMailbox && !allMailboxesView}
@@ -4786,29 +4817,25 @@ export function MailPage() {
         {externalImapEnabled && (
           <SidebarGroup>
             {!sidebarCollapsed && (
-              <SidebarGroupHeading>
-                <Button
-                  type="button"
-                  variant="ghost"
-                  className="h-auto gap-1 p-0 text-xs font-semibold uppercase text-muted-foreground hover:bg-transparent hover:text-foreground [&_svg]:size-3.5"
-                  aria-expanded={!externalCollapsed}
-                  onClick={() => setExternalCollapsed((value) => !value)}
-                >
-                  <ChevronDown
-                    className={cn(
-                      "h-3.5 w-3.5 transition-transform",
-                      externalCollapsed && "-rotate-90"
-                    )}
-                  />
-                  <SidebarGroupLabel>{uiText("外部邮箱")}</SidebarGroupLabel>
-                </Button>
-              </SidebarGroupHeading>
+              <MailSidebarGroupHeading
+                label={uiText("外部邮箱")}
+                collapsed={externalCollapsed}
+                onClick={() => setExternalCollapsed((value) => !value)}
+              />
             )}
             <SidebarGroupContent>
               {!externalCollapsed && (
                 <SidebarMenu>
                   {externalAccountItems.map((account) => {
                     const expanded = expandedExternalAccountId === account.id
+                    const showFolders = expanded && !sidebarCollapsed
+                    const activeAccount =
+                      mailView === "external" && selectedExternalAccountId === account.id
+                    // 目录可见时只标记当前目录，收起或目录不可用时由账号行表示选中。
+                    const activeFolder =
+                      activeAccount && showFolders && sidebarFolderItems
+                        ? selectedExternalFolderItem?.name
+                        : undefined
                     return (
                       <React.Fragment key={account.id}>
                         <SidebarMenuItem
@@ -4820,10 +4847,8 @@ export function MailPage() {
                           onTouchCancel={clearTouchGesture}
                         >
                           <SidebarMenuButton
-                            isActive={
-                              mailView === "external" && selectedExternalAccountId === account.id
-                            }
-                            size={sidebarCollapsed ? "default" : "lg"}
+                            isActive={activeAccount && activeFolder === undefined}
+                            aria-expanded={sidebarCollapsed ? undefined : expanded}
                             draggable={
                               !isMobile && !sidebarCollapsed && externalAccountItems.length > 1
                             }
@@ -4860,10 +4885,10 @@ export function MailPage() {
                             {!sidebarCollapsed && (
                               <>
                                 <span className="min-w-0 flex-1">
-                                  <span className="block truncate">
+                                  <span className="block truncate leading-4">
                                     {externalAccountLabel(account)}
                                   </span>
-                                  <span className="block truncate text-xs font-normal text-muted-foreground">
+                                  <span className="block truncate text-xs font-normal leading-4 text-muted-foreground">
                                     {externalAccountSubtitle(account)}
                                   </span>
                                 </span>
@@ -4877,54 +4902,42 @@ export function MailPage() {
                             )}
                           </SidebarMenuButton>
                         </SidebarMenuItem>
-                        {!sidebarCollapsed && expanded && sidebarFolderStatus && (
+                        {showFolders && sidebarFolderStatus && (
                           <SidebarMenuItem className="space-y-1 py-1 pl-8 pr-2">
                             <p role="status" className="text-xs text-muted-foreground">
                               {sidebarFolderStatus}
                             </p>
                             {!sidebarFolders.isPaused && (
-                              <Button
+                              <MailStateButton
                                 type="button"
-                                variant="outline"
-                                size="sm"
+                                icon={RotateCcw}
                                 disabled={sidebarFolders.isFetching}
                                 onClick={() =>
                                   void sidebarFolders.refetch({ cancelRefetch: false })
                                 }
                               >
                                 {uiText("重试")}
-                              </Button>
+                              </MailStateButton>
                             )}
                           </SidebarMenuItem>
                         )}
-                        {!sidebarCollapsed &&
-                          expanded &&
+                        {showFolders &&
                           sidebarFolderItems?.map((item) => (
                             <SidebarMenuItem key={`${account.id}-${item.name}`}>
-                              <SidebarMenuButton
-                                isActive={
-                                  mailView === "external" &&
-                                  selectedExternalAccountId === account.id &&
-                                  externalFolder === item.name
-                                }
-                                className="pl-8"
+                              <MailSidebarButton
+                                collapsed={sidebarCollapsed}
+                                label={externalFolderLabel(item)}
+                                count={item.unreadCount}
+                                isActive={activeFolder === item.name}
                                 onClick={() => openExternalFolder(account, item.name)}
                               >
                                 {folderIcons[item.role.toLowerCase()] || (
                                   <Inbox className="h-4 w-4" />
                                 )}
-                                <span>{externalFolderLabel(item)}</span>
-                                {item.unreadCount > 0 && (
-                                  <span className="ml-auto text-xs tabular-nums text-muted-foreground">
-                                    {uiText("{0}", [item.unreadCount])}
-                                  </span>
-                                )}
-                              </SidebarMenuButton>
+                              </MailSidebarButton>
                             </SidebarMenuItem>
                           ))}
-                        {!sidebarCollapsed && expanded && sidebarFolders.isLoading && (
-                          <FolderSkeleton />
-                        )}
+                        {showFolders && sidebarFolders.isLoading && <FolderSkeleton />}
                       </React.Fragment>
                     )
                   })}
@@ -4932,10 +4945,14 @@ export function MailPage() {
                     <Button
                       variant="ghost"
                       size="sm"
+                      className="min-w-0 max-w-full"
                       disabled={externalMailAccounts.isFetching}
                       onClick={() => void externalMailAccounts.refetch()}
                     >
-                      {uiText("外部邮箱")} · {uiText("重试")}
+                      <RotateCcw aria-hidden="true" />
+                      <span className="truncate">
+                        {uiText("外部邮箱")} · {uiText("重试")}
+                      </span>
                     </Button>
                   )}
                   {!sidebarCollapsed &&
@@ -4952,38 +4969,27 @@ export function MailPage() {
         )}
         <SidebarGroup>
           {!sidebarCollapsed && (
-            <SidebarGroupHeading>
-              <Button
-                type="button"
-                variant="ghost"
-                className="h-auto gap-1 p-0 text-xs font-semibold uppercase text-muted-foreground hover:bg-transparent hover:text-foreground [&_svg]:size-3.5"
-                aria-expanded={!foldersCollapsed}
-                aria-haspopup={canEditFolders ? "menu" : undefined}
-                onClick={() => {
-                  if (tapAllowed()) setFoldersCollapsed((value) => !value)
-                }}
-                onContextMenu={(event) => openSidebarContextMenu(event, null)}
-                onKeyDown={(event) => handleFolderContextMenuKeyDown(event, null)}
-                onTouchStart={(event) => beginTouchGesture(event, "folder-group", "", false)}
-                onTouchMove={moveTouchGesture}
-                onTouchEnd={endTouchGesture}
-                onTouchCancel={clearTouchGesture}
-              >
-                <ChevronDown
-                  className={cn(
-                    "h-3.5 w-3.5 transition-transform",
-                    foldersCollapsed && "-rotate-90"
-                  )}
-                />
-                <SidebarGroupLabel>{uiText("文件夹")}</SidebarGroupLabel>
-              </Button>
+            <MailSidebarGroupHeading
+              label={uiText("文件夹")}
+              collapsed={foldersCollapsed}
+              aria-haspopup={canEditFolders ? "menu" : undefined}
+              onClick={() => {
+                if (tapAllowed()) setFoldersCollapsed((value) => !value)
+              }}
+              onContextMenu={(event) => openSidebarContextMenu(event, null)}
+              onKeyDown={(event) => handleFolderContextMenuKeyDown(event, null)}
+              onTouchStart={(event) => beginTouchGesture(event, "folder-group", "", false)}
+              onTouchMove={moveTouchGesture}
+              onTouchEnd={endTouchGesture}
+              onTouchCancel={clearTouchGesture}
+            >
               {canEditFolders && (
                 <SidebarCreateButton
                   kind="folder"
                   onClick={() => setFolderDialog({ mailboxId: activeMailboxId })}
                 />
               )}
-            </SidebarGroupHeading>
+            </MailSidebarGroupHeading>
           )}
           <SidebarGroupContent>
             {!foldersCollapsed && (
@@ -5001,38 +5007,27 @@ export function MailPage() {
         {canReadMail && (
           <SidebarGroup>
             {!sidebarCollapsed && (
-              <SidebarGroupHeading>
-                <Button
-                  type="button"
-                  variant="ghost"
-                  className="h-auto gap-1 p-0 text-xs font-semibold uppercase text-muted-foreground hover:bg-transparent hover:text-foreground [&_svg]:size-3.5"
-                  aria-expanded={!labelsCollapsed}
-                  aria-haspopup={canManageSelectedLabels ? "menu" : undefined}
-                  onClick={() => {
-                    if (tapAllowed()) setLabelsCollapsed((value) => !value)
-                  }}
-                  onContextMenu={(event) => openLabelContextMenu(event, null)}
-                  onKeyDown={(event) => handleLabelContextMenuKeyDown(event, null)}
-                  onTouchStart={(event) => beginTouchGesture(event, "label-group", "", false)}
-                  onTouchMove={moveTouchGesture}
-                  onTouchEnd={endTouchGesture}
-                  onTouchCancel={clearTouchGesture}
-                >
-                  <ChevronDown
-                    className={cn(
-                      "h-3.5 w-3.5 transition-transform",
-                      labelsCollapsed && "-rotate-90"
-                    )}
-                  />
-                  <SidebarGroupLabel>{uiText("标签")}</SidebarGroupLabel>
-                </Button>
+              <MailSidebarGroupHeading
+                label={uiText("标签")}
+                collapsed={labelsCollapsed}
+                aria-haspopup={canManageSelectedLabels ? "menu" : undefined}
+                onClick={() => {
+                  if (tapAllowed()) setLabelsCollapsed((value) => !value)
+                }}
+                onContextMenu={(event) => openLabelContextMenu(event, null)}
+                onKeyDown={(event) => handleLabelContextMenuKeyDown(event, null)}
+                onTouchStart={(event) => beginTouchGesture(event, "label-group", "", false)}
+                onTouchMove={moveTouchGesture}
+                onTouchEnd={endTouchGesture}
+                onTouchCancel={clearTouchGesture}
+              >
                 {canManageSelectedLabels && (
                   <SidebarCreateButton
                     kind="label"
                     onClick={() => setLabelDialog({ mailboxId: activeMailboxId })}
                   />
                 )}
-              </SidebarGroupHeading>
+              </MailSidebarGroupHeading>
             )}
             <SidebarGroupContent>
               <SidebarMenu>
@@ -5149,9 +5144,9 @@ export function MailPage() {
         text={errorMessage(messageList.error)}
         icon={<TriangleAlert className="h-6 w-6" />}
         action={
-          <Button variant="outline" size="sm" onClick={() => void messageList.refetch()}>
+          <MailStateButton icon={RotateCcw} onClick={() => void messageList.refetch()}>
             {uiText("重试")}
-          </Button>
+          </MailStateButton>
         }
       />
     </div>
@@ -5160,9 +5155,8 @@ export function MailPage() {
       text={uiText(emptyPageMessage)}
       action={
         canResetSearch && (
-          <Button
-            variant="outline"
-            size="sm"
+          <MailStateButton
+            icon={X}
             type="button"
             onClick={() => {
               setQuery("", true)
@@ -5179,7 +5173,7 @@ export function MailPage() {
                   : "清除搜索和筛选"
                 : "清除筛选条件"
             )}
-          </Button>
+          </MailStateButton>
         )
       }
       icon={emptyMailIcon(
@@ -5216,7 +5210,6 @@ export function MailPage() {
               <MailRefreshButton
                 onRefresh={refreshMail}
                 disabled={refreshing || autoRefreshing}
-                spinning={mailRefreshSpin}
                 label={autoRefreshing ? uiText("自动刷新中") : uiText("刷新邮件")}
               />
               {selectedCountOnPage > 0 && canOrganizeCurrentView && (
@@ -5238,21 +5231,23 @@ export function MailPage() {
                 <Button
                   variant="ghost"
                   size="icon"
-                  className="size-8 flex-none text-muted-foreground hover:bg-brand-soft hover:text-brand-strong"
+                  className="size-8"
                   aria-label={markAllReadTitle}
                   onClick={confirmMarkAllRead}
                   disabled={markAllReadDisabled}
                   title={markAllReadTitle}
                 >
-                  <MailCheck className="h-4 w-4" />
+                  <MailCheck
+                    className={markReadPending ? "motion-safe:animate-pulse" : undefined}
+                  />
                 </Button>
               )}
               {selectedCountOnPage === 0 && clearableFolderTarget && (
                 <Button
                   type="button"
-                  variant="ghost"
+                  variant="destructive"
                   size="icon"
-                  className="size-8 flex-none text-destructive dark:[--destructive:346_78%_76%] hover:bg-destructive/10 hover:text-destructive"
+                  className="size-8"
                   onClick={confirmClearCurrentFolder}
                   disabled={folderActionPending || (messageTotalCount ?? 0) === 0}
                   title={clearableFolderTarget.label}
@@ -5314,6 +5309,8 @@ export function MailPage() {
       const waiting = link?.waiting
       return waiting?.isError || waiting?.isPaused ? waiting : undefined
     }
+    if (waitingForMailbox)
+      return mailboxList.isError || mailboxList.isPaused ? mailboxList : undefined
     if (mailboxList.isError && !hasMailboxes) return mailboxList
     if (mailView === "external") {
       if (publicSettings.isError) return publicSettings
@@ -5326,10 +5323,12 @@ export function MailPage() {
     if (folders.isError) return folders
     if (labels.isError) return labels
   })()
+  const openingPaused = (resolvingMailLink || waitingForMailbox) && lookupFailure?.isPaused
   const startupPending =
     !lookupFailure &&
     canAccessMail &&
     (resolvingMailLink ||
+      waitingForMailbox ||
       mailboxList.isLoading ||
       (canReadMail &&
         (messageListLoading ||
@@ -5450,9 +5449,9 @@ export function MailPage() {
                     {(mailView !== "external" || externalMessagesStoredLocally) &&
                       canOrganizeSelectedMailbox && (
                         <Button
-                          variant="ghost"
+                          variant="destructive"
                           size="icon"
-                          className="size-8 text-destructive dark:[--destructive:346_78%_76%] hover:bg-destructive/10 hover:text-destructive"
+                          className="size-8"
                           title={uiText("删除")}
                           aria-label={uiText("删除")}
                           onClick={() => confirmDeleteMessage(selected)}
@@ -5570,35 +5569,34 @@ export function MailPage() {
       onOpenSettings={openSettings}
     />
   ) : lookupFailure ? (
-    <div role="alert" className="grid min-h-0 flex-1 place-items-center p-6">
+    <div role="alert" className="grid min-h-0 min-w-0 flex-1 place-items-center p-6">
       <MailEmptyState
         tone="danger"
         text={
-          resolvingMailLink && lookupFailure.isPaused
+          openingPaused
             ? uiText("网络连接已断开，联网后将继续打开邮件。")
             : errorMessage(lookupFailure.error)
         }
         icon={<TriangleAlert className="h-6 w-6" />}
         action={
-          <div className="flex gap-2">
-            <Button
-              variant="outline"
-              size="sm"
-              disabled={lookupFailure.isFetching || (resolvingMailLink && lookupFailure.isPaused)}
+          <div className="flex max-w-full flex-wrap justify-center gap-2">
+            <MailStateButton
+              icon={RotateCcw}
+              disabled={lookupFailure.isFetching || openingPaused}
               onClick={() => void lookupFailure.refetch()}
             >
               {uiText("重试")}
-            </Button>
+            </MailStateButton>
             {resolvingMailLink && (
-              <Button variant="outline" size="sm" onClick={clearMailLink}>
+              <MailStateButton icon={X} onClick={clearMailLink}>
                 {uiText("取消打开")}
-              </Button>
+              </MailStateButton>
             )}
           </div>
         }
       />
     </div>
-  ) : resolvingMailLink ? (
+  ) : resolvingMailLink || waitingForMailbox ? (
     fallback
   ) : mailboxList.isSuccess && !hasMailboxes ? (
     <NoMailboxState onOpenSettings={openSettings} />
@@ -5724,6 +5722,7 @@ export function MailPage() {
   const desktopSplittable =
     !compactLayout &&
     !resolvingMailLink &&
+    !waitingForMailbox &&
     !lookupFailure &&
     canAccessMail &&
     canReadMail &&
@@ -6362,10 +6361,7 @@ function BulkActionMenu({
             </DropdownMenuItem>
           </>
         )}
-        <DropdownMenuItem
-          onSelect={() => onAction("delete")}
-          className="text-destructive dark:[--destructive:346_78%_76%]"
-        >
+        <DropdownMenuItem onSelect={() => onAction("delete")} variant="destructive">
           {uiText("删除")}
         </DropdownMenuItem>
       </DropdownMenuContent>
@@ -6519,6 +6515,35 @@ function MailSidebarButton({
   return <React.Suspense fallback={button(false)}>{button(true)}</React.Suspense>
 }
 
+function MailSidebarGroupHeading({
+  label,
+  collapsed,
+  children,
+  ...toggleProps
+}: React.ComponentPropsWithoutRef<"button"> & { label: string; collapsed: boolean }) {
+  return (
+    <SidebarGroupHeading className="gap-2 py-0.5 pl-0 pointer-coarse:py-1">
+      <Button
+        type="button"
+        variant="ghost"
+        size="sm"
+        className="min-w-0 px-2 font-semibold uppercase text-icon-muted hover:text-icon-hover focus-visible:text-icon-hover pointer-coarse:h-9"
+        aria-expanded={!collapsed}
+        {...toggleProps}
+      >
+        <ChevronDown
+          aria-hidden="true"
+          className={cn("transition-transform", collapsed && "-rotate-90")}
+        />
+        <span data-sidebar="group-label" className="truncate">
+          {label}
+        </span>
+      </Button>
+      {children}
+    </SidebarGroupHeading>
+  )
+}
+
 function SidebarCreateButton({ kind, onClick }: { kind: "folder" | "label"; onClick: () => void }) {
   const label = uiText(kind === "folder" ? "新建文件夹" : "新建标签")
   return (
@@ -6526,7 +6551,7 @@ function SidebarCreateButton({ kind, onClick }: { kind: "folder" | "label"; onCl
       type="button"
       variant="ghost"
       size="icon"
-      className="size-7 shrink-0 text-muted-foreground pointer-coarse:size-9"
+      className="size-8 pointer-coarse:size-9"
       title={label}
       aria-label={label}
       onClick={onClick}
@@ -6887,21 +6912,23 @@ function CompactMailView({
                 <Button
                   variant="ghost"
                   size="icon"
-                  className="size-8 flex-none text-muted-foreground hover:bg-brand-soft hover:text-brand-strong"
+                  className="size-8"
                   aria-label={markAllReadTitle}
                   onClick={onMarkAllRead}
                   disabled={markAllReadDisabled || markAllReadPending}
                   title={markAllReadTitle}
                 >
-                  <MailCheck className={cn("h-4 w-4", markAllReadPending && "animate-pulse")} />
+                  <MailCheck
+                    className={markAllReadPending ? "motion-safe:animate-pulse" : undefined}
+                  />
                 </Button>
               )}
               {canOrganize && clearFolderLabel && (
                 <Button
                   type="button"
-                  variant="ghost"
+                  variant="destructive"
                   size="icon"
-                  className="size-8 flex-none text-destructive dark:[--destructive:346_78%_76%] hover:bg-destructive/10 hover:text-destructive"
+                  className="size-8"
                   onClick={onClearFolder}
                   disabled={clearFolderPending || total === 0}
                   title={clearFolderLabel}
@@ -6972,12 +6999,13 @@ function MailboxSwitcher({ collapsed, ...options }: MailboxOptionsProps & { coll
       <DropdownMenuTrigger asChild>
         <Button
           variant="outline"
+          size={collapsed ? "icon" : "default"}
           className={cn(
-            "h-9 min-w-0 flex-1 justify-start gap-2 rounded-lg bg-background px-2 text-left font-normal",
-            collapsed && "w-8 flex-none justify-center px-0"
+            "bg-background",
+            !collapsed && "min-w-0 flex-1 justify-start px-2 text-left font-normal"
           )}
         >
-          <Mail className="h-4 w-4 shrink-0 text-muted-foreground" />
+          <Mail />
           {!collapsed && (
             <>
               <span className="min-w-0 flex-1 truncate text-sm font-medium">
@@ -6988,7 +7016,7 @@ function MailboxSwitcher({ collapsed, ...options }: MailboxOptionsProps & { coll
                   {uiText("共享")}
                 </Badge>
               )}
-              <ChevronsUpDown className="h-4 w-4 shrink-0 text-muted-foreground" />
+              <ChevronsUpDown />
             </>
           )}
         </Button>
@@ -7028,7 +7056,7 @@ function MailboxOptions({
       {owned.length > 0 && (
         <DropdownMenuItem onSelect={() => onSelect(ALL_MAILBOXES_ID)} className="gap-2">
           <Check className={cn("h-4 w-4", allSelected ? "opacity-100" : "opacity-0")} />
-          <Inbox className="h-4 w-4 shrink-0 text-muted-foreground" />
+          <Inbox />
           <span className="min-w-0 flex-1 truncate font-medium">{uiText("全部邮件")}</span>
         </DropdownMenuItem>
       )}

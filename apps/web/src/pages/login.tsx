@@ -142,13 +142,15 @@ export function LoginPage() {
         !verifying && (
           <>
             <span>{uiText("没有账号？")}</span>
-            <Link
-              to="/register"
-              state={{ from: returnTo }}
-              className="rounded-sm font-medium text-brand-strong underline decoration-brand/40 underline-offset-4 transition-colors hover:decoration-current focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-ring"
+            <Button
+              asChild
+              variant="link"
+              className="h-auto p-0 underline decoration-brand/40 hover:decoration-current"
             >
-              {uiText("注册账号")}
-            </Link>
+              <Link to="/register" state={{ from: returnTo }}>
+                {uiText("注册账号")}
+              </Link>
+            </Button>
           </>
         )
       }
@@ -266,7 +268,7 @@ export function LoginPage() {
         )}
         {!verifying && publicSettings.isError && (
           <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-destructive/25 bg-destructive/5 p-3">
-            <p role="alert" className="text-sm leading-relaxed text-destructive dark:text-rose-300">
+            <p role="alert" className="text-sm leading-relaxed text-destructive">
               {uiText("登录设置加载失败，验证码或第三方登录可能不可用")}
             </p>
             <Button
@@ -288,7 +290,7 @@ export function LoginPage() {
           />
         )}
         <Button
-          className="group min-h-11 h-auto w-full whitespace-normal bg-brand-strong text-base font-semibold tabular-nums text-background hover:bg-brand-strong/90 active:bg-brand-strong/90 disabled:opacity-75"
+          className="group h-auto min-h-11 w-full wrap-anywhere whitespace-normal text-base tabular-nums"
           disabled={submitDisabled}
         >
           {(loadingSettings || submitting) && <AuthSpinner />}

@@ -29,12 +29,14 @@ export function BackupRetentionPanel({
   revision,
   maxKeepLast,
   editable,
+  refreshPaused,
   onSaved,
 }: {
   destination: BackupDestination
   revision: string
   maxKeepLast: number
   editable: boolean
+  refreshPaused: boolean
   onSaved: () => Promise<unknown>
 }) {
   useLanguage()
@@ -44,7 +46,14 @@ export function BackupRetentionPanel({
     revision: string
   } | null>(null)
   const [confirmed, setConfirmed] = React.useState(false)
-  const [pending, setPending] = React.useState(false)
+  const [phase, setPhase] = React.useState<"idle" | "saving" | "refreshing">("idle")
+  const saving = phase === "saving"
+  const canEdit = editable && !refreshPaused && phase === "idle"
+  const refreshNotice = refreshPaused && (
+    <p role="status" className="text-sm text-muted-foreground">
+      {uiText("网络恢复后将核对备份配置")}
+    </p>
+  )
   const [error, setError] = React.useState<UiText>("")
   const busy = React.useRef(false)
   const id = React.useId()
@@ -54,7 +63,7 @@ export function BackupRetentionPanel({
 
   async function submit(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault()
-    if (!editor || busy.current || !editable || stale) return
+    if (!editor || busy.current || !canEdit || stale) return
     const value = String(new FormData(event.currentTarget).get("keepLast") || "")
     if (!isValidKeepLast(value, maxKeepLast)) {
       setError(uiMessage("请填写 0 至 {0} 的整数", [maxKeepLast]))
@@ -65,7 +74,7 @@ export function BackupRetentionPanel({
       return
     }
     busy.current = true
-    setPending(true)
+    setPhase("saving")
     setError("")
     try {
       await backupApi.updateBackupRetention(editor.destinationId, {
@@ -77,9 +86,11 @@ export function BackupRetentionPanel({
     } catch (e) {
       setError(errorMessage(e))
     } finally {
+      // 离线时回查会暂停。等待版本核对期间允许关闭，仍禁止重复提交。
+      setPhase("refreshing")
       await onSaved().catch(() => undefined)
       busy.current = false
-      setPending(false)
+      setPhase("idle")
     }
   }
 
@@ -100,7 +111,7 @@ export function BackupRetentionPanel({
           <Button
             variant="outline"
             size="sm"
-            disabled={!editable || pending}
+            disabled={!canEdit}
             onClick={() => {
               setEditor({
                 count: String(destination.keepLast || 0),
@@ -115,10 +126,11 @@ export function BackupRetentionPanel({
           </Button>
         </div>
       </header>
+      {!editor && refreshNotice}
       <Dialog
         open={!!editor}
         onOpenChange={(open) => {
-          if (!open && !pending) setEditor(null)
+          if (!open && !saving) setEditor(null)
         }}
       >
         <DialogContent
@@ -141,7 +153,7 @@ export function BackupRetentionPanel({
                 max={maxKeepLast}
                 step={1}
                 required
-                disabled={pending}
+                disabled={saving}
                 value={editor?.count || ""}
                 onChange={(e) => {
                   const count = e.currentTarget.value
@@ -160,7 +172,7 @@ export function BackupRetentionPanel({
                 <Checkbox
                   id={`${id}-confirm`}
                   checked={confirmed}
-                  disabled={pending}
+                  disabled={saving}
                   onCheckedChange={(value) => setConfirmed(value === true)}
                 />
                 <Label htmlFor={`${id}-confirm`} className="leading-normal">
@@ -173,25 +185,21 @@ export function BackupRetentionPanel({
                 {uiText(stale ? "备份配置已变化，请关闭弹窗并刷新后重试" : error)}
               </div>
             )}
+            {refreshNotice}
             <DialogFooter>
               <Button
                 type="button"
                 variant="outline"
-                disabled={pending}
+                disabled={saving}
                 onClick={() => setEditor(null)}
               >
                 {uiText("取消")}
               </Button>
               <Button
                 type="submit"
-                disabled={
-                  pending ||
-                  !editable ||
-                  stale ||
-                  (requiresConfirmation(editor?.count) && !confirmed)
-                }
+                disabled={!canEdit || stale || (requiresConfirmation(editor?.count) && !confirmed)}
               >
-                {uiText(pending ? "处理中..." : "保存")}
+                {uiText(saving ? "处理中..." : "保存")}
               </Button>
             </DialogFooter>
           </form>

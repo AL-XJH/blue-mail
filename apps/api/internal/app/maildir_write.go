@@ -470,6 +470,10 @@ func (a *App) moveMessageMaildirFrom(ctx context.Context, messageID, targetFolde
 
 func (a *App) moveMessageMaildirChecked(ctx context.Context, messageID, targetFolderID string, selected *MailMessage, scope maildirMoveScope) error {
 	defer a.lockMaildirMessage(messageID)()
+	return a.moveMessageMaildirLocked(ctx, messageID, targetFolderID, selected, scope)
+}
+
+func (a *App) moveMessageMaildirLocked(ctx context.Context, messageID, targetFolderID string, selected *MailMessage, scope maildirMoveScope) error {
 	defer a.holdMaildirPaths()()
 	state, base, folderName, err := a.maildirWriteState(ctx, messageID, targetFolderID)
 	if err != nil {

@@ -62,15 +62,80 @@ func TestSnoozeWorkerDueAndRetry(t *testing.T) {
 	if state, err := a.maildirMessageState(ctx, id); err != nil || state.FolderID != inbox || state.IsRead {
 		t.Fatalf("state=%+v err=%v", state, err)
 	}
+	// A failed manual attempt during automatic backoff must keep the retry deadline.
+	if _, err := a.restoreSnooze(ctx, user.ID, blocked, time.Time{}); err == nil || errors.Is(err, errSnoozeBusy) {
+		t.Fatalf("manual restore should reach the blocked move: %v", err)
+	}
 	if err := os.Remove(block); err != nil {
 		t.Fatal(err)
 	}
+	now = until.Add(time.Minute - time.Nanosecond)
 	run(1)
 	now = until.Add(time.Minute)
 	run(2)
 	run(2)
 	if state, err := a.maildirMessageState(ctx, blocked); err != nil || state.FolderID != inbox || !state.IsRead {
 		t.Fatalf("state=%+v err=%v", state, err)
+	}
+}
+
+func TestSnoozeWorkerContinuesPastBusyMessage(t *testing.T) {
+	a, owner, mailboxes := seedSyncMailboxes(t, 2)
+	ctx := t.Context()
+	if err := a.migrateSnoozes(ctx); err != nil {
+		t.Fatal(err)
+	}
+	blocked, _, firstInbox := insertInboxMessage(t, a, ctx, mailboxes[0], "<busy@example.test>", true)
+	ready, _, secondInbox := insertInboxMessage(t, a, ctx, mailboxes[1], "<ready@example.test>", false)
+	due := a.now().Add(time.Hour)
+	s, err := a.snoozeMessage(ctx, owner, blocked, due)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := due.Add(time.Second)
+	if _, err := a.snoozeMessage(ctx, owner, ready, now); err != nil {
+		t.Fatal(err)
+	}
+	a.setNow(func() time.Time { return now })
+	events, stop := a.subscribeSyncEvents(owner)
+	defer stop()
+	unlock := sync.OnceFunc(a.lockMaildirMessage(blocked))
+	defer unlock()
+	done := make(chan error, 1)
+	go func() { done <- a.processDueSnoozes(ctx) }()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(2 * time.Second):
+		unlock()
+		<-done
+		t.Fatal("busy message blocked the other mailbox for 2s")
+	}
+	if messageFolderID(t, a, ready) != secondInbox || messageFolderID(t, a, blocked) != s.FolderID || len(events) != 1 {
+		t.Fatal("only the free mailbox should restore and publish before unlock")
+	}
+	var wake, next, lease string
+	err = a.db.QueryRow("SELECT wake_at,next_attempt_at,lease_until FROM message_snoozes WHERE message_id=? AND version=?", blocked, s.Version).Scan(&wake, &next, &lease)
+	if err != nil || wake != s.Until || next <= queueTimestamp(now) || next > queueTimestamp(now.Add(5*time.Second)) || lease != "" {
+		t.Fatalf("wake=%s next=%s lease=%s err=%v", wake, next, lease, err)
+	}
+	unlock()
+	if err := a.processDueSnoozes(ctx); err != nil {
+		t.Fatal(err)
+	}
+	checkSnoozeCount(t, a, 1)
+	now = now.Add(5 * time.Second)
+	for range 2 {
+		if err := a.processDueSnoozes(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	checkSnoozeCount(t, a, 0)
+	var n int
+	if err := a.db.QueryRow("SELECT count(*) FROM user_notifications WHERE type='mail.snooze_due'").Scan(&n); err != nil || n != 2 || messageFolderID(t, a, blocked) != firstInbox {
+		t.Fatalf("expected both reminders exactly once, notifications=%d err=%v", n, err)
 	}
 }
 

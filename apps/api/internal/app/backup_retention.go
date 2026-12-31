@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"blue-mail-api/internal/backup/catalog"
 	"blue-mail-api/internal/backup/storage"
 	"github.com/go-chi/chi/v5"
 )
@@ -169,7 +170,9 @@ type backupRetentionCandidate struct {
 	Object, SHA256     string
 	RecoveryIndexState string
 	Bytes              int64
-	At                 time.Time
+	ArtifactID         string
+	PublishedAt        time.Time
+	CompletedAt        time.Time
 	Pending            bool
 }
 
@@ -236,17 +239,22 @@ func (a *App) backupRetentionCandidates(ctx context.Context, current backupJob, 
 				seen[r.ObjectKey] = true
 				items = append(items, backupRetentionCandidate{
 					RowDigest: sha256.Sum256([]byte(raw)), backupAttempt: job.attempt(), Object: r.ObjectKey, SHA256: job.Artifact.SHA256,
-					Bytes: job.Artifact.Bytes, At: *r.CompletedAt, Pending: pruned.State != "",
+					ArtifactID: job.Artifact.ID, PublishedAt: job.Artifact.PublishedAt, Bytes: job.Artifact.Bytes,
+					CompletedAt: *r.CompletedAt, Pending: pruned.State != "",
 					RecoveryIndexState: r.RecoveryIndexState,
 				})
 			}
 		}
 	}
 	sort.Slice(items, func(i, j int) bool {
-		if items[i].At.Equal(items[j].At) {
-			return items[i].JobID > items[j].JobID
+		x, y := &items[i], &items[j]
+		if !x.PublishedAt.Equal(y.PublishedAt) {
+			return x.PublishedAt.After(y.PublishedAt)
 		}
-		return items[i].At.After(items[j].At)
+		if !x.CompletedAt.Equal(y.CompletedAt) {
+			return x.CompletedAt.After(y.CompletedAt)
+		}
+		return x.JobID > y.JobID
 	})
 	return items, nil
 }
@@ -505,13 +513,18 @@ func backupRetentionErrorCode(ctx context.Context, err error) string {
 	return ""
 }
 
-func planBackupRetention(items []backupRetentionCandidate, keep int, result storage.Result) (candidates, protected []backupRetentionCandidate) {
-	if keep <= 0 || result.CompletedAt == nil {
+func planBackupRetention(items []backupRetentionCandidate, keep int, artifact catalog.Entry, result storage.Result) (candidates, protected []backupRetentionCandidate) {
+	if keep <= 0 || artifact.PublishedAt.IsZero() || result.CompletedAt == nil {
 		return nil, nil
 	}
-	// New object is always protected, irrespective of provider clock or ordering.
+	// Uploading an older archive again must not evict a newer snapshot. At
+	// equal publication times only order successive copies of the same artifact.
 	older := func(item backupRetentionCandidate) bool {
-		return item.Object != result.ObjectKey && item.At.Before(*result.CompletedAt)
+		if item.Object == result.ObjectKey || !item.CompletedAt.Before(*result.CompletedAt) || item.PublishedAt.IsZero() {
+			return false
+		}
+		return item.PublishedAt.Before(artifact.PublishedAt) ||
+			item.PublishedAt.Equal(artifact.PublishedAt) && item.ArtifactID == artifact.ID
 	}
 	// Prefer receipts with a confirmed discovery index. Legacy receipts with
 	// no index state may fill the remaining slots for backward compatibility.
@@ -620,7 +633,7 @@ func (a *App) finishBackupPrune(ctx context.Context, lease backupLease, item bac
 			return errRetentionIntentChanged
 		}
 		for _, receipt := range old.Results {
-			if receipt.DestinationID == target && receipt.State == "succeeded" && receipt.ObjectKey == item.Object && receipt.CompletedAt != nil && receipt.CompletedAt.Equal(item.At) {
+			if receipt.DestinationID == target && receipt.State == "succeeded" && receipt.ObjectKey == item.Object && receipt.CompletedAt != nil && receipt.CompletedAt.Equal(item.CompletedAt) {
 				return old.recordPrune(target, backupPruned{State: state, At: a.now().UTC(), JobID: lease.ID})
 			}
 		}
@@ -649,7 +662,7 @@ func (a *App) pruneBackupDestination(ctx context.Context, lease backupLease, job
 		}
 		return 0, "retention_history_unavailable"
 	}
-	candidates, protected := planBackupRetention(items, keep, result)
+	candidates, protected := planBackupRetention(items, keep, job.Artifact, result)
 	if len(candidates) == 0 {
 		return 0, ""
 	}
@@ -812,7 +825,7 @@ func (a *App) handlePreviewBackupRetention(w http.ResponseWriter, r *http.Reques
 			a.backupError(w, err)
 			return
 		}
-		candidates, _ = planBackupRetention(history, req.KeepLast, storage.Result{CompletedAt: &asOf})
+		candidates, _ = planBackupRetention(history, req.KeepLast, catalog.Entry{PublishedAt: asOf}, storage.Result{CompletedAt: &asOf})
 	}
 	type previewItem struct {
 		JobID       string    `json:"jobId"`
@@ -837,7 +850,7 @@ func (a *App) handlePreviewBackupRetention(w http.ResponseWriter, r *http.Reques
 		if c.Pending {
 			pending++
 		}
-		item := previewItem{c.JobID, c.At, c.Bytes, c.Pending}
+		item := previewItem{c.JobID, c.CompletedAt, c.Bytes, c.Pending}
 		if err := encoder.Encode(item); err != nil {
 			a.backupError(w, errBackupInvalid)
 			return

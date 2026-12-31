@@ -127,7 +127,9 @@ These session-authenticated routes require an actual super administrator (`user.
 
 逐地点结果可包含 `index_state`（`succeeded` 或 `failed`）和安全分类 `index_error_code`，表示密文完整回读后认证云端恢复索引的发布结果；它们与密文的 `state/object_key/completed_at` 分开。索引失败仍保留成功密文收据，任务报告 `partial` 和 `recovery_index_publish_failed`，该地点不执行本轮旧备份清理。旧任务没有这些字段，不追认为已发布独立恢复索引。索引主密钥和 HMAC 派生材料不进入响应。
 
-自动清理和清理预览按同一规则选取要保留的历史副本。已确认发布恢复索引的副本优先，未记录索引状态的旧回执可补足剩余保留名额。索引明确失败或删除结果未确认的副本不占名额。合格副本不足以达到 `keepLast` 时，跳过自动清理。写入待删除回执前和发起远端删除前均复核当前策略与授权。检测到变更时停止清理；已经确认的远端结果仍会记账。
+自动清理和清理预览按同一规则选取要保留的历史副本。已确认发布恢复索引的副本优先，未记录索引状态的旧回执可补足剩余保留名额。同一优先级按工件发布时间从新到旧保留。索引明确失败或删除结果未确认的副本不占名额。合格副本不足以达到 `keepLast` 时，跳过自动清理。写入待删除回执前和发起远端删除前均复核当前策略与授权。检测到变更时停止清理，已经确认的远端结果仍会记账。
+
+重新上传旧工件时，本轮不会删除发布时间更晚的快照，因此远端可能暂时多于 `keepLast` 份。相同工件的多份副本按上传完成时间区分。预览假设此刻发布并上传一份新快照，候选项的 `completedAt` 仍表示该副本的上传完成时间。
 
 发现任务复用队列、跨进程租约、取消和中断处理，`phase=queued/discovering/completed`，返回 `discovery:{count,ready,sourceFolderId?}`。结果按 32 条独立加密分页，只在成功完成后开放，失败不返回部分库存。发现不改变最近上传成功时间或触发清理；从其条目恢复仍验证当前地点配置、签名来源、摘要/字节数和重新认证。Drive 保留索引原地点 ID 与原 folder，用当前已授权凭据下载，不把新配置 ID 当作旧媒体归属。索引认证仅证明观察到历史收据，不证明列表完整、最新或文件当前仍存在。
 
@@ -585,6 +587,10 @@ Content-Type: application/json
 
 **Status:** `201 Created`
 
+Local and SMTP jobs are queued in one transaction. A `201` response confirms acceptance for delivery. Final delivery may still be pending.
+
+站内和 SMTP 外发任务在同一事务中入队。`201` 表示已接受投递，部分收件人可能仍在等待投递或重试。
+
 **Request fields:**
 
 | Field 字段 | Required 必填 | Description 说明 |
@@ -666,7 +672,7 @@ Current status values:
 - `failed`: delivery failed and may be retried.
 - `canceled`: delivery was canceled.
 - `delivered`, `bounced`, `complained`, `rejected`, `deferred`: final per-recipient provider/DSN event.
-- `partial`: final events currently differ between recipients or only cover part of the recipient list.
+- `partial`: final events differ between recipients or cover only part of the delivery. If receipts indicate `delivered` but any local target is still queued or sending, the overall status remains `partial`. Local targets include mailboxes reached through aliases.
 
 <br>
 
@@ -677,7 +683,7 @@ Current status values:
 - `failed`：投递失败，可能会重试。
 - `canceled`：投递已取消。
 - `delivered`、`bounced`、`complained`、`rejected`、`deferred`：每个收件人的最终供应商或 DSN 事件。
-- `partial`：不同收件人的最终状态不同，或当前只收到了部分收件人的事件。
+- `partial` 表示收件人的最终状态不同，或仅部分投递已有回执。如果回执汇总结果为 `delivered`，但还有站内目标在排队或投递中，整封邮件仍显示 `partial`。站内目标按别名展开后的实际邮箱计算。
 
 **Error cases:**
 
@@ -689,6 +695,7 @@ Current status values:
 | `409` | Idempotency or concurrent send conflict / 幂等键或并发发信冲突 |
 | `413` | Request body or message too large / 请求体或邮件过大 |
 | `429` | SMTP send rate limit exceeded / 超过 SMTP 发信频率限制 |
+| `500` | Internal error, including failure to queue delivery jobs / 内部错误，包括投递任务入队失败 |
 | `507` | Mailbox quota exceeded / 邮箱配额已满 |
 
 Final delivery events are exposed in `recipientStatuses` and through `GET /api/open/v1/send/{id}/events`.

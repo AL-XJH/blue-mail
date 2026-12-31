@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -419,6 +420,56 @@ func TestDeleteMailFolderSkipsMessagesMovedDuringBatch(t *testing.T) {
 	}
 	if state, err := a.maildirMessageState(t.Context(), "second"); err != nil || state.FolderID != archive {
 		t.Fatalf("second message: %+v, err=%v", state, err)
+	}
+}
+
+func TestDeleteMailFolderReportsRulesForSelectedMailbox(t *testing.T) {
+	a := newTestApp(t)
+	stopTestWorkers(a)
+	_, client := testServerClient(t, a)
+	user, primary := defaultAdminUserAndMailbox(t, a)
+	secondaryID, err := a.createMailboxWithPasswordHash(t.Context(), user.ID, primary.DomainID, "folder-rules-secondary", "", "", 1, "active", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const folderName = "Receipts"
+	for _, rule := range []struct{ mailboxID, name, target string }{
+		{"all", "account rule", "receipts"},
+		{primary.ID, "primary rule", folderName},
+		{secondaryID, "secondary rule", folderName},
+		{secondaryID, "different folder rule", "Invoices"},
+	} {
+		code := client.do(http.MethodPost, "/api/me/rules", map[string]any{
+			"mailboxId":  rule.mailboxID,
+			"name":       rule.name,
+			"conditions": []MailRuleCondition{{Field: "subject", Operator: "contains", Value: "receipt"}},
+			"actions":    []MailRuleAction{{Type: "move", Value: rule.target}},
+		}, nil)
+		if code != http.StatusCreated {
+			t.Fatalf("create %q returned %d", rule.name, code)
+		}
+	}
+	for _, mailbox := range []struct{ id, ruleName string }{
+		{primary.ID, "primary rule"},
+		{secondaryID, "secondary rule"},
+	} {
+		folderID, err := a.ensureFolder(t.Context(), mailbox.id, folderName)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var result struct {
+			OK    bool     `json:"ok"`
+			Rules []string `json:"rules"`
+		}
+		path := "/api/mail/folders/" + folderID + "?mailboxId=" + mailbox.id
+		if code := client.do(http.MethodDelete, path, nil, &result); code != http.StatusOK || !result.OK {
+			t.Fatalf("delete folder for %q returned %d, ok=%t", mailbox.ruleName, code, result.OK)
+		}
+		want := []string{"account rule", mailbox.ruleName}
+		slices.Sort(result.Rules)
+		if !slices.Equal(result.Rules, want) {
+			t.Errorf("delete folder for %q reported %q, want %q", mailbox.ruleName, result.Rules, want)
+		}
 	}
 }
 
@@ -875,9 +926,9 @@ func TestScheduledBatchConcurrentDraftBinding(t *testing.T) {
 	now := a.now()
 	for _, draft := range []MailMessage{first, second} {
 		go func(draft MailMessage) {
-			item := ScheduledSend{ID: newID("sched"), MailboxID: draft.MailboxID, DraftID: draft.ID, SendAt: now.Add(time.Hour), Status: "pending"}
+			item := ScheduledSend{MailboxID: draft.MailboxID, DraftID: draft.ID, SendAt: now.Add(time.Hour), Status: "pending"}
 			<-start
-			_, _, err := a.insertScheduledSend(t.Context(), userID, item, "concurrent-drafts", "{}", queueTimestamp(now), &draft)
+			_, _, err := a.insertScheduledSend(t.Context(), userID, &item, scheduledSendPayload{BatchID: "concurrent-drafts", DraftID: draft.ID}, queueTimestamp(now), &draft)
 			results <- err
 		}(draft)
 	}
@@ -985,8 +1036,8 @@ func TestScheduleInsertRejectsStaleDraft(t *testing.T) {
 		}
 		for _, batch := range []string{"", "stale-" + change} {
 			now := a.now()
-			item := ScheduledSend{ID: newID("sched"), MailboxID: selected.MailboxID, DraftID: selected.ID, SendAt: now.Add(time.Hour), Status: "pending"}
-			inserted, capped, err := a.insertScheduledSend(ctx, user.ID, item, batch, "{}", queueTimestamp(now), selected)
+			item := ScheduledSend{MailboxID: selected.MailboxID, DraftID: selected.ID, SendAt: now.Add(time.Hour), Status: "pending"}
+			inserted, capped, err := a.insertScheduledSend(ctx, user.ID, &item, scheduledSendPayload{BatchID: batch, DraftID: selected.ID}, queueTimestamp(now), selected)
 			if inserted || capped || err != errMessageSourceChanged {
 				t.Errorf("%s batch=%q: inserted=%v capped=%v err=%v", change, batch, inserted, capped, err)
 			}

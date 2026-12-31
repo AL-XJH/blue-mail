@@ -222,9 +222,7 @@ export default function FormatToolbar({ editor }: { editor: Editor }) {
               size="icon"
               className={cn(
                 "relative size-8 data-[state=open]:border-brand/40 data-[state=open]:bg-brand-soft",
-                activeColor
-                  ? activeToolClass
-                  : "border-transparent text-muted-foreground hover:border-border hover:bg-accent hover:text-foreground hover:shadow-[var(--control-shadow)]"
+                activeColor && activeToolClass
               )}
               title={uiText("文字颜色")}
               aria-label={uiText("文字颜色")}
@@ -271,9 +269,7 @@ export default function FormatToolbar({ editor }: { editor: Editor }) {
               size="icon"
               className={cn(
                 "relative size-8 data-[state=open]:border-brand/40 data-[state=open]:bg-brand-soft",
-                activeHighlight
-                  ? activeToolClass
-                  : "border-transparent text-muted-foreground hover:border-border hover:bg-accent hover:text-foreground hover:shadow-[var(--control-shadow)]"
+                activeHighlight && activeToolClass
               )}
               title={uiText("高亮")}
               aria-label={uiText("高亮")}

@@ -77,7 +77,7 @@ export function MailStatistics({
                 aria-pressed={metric === "count"}
                 onClick={() => setMetric("count")}
                 className={cn(
-                  "h-7 px-2",
+                  "px-2",
                   metric === "count"
                     ? "border-stats/30 bg-stats-soft text-stats-strong hover:bg-stats-soft/80 hover:text-stats-strong"
                     : "text-muted-foreground hover:text-foreground"
@@ -91,7 +91,7 @@ export function MailStatistics({
                 aria-pressed={metric === "bytes"}
                 onClick={() => setMetric("bytes")}
                 className={cn(
-                  "h-7 px-2",
+                  "px-2",
                   metric === "bytes"
                     ? "border-stats/30 bg-stats-soft text-stats-strong hover:bg-stats-soft/80 hover:text-stats-strong"
                     : "text-muted-foreground hover:text-foreground"

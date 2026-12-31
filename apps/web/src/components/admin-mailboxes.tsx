@@ -11,7 +11,7 @@ import { DirectorySelect } from "@/components/ui/directory-select"
 import { uiMessage, uiText, useLanguage as useUiLanguage } from "@/lib/language"
 import * as React from "react"
 import { useIsMutating, useMutation, useQuery } from "@tanstack/react-query"
-import { MoreHorizontal, Plus } from "lucide-react"
+import { Ellipsis, Plus } from "lucide-react"
 import type { Mailbox as MailboxType } from "@/lib/api-types"
 import { Button } from "@/components/ui/button"
 import { Label } from "@/components/ui/label"
@@ -44,7 +44,7 @@ import { StatusBadge } from "@/components/status-badge"
 import { useMe } from "@/hooks/use-me"
 import { toast } from "@/hooks/use-toast"
 import { hasPermission } from "@/lib/permissions"
-import { Empty, ListSkeleton } from "@/components/admin-fields"
+import { AdminRetryAlert, Empty, ListSkeleton } from "@/components/admin-fields"
 import { PaginationBar } from "@/components/ui/pagination-bar"
 import { Field, SelectField } from "@/components/admin-form-fields"
 import { useAddressList, type AddressListRequest } from "@/hooks/use-admin-address-list"
@@ -68,7 +68,7 @@ export function MailboxesSection({
   const canUpdate = hasPermission(user, "admin.mailboxes.update")
   const canDelete = hasPermission(user, "admin.mailboxes.delete")
   const loading = request.isPending
-  const { slice, filters, setPage } = useAddressList(mailboxes)
+  const { slice, filters, setPage } = useAddressList(mailboxes, undefined, request)
   const remove = useAdminMailboxWrite(() => setRemoving(null))
   const removalChanged =
     removing && (!mailboxUnchanged(mailboxes, removing) || !canDelete || request.isError)
@@ -221,19 +221,19 @@ function MailboxActions({
           <Button
             variant="ghost"
             size="icon"
-            className="size-9 shrink-0 border-border/70 bg-card text-muted-foreground hover:border-brand/30 hover:text-brand-strong data-[state=open]:bg-brand-soft data-[state=open]:text-brand-strong md:size-8"
+            className="border-border/70 bg-card hover:border-brand/30 data-[state=open]:bg-brand-soft md:size-8"
             disabled={disabled}
             aria-label={uiText("邮箱操作：{0}", [mailbox.address])}
             title={uiText("邮箱操作")}
           >
-            <MoreHorizontal className="h-4 w-4" />
+            <Ellipsis className="h-4 w-4" />
           </Button>
         </DropdownMenuTrigger>
         <DropdownMenuContent align="end">
           {onEdit && <DropdownMenuItem onSelect={onEdit}>{uiText("编辑邮箱")}</DropdownMenuItem>}
           {onEdit && onDelete && <DropdownMenuSeparator />}
           {onDelete && (
-            <DropdownMenuItem className="text-destructive dark:text-rose-300" onSelect={onDelete}>
+            <DropdownMenuItem variant="destructive" onSelect={onDelete}>
               {uiText("删除邮箱")}
             </DropdownMenuItem>
           )}
@@ -452,14 +452,7 @@ function useMailboxOwners(open: boolean) {
 }
 
 function OwnerLoadError({ retry }: { retry: () => void }) {
-  return (
-    <div role="alert" className="flex items-center gap-2 text-sm text-destructive">
-      {uiText("用户列表加载失败")}
-      <Button type="button" variant="outline" size="sm" onClick={() => retry()}>
-        {uiText("重试")}
-      </Button>
-    </div>
-  )
+  return <AdminRetryAlert onClick={() => retry()}>{uiText("用户列表加载失败")}</AdminRetryAlert>
 }
 
 function CreateMailboxDialog({ disabled }: { disabled: boolean }) {
@@ -548,17 +541,12 @@ function CreateMailboxDialog({ disabled }: { disabled: boolean }) {
               onChange={setDomainId}
             />
             {dialogDomains.isError && (
-              <div role="alert">
-                {uiText("域名列表加载失败")}{" "}
-                <Button
-                  type="button"
-                  variant="outline"
-                  disabled={dialogDomains.isFetching}
-                  onClick={() => void dialogDomains.refetch()}
-                >
-                  {uiText("重试")}
-                </Button>
-              </div>
+              <AdminRetryAlert
+                disabled={dialogDomains.isFetching}
+                onClick={() => void dialogDomains.refetch()}
+              >
+                {uiText("域名列表加载失败")}
+              </AdminRetryAlert>
             )}
             <div className="grid grid-cols-2 gap-3">
               <Field name="localPart" label={uiText("账号")} placeholder="alice" />

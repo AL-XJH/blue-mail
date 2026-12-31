@@ -1,7 +1,19 @@
 import { uiMessage, uiText, useLanguage as useUiLanguage } from "@/lib/language"
 import * as React from "react"
-import { Copy, Download, PencilLine, Search, Trash2, Upload, X } from "lucide-react"
+import {
+  Check,
+  Copy,
+  Download,
+  PencilLine,
+  RotateCcw,
+  Save,
+  Search,
+  Trash2,
+  Upload,
+  X,
+} from "lucide-react"
 import { type Contact as AddressBookContact } from "@/lib/api"
+import { ActionLabel } from "@/components/action-label"
 import { Button } from "@/components/ui/button"
 import { contactProblems } from "@/lib/profile-contact-input"
 import { sameContact } from "@/lib/profile-contact"
@@ -21,7 +33,7 @@ import {
   DialogTrigger,
 } from "@/components/ui/dialog"
 import { ConfirmDialog } from "@/components/confirm-dialog"
-import { Field, EmptyState } from "@/components/profile-fields"
+import { Field, EmptyState, ProfileRetryAlert } from "@/components/profile-fields"
 
 const ContactImport = React.lazy(() => import("@/components/profile-contact-import"))
 const contactsPerPage = 50
@@ -35,6 +47,7 @@ export default function ContactsSection({
   onDelete,
   onCopy,
   pending,
+  savingForm,
 }: {
   items: AddressBookContact[]
   loading: boolean
@@ -44,6 +57,7 @@ export default function ContactsSection({
   onDelete: (previous: AddressBookContact) => Promise<boolean>
   onCopy: (text: string) => void
   pending: boolean
+  savingForm?: "create" | "edit"
 }) {
   useUiLanguage()
 
@@ -163,16 +177,21 @@ export default function ContactsSection({
     }
   }
   return (
-    <div className="grid gap-6 lg:grid-cols-[380px_minmax(0,1fr)]">
-      <Card>
+    <div className="grid grid-cols-1 gap-6 lg:grid-cols-[380px_minmax(0,1fr)]">
+      <Card className="min-w-0">
         <CardHeader>
           <div className="flex flex-wrap items-center justify-between gap-2">
             <CardTitle>{uiText("新增联系人")}</CardTitle>
             <Dialog open={importing} onOpenChange={setImporting}>
               <DialogTrigger asChild>
-                <Button type="button" size="sm" variant="outline" disabled={actionsDisabled}>
-                  <Upload />
-                  {uiText("导入 vCard")}
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  className="max-w-full"
+                  disabled={actionsDisabled}
+                >
+                  <ActionLabel icon={Upload}>{uiText("导入 vCard")}</ActionLabel>
                 </Button>
               </DialogTrigger>
               {importing && (
@@ -196,6 +215,7 @@ export default function ContactsSection({
         <CardContent>
           <ContactForm
             pending={pending}
+            saving={savingForm === "create"}
             onSubmit={submitContact}
             contactsByEmail={contactsByEmail}
             checking={loading}
@@ -204,7 +224,7 @@ export default function ContactsSection({
           />
         </CardContent>
       </Card>
-      <Card>
+      <Card className="min-w-0">
         <CardHeader>
           <div className="flex flex-wrap items-center justify-between gap-2">
             <CardTitle>{uiText("联系人列表")}</CardTitle>
@@ -228,7 +248,7 @@ export default function ContactsSection({
           <div className="relative">
             <Search
               aria-hidden
-              className="pointer-events-none absolute left-3 top-1/2 size-4 -translate-y-1/2 text-muted-foreground"
+              className="pointer-events-none absolute left-3 top-1/2 size-4 -translate-y-1/2 text-icon-muted"
             />
             <Input
               ref={searchInput}
@@ -247,63 +267,59 @@ export default function ContactsSection({
                 type="button"
                 variant="ghost"
                 size="icon"
-                className="absolute right-0 top-0 size-9"
+                className="absolute right-0 top-0"
                 aria-label={uiText("清空搜索")}
                 onClick={() => {
                   changeSearch("")
                   searchInput.current?.focus()
                 }}
               >
-                <X />
+                <X aria-hidden="true" />
               </Button>
             )}
           </div>
         </CardHeader>
         <CardContent className="space-y-2">
           {failed && (
-            <div role="alert" className="flex items-center justify-between gap-2 text-sm">
+            <ProfileRetryAlert disabled={loading} onRetry={onRetry}>
               {uiText("联系人加载失败")}
-              <Button
-                type="button"
-                size="sm"
-                variant="outline"
-                disabled={loading}
-                onClick={onRetry}
-              >
-                {uiText("重试")}
-              </Button>
-            </div>
+            </ProfileRetryAlert>
           )}
           {(pageItems.length > 0 || selected.length > 0) && (
             <div className="flex flex-wrap items-center gap-2 px-3">
               {pageItems.length > 0 && (
                 <>
-                  <Checkbox
-                    id={selectPageId}
-                    disabled={actionsDisabled}
-                    checked={
-                      pageSelected === 0
-                        ? false
-                        : pageSelected === pageItems.length
-                          ? true
-                          : "indeterminate"
-                    }
-                    onCheckedChange={(value) => selectContacts(pageItems, value === true)}
-                  />
-                  <Label htmlFor={selectPageId} className="text-xs">
-                    {uiText(reviewing ? "取消选择本页" : "全选本页")}
-                  </Label>
+                  <div className="flex min-w-0 items-center gap-2">
+                    <Checkbox
+                      id={selectPageId}
+                      disabled={actionsDisabled}
+                      checked={
+                        pageSelected === 0
+                          ? false
+                          : pageSelected === pageItems.length
+                            ? true
+                            : "indeterminate"
+                      }
+                      onCheckedChange={(value) => selectContacts(pageItems, value === true)}
+                    />
+                    <Label htmlFor={selectPageId} className="text-xs">
+                      {uiText(reviewing ? "取消选择本页" : "全选本页")}
+                    </Label>
+                  </div>
                   {!reviewing && pages > 1 && (
                     <Button
                       type="button"
                       size="sm"
                       variant="ghost"
+                      className="max-w-full"
                       disabled={actionsDisabled}
                       onClick={() => selectContacts(matches, !allMatched)}
                     >
-                      {uiText(allMatched ? "取消选择全部匹配（{0}）" : "选择全部匹配（{0}）", [
-                        matches.length,
-                      ])}
+                      <span className="truncate">
+                        {uiText(allMatched ? "取消选择全部匹配（{0}）" : "选择全部匹配（{0}）", [
+                          matches.length,
+                        ])}
+                      </span>
                     </Button>
                   )}
                 </>
@@ -314,32 +330,35 @@ export default function ContactsSection({
                     type="button"
                     size="sm"
                     variant={reviewing ? "secondary" : "ghost"}
+                    className="max-w-full forced-colors:aria-pressed:underline"
                     aria-pressed={reviewing}
                     onClick={() => {
                       setOnlySelected(!reviewing)
                       setPage(1)
                     }}
                   >
-                    {uiText("只看已选")}
+                    <span className="truncate">{uiText("只看已选")}</span>
                   </Button>
                   <Button
                     type="button"
                     variant="outline"
                     size="sm"
-                    className="ml-auto"
+                    className="ml-auto max-w-full"
                     disabled={actionsDisabled}
                     onClick={() => onCopy(selectedEmails)}
                   >
-                    <Copy />
-                    {uiText("复制已选邮箱（{0}）", [selected.length])}
+                    <ActionLabel icon={Copy}>
+                      {uiText("复制已选邮箱（{0}）", [selected.length])}
+                    </ActionLabel>
                   </Button>
                   <Button
                     type="button"
                     variant="ghost"
                     size="sm"
+                    className="max-w-full"
                     onClick={() => setSelectedIds(new Set())}
                   >
-                    {uiText("清空选择")}
+                    <ActionLabel icon={X}>{uiText("清空选择")}</ActionLabel>
                   </Button>
                   {selected.length > selectedMatches.length && (
                     <p role="status" className="w-full text-xs text-muted-foreground">
@@ -422,9 +441,10 @@ export default function ContactsSection({
                       type="button"
                       variant="outline"
                       size="sm"
+                      className="max-w-full"
                       onClick={() => setEditing(latest)}
                     >
-                      {uiText("已核对，继续编辑")}
+                      <ActionLabel icon={PencilLine}>{uiText("已核对，继续编辑")}</ActionLabel>
                     </Button>
                   ) : (
                     <p>{uiText("此邮箱已重新添加，请关闭后重新打开联系人。")}</p>
@@ -444,6 +464,7 @@ export default function ContactsSection({
               onRetry={onRetry}
               conflict={editConflict}
               pending={pending}
+              saving={savingForm === "edit"}
               onSubmit={submitContact}
               onCancel={() => setEditing(null)}
             />
@@ -494,21 +515,23 @@ const ContactRow = React.memo(function ContactRow({
   onRemove: (item: AddressBookContact) => void
 }) {
   return (
-    <div className="flex items-center gap-2 rounded-lg bg-muted/40 p-3 has-[[aria-checked=true]]:bg-accent">
-      <Checkbox
-        checked={selected}
-        disabled={pending}
-        aria-label={uiText("选择联系人 {0}", [item.email])}
-        onCheckedChange={(value) => onSelect([item], value === true)}
-      />
-      <div className="min-w-0 flex-1">
-        <div className="truncate text-sm font-medium">{item.name}</div>
-        <div className="truncate text-xs text-muted-foreground">
-          {item.email}
-          {item.note ? ` · ${item.note}` : ""}
+    <div className="flex flex-wrap items-center gap-2 rounded-lg bg-muted/40 p-3 transition-colors has-[[aria-checked=true]]:bg-accent">
+      <div className="flex min-w-0 grow basis-40 items-center gap-2">
+        <Checkbox
+          checked={selected}
+          disabled={pending}
+          aria-label={uiText("选择联系人 {0}", [item.email])}
+          onCheckedChange={(value) => onSelect([item], value === true)}
+        />
+        <div className="min-w-0 flex-1">
+          <div className="truncate text-sm font-medium">{item.name}</div>
+          <div className="truncate text-xs text-muted-foreground">
+            {item.email}
+            {item.note ? ` · ${item.note}` : ""}
+          </div>
         </div>
       </div>
-      <div className="flex shrink-0 gap-1">
+      <div className="ml-auto flex min-w-0 flex-wrap gap-1">
         <Button
           variant="ghost"
           size="icon"
@@ -516,7 +539,7 @@ const ContactRow = React.memo(function ContactRow({
           aria-label={uiText("复制邮箱 {0}", [item.email])}
           onClick={() => onCopy(item.email)}
         >
-          <Copy className="h-4 w-4" />
+          <Copy aria-hidden="true" />
         </Button>
         <Button
           type="button"
@@ -527,17 +550,17 @@ const ContactRow = React.memo(function ContactRow({
           disabled={pending}
           onClick={() => onEdit(item)}
         >
-          <PencilLine />
+          <PencilLine aria-hidden="true" />
         </Button>
         <Button
-          variant="ghost"
+          variant="destructive"
           size="icon"
-          className="size-8 text-destructive"
+          className="size-8"
           aria-label={uiText("删除联系人 {0}", [item.email])}
           disabled={pending}
           onClick={() => onRemove(item)}
         >
-          <Trash2 className="h-4 w-4" />
+          <Trash2 aria-hidden="true" />
         </Button>
       </div>
     </div>
@@ -547,6 +570,7 @@ const ContactRow = React.memo(function ContactRow({
 function ContactForm({
   item,
   pending,
+  saving,
   onSubmit,
   onCancel,
   contactsByEmail,
@@ -557,6 +581,7 @@ function ContactForm({
 }: {
   item?: AddressBookContact
   pending: boolean
+  saving: boolean
   onSubmit: (event: React.FormEvent<HTMLFormElement>) => void
   onCancel?: () => void
   contactsByEmail?: Map<string, AddressBookContact>
@@ -650,15 +675,20 @@ function ContactForm({
             {uiText(problems.note)}
           </p>
         )}
-        <div className="flex justify-end gap-2">
+        <div className="flex flex-wrap justify-end gap-2 [&>button]:max-w-full">
           {onCancel && (
             <Button type="button" variant="outline" onClick={onCancel}>
-              {uiText("取消")}
+              <span className="truncate">{uiText("取消")}</span>
             </Button>
           )}
           {checkFailed && !checking ? (
-            <Button type="button" variant="outline" className="w-full" onClick={onRetry}>
-              {uiText("无法核对邮箱，重新加载联系人")}
+            <Button
+              type="button"
+              variant="outline"
+              className={item ? undefined : "w-full"}
+              onClick={onRetry}
+            >
+              <ActionLabel icon={RotateCcw}>{uiText("无法核对邮箱，重新加载联系人")}</ActionLabel>
             </Button>
           ) : (
             <Button
@@ -666,13 +696,14 @@ function ContactForm({
               disabled={checking || conflict || invalid}
               className={item ? undefined : "w-full"}
             >
-              {pending
-                ? uiText("保存中...")
-                : checking
-                  ? uiText("正在核对邮箱…")
-                  : existing
-                    ? uiText("编辑已有联系人")
-                    : uiText(item ? "保存修改" : "保存联系人")}
+              <ActionLabel
+                icon={existing ? PencilLine : Save}
+                pendingText={
+                  saving ? uiText("保存中...") : checking ? uiText("正在核对邮箱…") : undefined
+                }
+              >
+                {uiText(existing ? "编辑已有联系人" : item ? "保存修改" : "保存联系人")}
+              </ActionLabel>
             </Button>
           )}
         </div>
@@ -726,9 +757,14 @@ function ExportContacts({
   return (
     <Dialog open={!!reviewed} onOpenChange={review}>
       <DialogTrigger asChild>
-        <Button type="button" variant="outline" size="sm" disabled={disabled}>
-          <Download />
-          {uiText(selected ? "导出已选" : "导出")}
+        <Button
+          type="button"
+          variant="outline"
+          size="sm"
+          className="max-w-full"
+          disabled={disabled}
+        >
+          <ActionLabel icon={Download}>{uiText(selected ? "导出已选" : "导出")}</ActionLabel>
         </Button>
       </DialogTrigger>
       <DialogContent aria-describedby={undefined}>
@@ -777,11 +813,11 @@ function ExportContacts({
           </Button>
           {changed ? (
             <Button type="button" disabled={disabled} onClick={() => review(true)}>
-              {uiText("重新核对")}
+              <ActionLabel icon={Check}>{uiText("重新核对")}</ActionLabel>
             </Button>
           ) : (
             <Button type="button" disabled={disabled} onClick={download}>
-              {uiText("下载 vCard (.vcf)")}
+              <ActionLabel icon={Download}>{uiText("下载 vCard (.vcf)")}</ActionLabel>
             </Button>
           )}
         </DialogFooter>

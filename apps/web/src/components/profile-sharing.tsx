@@ -12,6 +12,7 @@ import {
   History,
   LogOut,
   PencilLine,
+  Save,
   Search,
   Share2,
   Trash2,
@@ -54,11 +55,12 @@ import {
   SelectValue,
 } from "@/components/ui/select"
 import { Separator } from "@/components/ui/separator"
+import { ActionLabel } from "@/components/action-label"
 import { ConfirmDialog } from "@/components/confirm-dialog"
 import { toast } from "@/hooks/use-toast"
 import { DirectorySelect } from "@/components/ui/directory-select"
 import { ShareNotifications } from "@/components/profile-share-notifications"
-import { Field } from "@/components/profile-fields"
+import { Field, ProfileRetryAlert, ProfileClearFiltersButton } from "@/components/profile-fields"
 import { folderLabel } from "@/lib/profile-helpers"
 
 type ShareView = "sent" | "received"
@@ -193,44 +195,45 @@ function ShareScopePicker({
   const selectedCount = shareScopeSelectedCount(folderIds, labelIds, includeStarred)
   return (
     <div className="space-y-4">
-      <div className="flex flex-col items-stretch gap-3 sm:flex-row sm:items-center sm:justify-between">
+      <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="text-sm font-medium">{uiText("共享范围")}</div>
-        <div className="grid w-full grid-cols-2 rounded-xl border bg-muted/40 p-1 sm:w-auto">
+        <div
+          role="group"
+          aria-label={uiText("共享范围")}
+          className="grid w-full min-w-0 grid-cols-2 rounded-lg border bg-muted/40 p-1 sm:w-auto"
+        >
           <Button
             type="button"
             size="sm"
             variant={scope === "all" ? "default" : "ghost"}
-            className="h-8"
+            aria-pressed={scope === "all"}
+            className="min-w-0 forced-colors:aria-pressed:underline"
             onClick={() => onScopeChange("all")}
           >
-            {uiText("全部内容")}
+            <span className="truncate">{uiText("全部内容")}</span>
           </Button>
           <Button
             type="button"
             size="sm"
             variant={scope === "custom" ? "default" : "ghost"}
-            className="h-8"
+            aria-pressed={scope === "custom"}
+            className="min-w-0 forced-colors:aria-pressed:underline"
             onClick={() => onScopeChange("custom")}
           >
-            {uiText("自定义范围")}
+            <span className="truncate">{uiText("自定义范围")}</span>
           </Button>
         </div>
       </div>
       {enabled && (folders.isError || labels.isError) && (
-        <div role="alert" className="flex items-center gap-2 text-sm text-destructive">
+        <ProfileRetryAlert
+          className="justify-start text-destructive"
+          onRetry={() => {
+            if (folders.isError) void folders.refetch()
+            if (labels.isError) void labels.refetch()
+          }}
+        >
           {uiText("共享范围加载失败")}
-          <Button
-            type="button"
-            variant="outline"
-            size="sm"
-            onClick={() => {
-              if (folders.isError) void folders.refetch()
-              if (labels.isError) void labels.refetch()
-            }}
-          >
-            {uiText("重试")}
-          </Button>
-        </div>
+        </ProfileRetryAlert>
       )}
       {scope === "custom" && (
         <div className="grid gap-5 border-l-2 border-brand/25 pl-4 lg:grid-cols-2">
@@ -328,20 +331,9 @@ function ShareUserSearch({
               <div className="px-3 py-2 text-sm text-muted-foreground">{uiText("搜索中...")}</div>
             )}
             {users.isError && !users.isFetching && (
-              <div
-                role="alert"
-                className="flex items-center justify-between gap-2 px-3 py-2 text-sm"
-              >
+              <ProfileRetryAlert className="px-3 py-2" onRetry={() => void users.refetch()}>
                 {uiText("搜索用户失败")}
-                <Button
-                  type="button"
-                  variant="outline"
-                  size="sm"
-                  onClick={() => void users.refetch()}
-                >
-                  {uiText("重试")}
-                </Button>
-              </div>
+              </ProfileRetryAlert>
             )}
             {users.isSuccess && !users.isFetching && !users.data.items?.length && (
               <div className="px-3 py-2 text-sm text-muted-foreground">
@@ -679,10 +671,14 @@ export function MailboxSharingSection({ mailboxes }: { mailboxes: Mailbox[] }) {
             </div>
             <Switch checked={allowAttachments} onCheckedChange={setAllowAttachments} />
           </div>
-          <div className="flex justify-end">
+          <div className="flex justify-end [&>button]:max-w-full">
             <Button type="button" onClick={submit} disabled={!canSubmit || create.isPending}>
-              <Share2 className="h-4 w-4" />
-              {create.isPending ? uiText("共享中...") : uiText("创建共享")}
+              <ActionLabel
+                icon={Share2}
+                pendingText={create.isPending ? uiText("共享中...") : undefined}
+              >
+                {uiText("创建共享")}
+              </ActionLabel>
             </Button>
           </div>
         </fieldset>
@@ -696,24 +692,30 @@ export function MailboxSharingSection({ mailboxes }: { mailboxes: Mailbox[] }) {
             <Users className="h-4 w-4" />
             {uiText("共享记录")}
           </div>
-          <div className="grid grid-cols-2 rounded-xl border bg-muted/40 p-1">
+          <div
+            role="group"
+            aria-label={uiText("共享记录")}
+            className="grid min-w-0 grid-cols-2 rounded-lg border bg-muted/40 p-1"
+          >
             <Button
               type="button"
               size="sm"
               variant={view === "sent" ? "default" : "ghost"}
-              className="h-8"
+              aria-pressed={view === "sent"}
+              className="min-w-0 forced-colors:aria-pressed:underline"
               onClick={() => setView("sent")}
             >
-              {uiText("我发起的")}
+              <span className="truncate">{uiText("我发起的")}</span>
             </Button>
             <Button
               type="button"
               size="sm"
               variant={view === "received" ? "default" : "ghost"}
-              className="h-8"
+              aria-pressed={view === "received"}
+              className="min-w-0 forced-colors:aria-pressed:underline"
               onClick={() => setView("received")}
             >
-              {uiText("共享给我")}
+              <span className="truncate">{uiText("共享给我")}</span>
             </Button>
           </div>
         </div>
@@ -722,12 +724,9 @@ export function MailboxSharingSection({ mailboxes }: { mailboxes: Mailbox[] }) {
             {uiText("加载中...")}
           </div>
         ) : shares.isError ? (
-          <div role="alert" className="flex items-center justify-center gap-2 py-12 text-sm">
+          <ProfileRetryAlert className="justify-center py-12" onRetry={() => void shares.refetch()}>
             {uiText("共享记录加载失败")}
-            <Button variant="outline" size="sm" onClick={() => void shares.refetch()}>
-              {uiText("重试")}
-            </Button>
-          </div>
+          </ProfileRetryAlert>
         ) : displayedShares.length === 0 ? (
           <div className="grid min-h-56 place-items-center border-y py-10 text-center">
             <div>
@@ -914,16 +913,13 @@ const ShareHistory = React.memo(function ShareHistory({
         </NativeSelect>
       </div>
       {filtering && (
-        <div className="flex items-center justify-between gap-2">
-          <span role="status" className="text-sm tabular-nums text-muted-foreground">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <span role="status" className="text-sm wrap-anywhere tabular-nums text-muted-foreground">
             {matches.length
               ? uiText("显示 {0} / {1} 条共享记录", [matches.length, items.length])
               : uiText("没有匹配的共享记录")}
           </span>
-          <Button
-            type="button"
-            size="sm"
-            variant="outline"
+          <ProfileClearFiltersButton
             onClick={() => {
               setQuery("")
               setStatus("all")
@@ -933,87 +929,92 @@ const ShareHistory = React.memo(function ShareHistory({
             }}
           >
             {uiText("清除筛选")}
-          </Button>
+          </ProfileClearFiltersButton>
         </div>
       )}
       <div className="grid gap-3 lg:grid-cols-2">
         {displayedShares.map((share) => (
-          <div key={share.id} className="flex min-w-0 items-start gap-3 rounded-lg bg-muted/40 p-4">
-            <Avatar className="h-10 w-10 shrink-0">
-              <AvatarFallback>
-                {Array.from(
-                  view === "sent"
-                    ? share.sharedWithName || share.sharedWithEmail
-                    : share.ownerName || share.ownerEmail
-                )[0]?.toUpperCase()}
-              </AvatarFallback>
-            </Avatar>
-            <div className="min-w-0 flex-1 space-y-2">
-              <div>
-                <div className="truncate text-sm font-medium">
-                  {view === "sent"
-                    ? share.sharedWithName || share.sharedWithEmail
-                    : share.ownerName || share.ownerEmail}
+          <div
+            key={share.id}
+            className="flex min-w-0 flex-wrap items-start gap-3 rounded-lg bg-muted/40 p-4"
+          >
+            <div className="flex min-w-0 grow basis-52 items-start gap-3">
+              <Avatar className="h-10 w-10 shrink-0">
+                <AvatarFallback>
+                  {Array.from(
+                    view === "sent"
+                      ? share.sharedWithName || share.sharedWithEmail
+                      : share.ownerName || share.ownerEmail
+                  )[0]?.toUpperCase()}
+                </AvatarFallback>
+              </Avatar>
+              <div className="min-w-0 flex-1 space-y-2">
+                <div>
+                  <div className="truncate text-sm font-medium">
+                    {view === "sent"
+                      ? share.sharedWithName || share.sharedWithEmail
+                      : share.ownerName || share.ownerEmail}
+                  </div>
+                  <div className="truncate text-xs text-muted-foreground">
+                    {view === "sent" ? share.sharedWithEmail : share.ownerEmail}
+                  </div>
                 </div>
-                <div className="truncate text-xs text-muted-foreground">
-                  {view === "sent" ? share.sharedWithEmail : share.ownerEmail}
-                </div>
-              </div>
-              <div className="flex flex-wrap gap-1.5">
-                <Badge variant="outline" className="max-w-full" title={share.mailboxAddress}>
-                  <span className="truncate">{share.mailboxAddress}</span>
-                </Badge>
-                <span className="shrink-0">
-                  <ShareStatusBadge status={share.status} />
-                </span>
-                <Badge variant="secondary" className="max-w-full break-all">
-                  {share.scope === "all" ? uiText("全部内容") : shareScopeText(share)}
-                </Badge>
-                <Badge variant="outline" className="shrink-0">
-                  {share.allowAttachments ? uiText("可下载附件") : uiText("仅正文")}
-                </Badge>
-              </div>
-              {share.scope === "custom" && (
-                <div className="min-w-0 break-words text-xs text-muted-foreground">
-                  {shareScopeNames(share)}
-                </div>
-              )}
-              <div className="flex flex-wrap gap-x-4 gap-y-1 text-xs text-muted-foreground">
-                <span className="flex items-center gap-1.5">
-                  <Clock3 className="h-3.5 w-3.5" />
-                  {share.expiresAt
-                    ? uiText("{0} 到期", [
-                        formatDateTimeFull(share.expiresAt, getInitialLanguage()),
-                      ])
-                    : uiText("永不过期")}
-                </span>
-                {share.lastAccessedAt && (
-                  <span>
-                    {uiText("最后访问 {0}", [
-                      formatDateTimeFull(share.lastAccessedAt, getInitialLanguage()),
-                    ])}
+                <div className="flex flex-wrap gap-1.5">
+                  <Badge variant="outline" className="max-w-full" title={share.mailboxAddress}>
+                    <span className="truncate">{share.mailboxAddress}</span>
+                  </Badge>
+                  <span className="shrink-0">
+                    <ShareStatusBadge status={share.status} />
                   </span>
+                  <Badge variant="secondary" className="max-w-full break-all">
+                    {share.scope === "all" ? uiText("全部内容") : shareScopeText(share)}
+                  </Badge>
+                  <Badge variant="outline" className="shrink-0">
+                    {share.allowAttachments ? uiText("可下载附件") : uiText("仅正文")}
+                  </Badge>
+                </div>
+                {share.scope === "custom" && (
+                  <div className="min-w-0 break-words text-xs text-muted-foreground">
+                    {shareScopeNames(share)}
+                  </div>
                 )}
+                <div className="flex flex-wrap gap-x-4 gap-y-1 text-xs text-muted-foreground">
+                  <span className="flex items-center gap-1.5">
+                    <Clock3 className="h-3.5 w-3.5" />
+                    {share.expiresAt
+                      ? uiText("{0} 到期", [
+                          formatDateTimeFull(share.expiresAt, getInitialLanguage()),
+                        ])
+                      : uiText("永不过期")}
+                  </span>
+                  {share.lastAccessedAt && (
+                    <span>
+                      {uiText("最后访问 {0}", [
+                        formatDateTimeFull(share.lastAccessedAt, getInitialLanguage()),
+                      ])}
+                    </span>
+                  )}
+                </div>
               </div>
             </div>
-            <div className="flex shrink-0 items-center gap-1">
+            <div className="ml-auto flex min-w-0 flex-wrap items-center gap-1 empty:hidden">
               {view === "sent" ? (
                 <>
                   <Button
                     type="button"
                     variant="ghost"
                     size="icon"
-                    className="h-8 w-8 text-muted-foreground"
+                    className="size-8"
                     title={uiText("查看审计")}
                     onClick={() => setAuditShare(share)}
                   >
-                    <History className="h-4 w-4" />
+                    <History aria-hidden="true" />
                   </Button>
                   <Button
                     type="button"
                     variant="ghost"
                     size="icon"
-                    className="h-8 w-8 text-muted-foreground"
+                    className="size-8"
                     title={
                       share.status === "active" || share.status === "expiring"
                         ? uiText("编辑共享")
@@ -1023,22 +1024,22 @@ const ShareHistory = React.memo(function ShareHistory({
                     onClick={() => setEditing(share)}
                   >
                     {share.status === "active" || share.status === "expiring" ? (
-                      <PencilLine className="h-4 w-4" />
+                      <PencilLine aria-hidden="true" />
                     ) : (
-                      <CalendarClock className="h-4 w-4" />
+                      <CalendarClock aria-hidden="true" />
                     )}
                   </Button>
                   {share.status !== "revoked" && share.status !== "left" && (
                     <Button
                       type="button"
-                      variant="ghost"
+                      variant="destructive"
                       size="icon"
-                      className="h-8 w-8 text-muted-foreground hover:text-destructive"
+                      className="size-8"
                       title={uiText("撤销共享")}
                       disabled={busy}
                       onClick={() => setRemoval({ view, share })}
                     >
-                      <Trash2 className="h-4 w-4" />
+                      <Trash2 aria-hidden="true" />
                     </Button>
                   )}
                 </>
@@ -1046,14 +1047,14 @@ const ShareHistory = React.memo(function ShareHistory({
                 (share.status === "active" || share.status === "expiring") && (
                   <Button
                     type="button"
-                    variant="ghost"
+                    variant="destructive"
                     size="icon"
-                    className="h-8 w-8 text-muted-foreground hover:text-destructive"
+                    className="size-8"
                     title={uiText("退出共享")}
                     disabled={busy}
                     onClick={() => setRemoval({ view, share })}
                   >
-                    <LogOut className="h-4 w-4" />
+                    <LogOut aria-hidden="true" />
                   </Button>
                 )
               )}
@@ -1243,10 +1244,15 @@ function MailboxShareEditDialog({
             onClick={() => onOpenChange(false)}
             disabled={pending}
           >
-            {uiText("取消")}
+            <span className="truncate">{uiText("取消")}</span>
           </Button>
           <Button type="button" onClick={save} disabled={!canSave || pending}>
-            {pending ? uiText("保存中...") : uiText(shareNeedsRenewal ? "恢复共享" : "保存更改")}
+            <ActionLabel
+              icon={shareNeedsRenewal ? CalendarClock : Save}
+              pendingText={pending ? uiText("保存中...") : undefined}
+            >
+              {uiText(shareNeedsRenewal ? "恢复共享" : "保存更改")}
+            </ActionLabel>
           </Button>
         </DialogFooter>
       </DialogContent>
@@ -1295,18 +1301,13 @@ function MailboxShareAuditDialog({
               {uiText("加载中...")}
             </div>
           ) : audit.isError ? (
-            <div role="alert" className="flex items-center justify-center gap-2 py-8 text-sm">
+            <ProfileRetryAlert
+              className="justify-center py-8"
+              disabled={audit.isFetching}
+              onRetry={() => void audit.refetch()}
+            >
               {uiText("共享审计加载失败")}
-              <Button
-                type="button"
-                variant="outline"
-                size="sm"
-                disabled={audit.isFetching}
-                onClick={() => void audit.refetch()}
-              >
-                {uiText("重试")}
-              </Button>
-            </div>
+            </ProfileRetryAlert>
           ) : (audit.data?.items || []).length === 0 ? (
             <div className="py-8 text-center text-sm text-muted-foreground">
               {uiText("暂无审计记录")}
@@ -1338,7 +1339,7 @@ function MailboxShareAuditDialog({
         </div>
         <DialogFooter>
           <Button type="button" variant="outline" onClick={() => onOpenChange(false)}>
-            {uiText("关闭")}
+            <span className="truncate">{uiText("关闭")}</span>
           </Button>
         </DialogFooter>
       </DialogContent>

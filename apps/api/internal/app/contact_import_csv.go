@@ -9,6 +9,61 @@ import (
 	"strings"
 )
 
+const (
+	maxContactCSVColumns = 256
+	// Below this many separators the text importer can use csv.Reader's
+	// normal field count checks without an additional pass over the records.
+	contactCSVPreflightThreshold = maxContactCSVColumns * (maxContactImportItems + 1)
+)
+
+// encoding/csv allocates per field before checking the record width. Count
+// only separators outside quoted fields, carrying the count across newlines.
+// Leave malformed quotes to csv.Reader, which resumes on the next line.
+func contactCSVTooWide(data string, delimiter byte, headerOnly bool) bool {
+	columns := 1
+	quoted := false
+	for line := range strings.SplitSeq(data, "\n") {
+		line = strings.TrimSuffix(line, "\r")
+		if line == "" {
+			continue
+		}
+		for i := 0; i < len(line); i++ {
+			if quoted {
+				end := strings.IndexByte(line[i:], '"')
+				if end < 0 {
+					break
+				}
+				i += end
+				if i+1 < len(line) && line[i+1] == '"' {
+					i++
+					continue
+				}
+				quoted = false
+				if i+1 < len(line) && line[i+1] != delimiter {
+					break
+				}
+			} else if line[i] == '"' {
+				if i != 0 && line[i-1] != delimiter {
+					break
+				}
+				quoted = true
+			} else if line[i] == delimiter {
+				columns++
+				if columns > maxContactCSVColumns {
+					return true
+				}
+			}
+		}
+		if !quoted {
+			if headerOnly {
+				return false
+			}
+			columns = 1
+		}
+	}
+	return false
+}
+
 // Numbered email columns are independent, including sparse rows.
 func contactCSVColumn(header string) string {
 	label := strings.ToLower(strings.Join(strings.Fields(header), " "))
@@ -31,7 +86,7 @@ func contactCSVColumn(header string) string {
 	if rest, ok := strings.CutPrefix(label, "email "); ok {
 		index, suffix, _ := strings.Cut(rest, " ")
 		n, err := strconv.Atoi(index)
-		if err == nil && n > 0 && n <= 256 && strconv.Itoa(n) == index && (suffix == "- value" || suffix == "address" || suffix == "") {
+		if err == nil && n > 0 && n <= maxContactCSVColumns && strconv.Itoa(n) == index && (suffix == "- value" || suffix == "address" || suffix == "") {
 			return "email" + index
 		}
 	}
@@ -59,13 +114,17 @@ func readContactCSVHeader(data string) (*csv.Reader, []string, error) {
 	var singleColumnReader *csv.Reader
 	var singleColumnHeader []string
 	for _, delimiter := range delimiters {
+		// Probe only the header. A bad data row must not change the dialect.
+		if strings.Count(data, string(delimiter)) > contactCSVPreflightThreshold && contactCSVTooWide(data, byte(delimiter), true) {
+			continue
+		}
 		reader := csv.NewReader(strings.NewReader(data))
 		reader.Comma = delimiter
 		header, err := reader.Read()
 		if err != nil {
 			continue
 		}
-		validHeader = validHeader || len(header) <= 256
+		validHeader = validHeader || len(header) <= maxContactCSVColumns
 		for _, field := range header {
 			if strings.HasPrefix(contactCSVColumn(field), "email") {
 				if len(header) > 1 {
@@ -90,19 +149,17 @@ func readContactCSVHeader(data string) (*csv.Reader, []string, error) {
 // CSV is UTF-8 with a required header. An empty name or note cell is omitted,
 // so importing a sparse spreadsheet cannot erase it.
 func parseContactCSV(data string) ([]contactFields, error) {
-	// encoding/csv allocates per field before checking record width. Bound
-	// delimiter-heavy input even within the JSON body limit.
-	separatorCount := strings.Count(data, ",") + strings.Count(data, ";") + strings.Count(data, "\t")
-	if separatorCount > 256*(maxContactImportItems+1) || strings.ContainsAny(data, "\u0000\ufffd") {
-		return nil, errors.New("invalid or excessively wide CSV")
-	}
 	data = strings.TrimPrefix(data, "\ufeff")
 	reader, header, err := readContactCSVHeader(data)
 	if err != nil {
 		return nil, err
 	}
-	if len(header) > 256 {
+	if len(header) > maxContactCSVColumns {
 		return nil, errors.New("invalid CSV header")
+	}
+	dense := strings.Count(data, string(reader.Comma)) > contactCSVPreflightThreshold
+	if (dense && contactCSVTooWide(data, byte(reader.Comma), false)) || strings.ContainsAny(data, "\u0000\ufffd") {
+		return nil, errors.New("invalid or excessively wide CSV")
 	}
 	columns := make(map[string]int)
 	var addresses []int

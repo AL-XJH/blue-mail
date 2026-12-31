@@ -11,7 +11,7 @@ export function AuthError({ message, onRetry }: { message: string; onRetry: () =
         role="alert"
       >
         <div
-          className="mx-auto mb-4 flex size-12 items-center justify-center rounded-lg border border-destructive/25 bg-destructive/10 text-destructive dark:text-rose-300"
+          className="mx-auto mb-4 flex size-12 items-center justify-center rounded-lg border border-destructive/25 bg-destructive/10 text-destructive"
           aria-hidden="true"
         >
           <TriangleAlert className="h-6 w-6" />

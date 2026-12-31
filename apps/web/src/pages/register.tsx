@@ -232,13 +232,15 @@ export function RegisterPage() {
         !registrationClosed && (
           <>
             <span>{uiText("已有账号？")}</span>
-            <Link
-              to="/login"
-              state={location.state}
-              className="rounded-sm font-medium text-brand-strong underline decoration-brand/40 underline-offset-4 transition-colors hover:decoration-current focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-ring"
+            <Button
+              asChild
+              variant="link"
+              className="h-auto p-0 underline decoration-brand/40 hover:decoration-current"
             >
-              {uiText("返回登录")}
-            </Link>
+              <Link to="/login" state={location.state}>
+                {uiText("返回登录")}
+              </Link>
+            </Button>
           </>
         )
       }
@@ -257,7 +259,7 @@ export function RegisterPage() {
         <div className="space-y-4">
           <p
             role="alert"
-            className="rounded-lg border border-destructive/25 bg-destructive/5 p-3 text-center text-sm text-destructive dark:text-rose-300"
+            className="rounded-lg border border-destructive/25 bg-destructive/5 p-3 text-center text-sm text-destructive"
           >
             {uiText("无法加载注册设置，请重试")}
           </p>
@@ -277,7 +279,7 @@ export function RegisterPage() {
         <div className="space-y-5">
           <div
             role="alert"
-            className="rounded-lg border border-destructive/25 bg-destructive/5 p-3 text-center text-sm leading-relaxed text-destructive [overflow-wrap:anywhere] dark:text-rose-300"
+            className="rounded-lg border border-destructive/25 bg-destructive/5 p-3 text-center text-sm leading-relaxed text-destructive [overflow-wrap:anywhere]"
           >
             {uiText(errorMessage(pendingLinuxDo.error))}
           </div>
@@ -396,7 +398,7 @@ export function RegisterPage() {
                 </div>
               </div>
               {domainId && !selectedDomain && (
-                <p role="alert" className="text-xs leading-5 text-destructive dark:text-rose-300">
+                <p role="alert" className="text-xs leading-5 text-destructive">
                   {uiText("原邮箱域名已不可用，请重新选择")}
                 </p>
               )}
@@ -404,7 +406,7 @@ export function RegisterPage() {
                 <p
                   id="localPart-limit"
                   aria-live="polite"
-                  className="text-xs leading-5 text-destructive dark:text-rose-300"
+                  className="text-xs leading-5 text-destructive"
                 >
                   {uiText("邮箱前缀最多 {0} 个字符", [LOCAL_PART_MAX_LENGTH])}
                 </p>
@@ -483,7 +485,7 @@ export function RegisterPage() {
             />
           )}
           <Button
-            className="group min-h-11 h-auto w-full whitespace-normal bg-brand-strong text-base font-semibold tabular-nums text-background hover:bg-brand-strong/90 active:bg-brand-strong/90 disabled:opacity-75"
+            className="group h-auto min-h-11 w-full wrap-anywhere whitespace-normal text-base tabular-nums"
             disabled={pending || register.isPending || remaining > 0}
           >
             {register.isPending && <AuthSpinner />}

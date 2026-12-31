@@ -64,7 +64,7 @@ export function ConfirmDialog({
             {destructive && (
               <span
                 aria-hidden="true"
-                className="grid size-9 shrink-0 place-items-center rounded-lg border border-destructive/25 bg-destructive/10 text-destructive dark:bg-destructive/15 dark:text-rose-300"
+                className="grid size-9 shrink-0 place-items-center rounded-lg border border-destructive/25 bg-destructive/10 text-destructive dark:bg-destructive/15"
               >
                 <TriangleAlert className="size-5" />
               </span>

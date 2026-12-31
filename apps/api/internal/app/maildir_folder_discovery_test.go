@@ -118,6 +118,46 @@ func TestMaildirScanSkipsReservedFolderNames(t *testing.T) {
 	}
 }
 
+func TestMaildirScanDiscoversDovecotPrefixedFolders(t *testing.T) {
+	a, mb, dir := prepareIncrementalMaildirTest(t)
+	stopTestWorkers(a)
+	base := filepath.Dir(dir)
+	cur := filepath.Join(base, ".Dovecot Notes", "cur")
+	for _, path := range []string{cur, filepath.Join(base, ".dovecot archive", "new")} {
+		if err := os.MkdirAll(path, 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeIncrementalMaildirMessage(t, cur, "notes", "<notes@example.test>")
+	for pass, want := range []int{1, 0} {
+		counts, err := a.syncMaildirOnceDetailed(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if counts.Imported != want {
+			t.Errorf("scan %d imported %d, want %d", pass+1, counts.Imported, want)
+		}
+	}
+	for _, scope := range []string{mb.ID, ""} {
+		stats := readDetailedMailStats(t, a, mb.UserID, scope)
+		if stats.TotalMessages != 1 || stats.StorageBytes <= 0 {
+			t.Errorf("scope %q totals = %d messages, %d bytes", scope, stats.TotalMessages, stats.StorageBytes)
+		}
+		var notes, archive bool
+		for _, item := range stats.ByFolder {
+			switch item.Folder {
+			case "Dovecot Notes":
+				notes = item.Count == 1 && item.Unread == 1 && item.Bytes == stats.StorageBytes
+			case "dovecot archive":
+				archive = item.Count == 0 && item.Unread == 0 && item.Bytes == 0
+			}
+		}
+		if !notes || !archive {
+			t.Errorf("scope %q incorrect folder stats: notes ok=%t, archive ok=%t", scope, notes, archive)
+		}
+	}
+}
+
 // Dovecot keeps its own bookkeeping next to the maildirs. Those entries must not
 // be turned into user folders.
 func TestMaildirScanSkipsDovecotBookkeeping(t *testing.T) {
@@ -125,6 +165,9 @@ func TestMaildirScanSkipsDovecotBookkeeping(t *testing.T) {
 	ctx := context.Background()
 	base := filepath.Dir(dir)
 	if err := os.MkdirAll(filepath.Join(base, ".dovecot.sieve"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(base, ".dovecot.sieve", "cur"), nil, 0o600); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(base, ".subscriptions"), []byte("Sent\n"), 0o600); err != nil {

@@ -779,13 +779,15 @@ func nullableTime(v sql.NullString) *time.Time {
 	return &t
 }
 
+const messageSnippetLimit = 160
+
 func snippetFrom(text, html string) string {
 	if strings.TrimSpace(text) == "" {
 		// Match the reader's paragraph, list, cell and image-alt boundaries.
 		// A preview should show link text without expanding the destination.
 		text = mailHTMLText(html, false)
 	}
-	const limit = 160
+	const limit = messageSnippetLimit
 	preview := make([]rune, 0, limit)
 	for word := range strings.FieldsSeq(text) {
 		// Newsletter preheaders often pad with alternating nonbreaking spaces

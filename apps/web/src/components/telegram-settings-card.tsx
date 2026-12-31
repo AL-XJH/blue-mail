@@ -161,7 +161,7 @@ export function TelegramSettingsCard({
         {failed && (
           <div
             role="alert"
-            className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-destructive/25 bg-destructive/5 px-3 py-2 text-sm leading-5 text-destructive dark:text-rose-300"
+            className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-destructive/25 bg-destructive/5 px-3 py-2 text-sm leading-5 text-destructive"
           >
             <span className="min-w-0 wrap-anywhere">{uiText("无法读取 Telegram 设置")}</span>
             <Button
@@ -176,7 +176,7 @@ export function TelegramSettingsCard({
           </div>
         )}
         {unavailable && (
-          <div className="rounded-lg border border-destructive/25 bg-destructive/5 px-3 py-2 text-sm leading-5 text-destructive dark:text-rose-300">
+          <div className="rounded-lg border border-destructive/25 bg-destructive/5 px-3 py-2 text-sm leading-5 text-destructive">
             {uiText("服务端尚未配置通知加密密钥。")}
           </div>
         )}
@@ -273,9 +273,9 @@ export function TelegramSettingsCard({
             {item?.configured && (
               <Button
                 type="button"
-                variant="ghost"
+                variant="destructive"
                 size="icon"
-                className="ml-auto size-11 shrink-0 text-muted-foreground hover:bg-destructive/10 hover:text-destructive dark:hover:text-rose-300 @lg:size-9"
+                className="ml-auto size-11 @lg:size-9"
                 aria-label={uiText("删除 Telegram 配置")}
                 title={uiText("删除 Telegram 配置")}
                 disabled={pending}
@@ -296,7 +296,7 @@ export function TelegramSettingsCard({
               </div>
             )}
             {item.lastError && (
-              <div className="text-destructive dark:text-rose-300">
+              <div className="text-destructive">
                 {uiText("最近错误：{0}", [uiText(errorMessage(item.lastError))])}
               </div>
             )}

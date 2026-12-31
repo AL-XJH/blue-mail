@@ -1,6 +1,6 @@
 import * as React from "react"
 import { useQuery, useQueryClient } from "@tanstack/react-query"
-import { CalendarClock, RefreshCcw } from "lucide-react"
+import { CalendarClock } from "lucide-react"
 import { backupApi } from "@/lib/backup-api"
 import type {
   BackupDestination,
@@ -16,9 +16,9 @@ import {
 } from "@/lib/backup-targets"
 import { uiText, useLanguage } from "@/lib/language"
 import { errorMessage } from "@/lib/ui-errors"
-import { cn, formatDateTime } from "@/lib/utils"
-import { useMinSpin } from "@/lib/use-min-spin"
+import { formatDateTime } from "@/lib/utils"
 import { StatusBadge } from "@/components/status-badge"
+import { RefreshIcon } from "@/components/refresh-icon"
 import { Button } from "@/components/ui/button"
 import {
   Dialog,
@@ -135,7 +135,6 @@ export function BackupSchedulePanel({
     retry: false,
   })
   const scheduleRefreshing = schedules.isFetching || capabilities.isFetching
-  const scheduleSpin = useMinSpin(scheduleRefreshing)
   const schedule = schedules.data?.items.find((item) => item.destinationId === destination.id)
   const [editor, setEditor] = React.useState<{
     revision: string
@@ -275,6 +274,7 @@ export function BackupSchedulePanel({
             </StatusBadge>
           )}
           <Button
+            className="size-8"
             type="button"
             size="icon"
             variant="ghost"
@@ -285,12 +285,13 @@ export function BackupSchedulePanel({
               void capabilities.refetch()
             }}
           >
-            <RefreshCcw className={cn("h-4 w-4", scheduleSpin && "animate-spin")} />
+            <RefreshIcon active={scheduleRefreshing} />
           </Button>
           <Button
             type="button"
             variant="outline"
             size="sm"
+            className="min-w-0 max-w-full"
             disabled={
               !editable ||
               pending ||
@@ -301,7 +302,7 @@ export function BackupSchedulePanel({
             }
             onClick={openEditor}
           >
-            {uiText("设置计划")}
+            <span className="truncate">{uiText("设置计划")}</span>
           </Button>
         </div>
       </header>

@@ -131,8 +131,8 @@ function OverviewDetails({
               <Button
                 key={item.key}
                 type="button"
-                variant="ghost"
-                className="group h-auto w-full min-w-0 justify-start gap-3 whitespace-normal border-border/80 bg-card px-3 py-2.5 text-left font-normal hover:border-brand/30 hover:bg-brand-soft/50 focus-visible:border-brand/50 focus-visible:bg-brand-soft/50"
+                variant="outline"
+                className="group h-auto w-full min-w-0 justify-start gap-3 whitespace-normal px-3 py-2.5 text-left font-normal"
                 onClick={() => onSectionChange(item.section)}
               >
                 {item.done ? (

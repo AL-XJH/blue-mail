@@ -38,6 +38,8 @@ func draftTokenLookup(driver, mailboxID, token string) (string, []any) {
 }
 
 const scheduledBatchColumn = "batch_id VARCHAR(128) NOT NULL DEFAULT ''"
+const scheduledBatchRevokedColumn = "batch_revoked INTEGER NOT NULL DEFAULT 0"
+const scheduledMailboxRetriesColumn = "mailbox_retries INTEGER NOT NULL DEFAULT 0"
 const scheduledBatchIndex = "idx_scheduled_sends_batch"
 const sendQueueMarkerColumn = "marker_valid_after VARCHAR(35) NOT NULL DEFAULT ''"
 
@@ -69,7 +71,7 @@ func ensureExternalColumnRepairs(ctx context.Context, conn *sql.Conn, driver str
   (table_name='messages' OR (table_name='mail_labels' AND column_name='sort_order')
    OR (table_name='folders' AND column_name='role' AND character_maximum_length=32
        AND is_nullable='NO' AND column_default IS NULL AND ` + legacyRole + `)
-   OR (table_name='attachments' AND column_name='content_id') OR (table_name='scheduled_sends' AND column_name='batch_id')
+   OR (table_name='attachments' AND column_name='content_id') OR (table_name='scheduled_sends' AND column_name IN ('batch_id','batch_revoked','mailbox_retries'))
    OR (table_name='send_queue' AND column_name='marker_valid_after')` + legacyInvite + ")"
 	rows, err := conn.QueryContext(ctx, columns+" UNION ALL "+indexes, draftTokenIndexName, scheduledBatchIndex)
 	if err != nil {
@@ -150,6 +152,16 @@ func ensureExternalColumnRepairs(ctx context.Context, conn *sql.Conn, driver str
 	if !present["scheduled_sends.batch_id"] {
 		if _, err := conn.ExecContext(ctx, "ALTER TABLE scheduled_sends ADD COLUMN "+scheduledBatchColumn); err != nil {
 			return fmt.Errorf("scheduled batch ID: %w", err)
+		}
+	}
+	if !present["scheduled_sends.batch_revoked"] {
+		if _, err := conn.ExecContext(ctx, "ALTER TABLE scheduled_sends ADD COLUMN "+scheduledBatchRevokedColumn); err != nil {
+			return fmt.Errorf("scheduled batch revocation: %w", err)
+		}
+	}
+	if !present["scheduled_sends.mailbox_retries"] {
+		if _, err := conn.ExecContext(ctx, "ALTER TABLE scheduled_sends ADD COLUMN "+scheduledMailboxRetriesColumn); err != nil {
+			return fmt.Errorf("scheduled mailbox retries: %w", err)
 		}
 	}
 	if !present[scheduledBatchIndex] {

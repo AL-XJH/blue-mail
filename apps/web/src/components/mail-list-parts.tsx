@@ -5,11 +5,12 @@ import {
   ChevronDown,
   ChevronLeft,
   ChevronRight,
-  RefreshCcw,
+  type LucideIcon,
   Mail,
   MailOpen,
 } from "lucide-react"
 import { Checkbox } from "@/components/ui/checkbox"
+import { RefreshIcon } from "@/components/refresh-icon"
 import { Button } from "@/components/ui/button"
 import { Skeleton } from "@/components/ui/skeleton"
 import {
@@ -186,9 +187,12 @@ export function MailReaderNavigation({
   const button = {
     type: "button",
     variant: mobile ? "ghost" : "outline",
-    size: mobile ? "icon" : "sm",
   } as const
-  const arrowClass = layout === "desktop" ? "size-8 p-0" : undefined
+  const arrow = {
+    ...button,
+    size: showLabels ? "sm" : "icon",
+    className: layout === "desktop" ? "size-8" : undefined,
+  } as const
   return (
     <div
       className={cn(
@@ -198,8 +202,7 @@ export function MailReaderNavigation({
       )}
     >
       <Button
-        {...button}
-        className={arrowClass}
+        {...arrow}
         disabled={!previousMessage}
         title={previousMessage?.subject || uiText("上一封")}
         aria-label={uiText("上一封")}
@@ -209,8 +212,7 @@ export function MailReaderNavigation({
         {showLabels && uiText("上一封")}
       </Button>
       <Button
-        {...button}
-        className={arrowClass}
+        {...arrow}
         disabled={!nextMessage}
         title={nextMessage?.subject || uiText("下一封")}
         aria-label={uiText("下一封")}
@@ -222,6 +224,7 @@ export function MailReaderNavigation({
       {nextUnread && (
         <Button
           {...button}
+          size={mobile ? "icon" : "sm"}
           className={mobile ? undefined : "max-w-full @max-xl/reader:size-8 @max-xl/reader:p-0"}
           title={uiText("本页下一封未读 · {0}", [nextUnread.subject || uiText("(无主题)")])}
           aria-label={uiText("本页下一封未读")}
@@ -278,6 +281,22 @@ export function DetailSkeleton({ compact = false }: { compact?: boolean }) {
   )
 }
 
+export function MailStateButton({
+  icon: Icon,
+  children,
+  ...props
+}: Pick<React.ComponentProps<typeof Button>, "type" | "onClick" | "disabled"> & {
+  icon: LucideIcon
+  children: string
+}) {
+  return (
+    <Button variant="outline" size="sm" className="min-w-0 max-w-full" {...props}>
+      <Icon aria-hidden="true" />
+      <span className="truncate">{children}</span>
+    </Button>
+  )
+}
+
 export function MailEmptyState({
   text,
   icon,
@@ -290,13 +309,13 @@ export function MailEmptyState({
   tone?: "brand" | "danger"
 }) {
   return (
-    <div className="mail-empty flex min-h-60 flex-col items-center justify-center gap-4 px-3 py-10 @xs/mail:px-6 text-center">
+    <div className="mail-empty flex min-h-60 min-w-0 max-w-full flex-col items-center justify-center gap-4 px-3 py-10 @xs/mail:px-6 text-center">
       <div
         aria-hidden="true"
         className={cn(
           "flex size-12 shrink-0 items-center justify-center rounded-lg border ring-4",
           tone === "danger"
-            ? "border-destructive/25 bg-destructive/10 text-destructive dark:[--destructive:346_78%_76%] ring-destructive/5"
+            ? "border-destructive/25 bg-destructive/10 text-destructive ring-destructive/5"
             : "border-brand/20 bg-brand-soft text-brand-strong ring-brand/5"
         )}
       >
@@ -359,13 +378,14 @@ export function MailPagination({
           <DropdownMenu>
             <DropdownMenuTrigger asChild disabled={loading}>
               <Button
+                size="sm"
                 type="button"
                 variant="outline"
-                className="h-8 w-14 justify-between gap-1 bg-background px-1.5 text-xs text-foreground hover:border-brand/40 @sm/footer:w-16"
+                className="w-14 justify-between gap-1 px-1.5 @sm/footer:w-16"
                 aria-label={uiText("每页邮件数") + " " + pageSize}
               >
                 {pageSize}
-                <ChevronDown className="opacity-50" />
+                <ChevronDown className="text-icon-muted" />
               </Button>
             </DropdownMenuTrigger>
             <DropdownMenuContent align="end" aria-label={uiText("每页邮件数")} className="min-w-20">
@@ -392,7 +412,7 @@ export function MailPagination({
             type="button"
             variant="ghost"
             size="icon"
-            className="size-8 shrink-0 hover:bg-brand-soft hover:text-brand-strong disabled:opacity-35"
+            className="size-8"
             disabled={!hasPreviousPage || loading}
             onClick={onPreviousPage}
             title={uiText("上一页")}
@@ -408,7 +428,7 @@ export function MailPagination({
             type="button"
             variant="ghost"
             size="icon"
-            className="size-8 shrink-0 hover:bg-brand-soft hover:text-brand-strong disabled:opacity-35"
+            className="size-8"
             disabled={!hasNextPage || loading}
             onClick={onNextPage}
             title={uiText("下一页")}
@@ -449,13 +469,13 @@ export function MailRefreshButton({
       type="button"
       variant="ghost"
       size="icon"
-      className="size-8 flex-none text-muted-foreground hover:bg-brand-soft hover:text-brand-strong"
+      className="size-8"
       onClick={onRefresh}
       disabled={disabled}
       title={label}
       aria-label={label}
     >
-      <RefreshCcw className={cn(spinning && "motion-safe:animate-spin")} />
+      <RefreshIcon active={spinning} />
     </Button>
   )
 }

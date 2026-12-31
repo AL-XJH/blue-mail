@@ -105,7 +105,7 @@ export default function AppearancePickerContent({
       <DialogHeader>
         <DialogTitle className="flex items-center gap-2.5 pr-8">
           <span className="grid size-8 place-items-center rounded-lg bg-brand-soft text-brand-strong">
-            <Palette aria-hidden="true" className="size-[1.125rem]" />
+            <Palette aria-hidden="true" className="size-4" />
           </span>
           {label}
         </DialogTitle>

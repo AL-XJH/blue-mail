@@ -4,6 +4,8 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 )
@@ -133,6 +135,160 @@ func TestLocalDeliveryReceiptFailureRetriesAtomically(t *testing.T) {
 		a.processLocalDelivery(t.Context(), id)
 	}
 	check("delivered", 82, 82)
+}
+
+func TestLocalDeliveryRetryAfterPermanentDeletion(t *testing.T) {
+	a := newTestApp(t)
+	stopTestWorkers(a)
+	_, mb := defaultAdminUserAndMailbox(t, a)
+	a.updateConfig(func(c *Config) { c.MaildirRoot = t.TempDir() })
+	ctx := t.Context()
+	now := a.now().UTC()
+	msg := storedMessage{MessageID: "<deleted-retry@example.test>", From: mb.Address, To: []string{mb.Address}, BodyText: "body", SentAt: now, ReceivedAt: now}
+	// Fail finalization after the recipient can already read the message.
+	if _, err := a.db.Exec(`CREATE TRIGGER block_receipt BEFORE INSERT ON delivery_events WHEN NEW.provider='local'
+		BEGIN SELECT RAISE(ABORT,'receipt unavailable'); END`); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.deliverLocalRecipients(ctx, "mail_deleted_retry", msg.To, msg, nil); err != nil {
+		t.Fatal(err)
+	}
+	var job, original, rawPath string
+	if err := a.db.QueryRow(`SELECT j.id,j.message_id,m.raw_path FROM local_delivery_jobs j JOIN messages m ON m.id=j.message_id
+		WHERE j.source_id='mail_deleted_retry' AND j.status='queued' AND m.mailbox_id=?`, mb.ID).Scan(&job, &original, &rawPath); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(rawPath); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 { // Move to Trash, then permanently delete.
+		current, err := a.messageByID(ctx, original, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := a.applyMessageDelete(ctx, current); err != nil {
+			t.Fatal(err)
+		}
+	}
+	check := func(wantStatus string, wantAttempts, wantEvents int) {
+		t.Helper()
+		var jobs, copies, events int
+		if err := a.db.QueryRow(`SELECT
+			(SELECT COUNT(*) FROM local_delivery_jobs WHERE id=? AND message_id=? AND status=? AND attempts=? AND lease_token='' AND (payload='')=(status='delivered')),
+			(SELECT COUNT(*) FROM messages WHERE mailbox_id=? AND message_id=?),
+			(SELECT COUNT(*) FROM delivery_events WHERE sent_message_id='mail_deleted_retry' AND status='delivered' AND recipient=?)`,
+			job, original, wantStatus, wantAttempts, mb.ID, msg.MessageID, mb.Address).Scan(&jobs, &copies, &events); err != nil {
+			t.Fatal(err)
+		}
+		files, err := os.ReadDir(filepath.Dir(rawPath))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if jobs != 1 || copies != 0 || len(files) != 0 || events != wantEvents {
+			t.Fatalf("%s jobs with original ID=%d copies=%d inbox files=%d receipts=%d, want 1/0/0/%d", wantStatus, jobs, copies, len(files), events, wantEvents)
+		}
+	}
+	check("queued", 1, 0)
+	a.setNow(func() time.Time { return now.Add(10 * time.Minute) })
+	a.processLocalDelivery(ctx, job)
+	check("queued", 2, 0) // A second receipt failure must also leave the deletion intact.
+	if _, err := a.db.Exec("DROP TRIGGER block_receipt"); err != nil {
+		t.Fatal(err)
+	}
+	a.setNow(func() time.Time { return now.Add(20 * time.Minute) })
+	a.processLocalDelivery(ctx, job)
+	a.processLocalDelivery(ctx, job)
+	check("delivered", 3, 1)
+}
+
+func TestLocalDeliveryMaildirRetryWithReusedMessageID(t *testing.T) {
+	for _, change := range []string{"sender", "body", "attachment", "identical"} {
+		t.Run(change, func(t *testing.T) {
+			a, box, inbox, base, mb := maildirCrashFixture(t)
+			stopTestWorkers(a)
+			ctx, now := t.Context(), a.now().UTC()
+			msg := storedMessage{MessageID: "<local-retry@example.test>", Subject: "retry", From: "sender@example.test", To: []string{mb.Address}, BodyText: "first", SentAt: now, ReceivedAt: now}
+			part := AttachmentInput{Filename: "item.bin", ContentType: "application/octet-stream", ContentBase64: "QUFB"}
+			// Fail the Maildir write after the job has committed its recipient row.
+			dir := filepath.Join(base, "new")
+			if err := os.MkdirAll(dir, 0700); err != nil {
+				t.Fatal(err)
+			}
+			block := filepath.Join(base, "tmp")
+			if err := os.WriteFile(block, nil, 0600); err != nil {
+				t.Fatal(err)
+			}
+			if err := a.deliverLocalRecipients(ctx, "mail_local_retry", msg.To, msg, []AttachmentInput{part}); err != nil {
+				t.Fatal(err)
+			}
+			var job, id string
+			if err := a.db.QueryRow(`SELECT j.id,m.id FROM local_delivery_jobs j JOIN messages m ON m.id=j.message_id
+				WHERE j.source_id='mail_local_retry' AND j.status='queued' AND m.mailbox_id=? AND m.raw_path=''`, mb.ID).Scan(&job, &id); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Remove(block); err != nil {
+				t.Fatal(err)
+			}
+
+			incoming, attachment := msg, part
+			wantImport := change != "identical"
+			switch change {
+			case "sender":
+				incoming.From = "other@example.test"
+			case "body":
+				incoming.BodyText = "other"
+			case "attachment":
+				attachment.ContentBase64 = "QkJC" // Same name and length, different bytes.
+			}
+			raw, err := buildStoredMIMEForFolder(incoming, []AttachmentInput{attachment}, "Inbox")
+			if err != nil {
+				t.Fatal(err)
+			}
+			path := filepath.Join(dir, "incoming")
+			if err := os.WriteFile(path, raw, 0600); err != nil {
+				t.Fatal(err)
+			}
+			// Retry before a full scan can backfill the local copy itself.
+			added, changed, err := a.syncMaildirFile(ctx, mb, maildirFolder{ID: inbox, Name: "Inbox"}, path)
+			if err != nil || added != wantImport || changed != !wantImport {
+				t.Errorf("scan added=%t changed=%t err=%v", added, changed, err)
+			}
+			wantPath := path
+			if wantImport {
+				wantPath = ""
+			}
+			if trackedRawPath(t, a, id) != wantPath {
+				t.Error("unexpected local path before retry")
+			}
+			a.setNow(func() time.Time { return now.Add(10 * time.Minute) })
+			a.processLocalDelivery(ctx, job)
+			if counts, err := a.syncMaildirOnceDetailed(ctx); err != nil || counts.Imported != 0 || counts.FileErrors != 0 {
+				t.Fatalf("rescan imported=%d errors=%d err=%v", counts.Imported, counts.FileErrors, err)
+			}
+			var localPath string
+			if err := a.db.QueryRow(`SELECT m.raw_path FROM local_delivery_jobs j JOIN messages m ON m.id=j.message_id
+				WHERE j.id=? AND m.id=? AND j.status='delivered'`, job, id).Scan(&localPath); err != nil {
+				t.Fatal(err)
+			}
+			if got := messageCountByID(t, a, box, msg.MessageID); got != 1+boolInt(wantImport) || (localPath != path) != wantImport {
+				t.Errorf("after retry copies=%d shared path=%t", got, localPath == path)
+			}
+			if data, err := os.ReadFile(path); err != nil || string(data) != string(raw) {
+				t.Errorf("incoming original changed after retry, err=%v", err)
+			}
+			data, err := os.ReadFile(localPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			saved, parts, err := a.parseMaildirMessage(data, mb.Address)
+			if err != nil || saved.From != msg.From || saved.BodyText != msg.BodyText || len(parts) != 1 {
+				t.Fatalf("wrong local sender, body or attachment count after retry, err=%v", err)
+			}
+			if content, err := parts[0].contentBytes(); err != nil || string(content) != "AAA" {
+				t.Errorf("wrong local attachment after retry, err=%v", err)
+			}
+		})
+	}
 }
 
 func TestLocalDeliveryPreservesInlineContentID(t *testing.T) {

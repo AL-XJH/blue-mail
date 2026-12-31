@@ -2,9 +2,15 @@ import * as React from "react"
 import { ChevronDown, Plus, Trash2 } from "lucide-react"
 import { uiText } from "@/lib/language"
 import type { Mailbox, MailRule } from "@/lib/api"
+import { ActionLabel } from "@/components/action-label"
 import { ConfirmDialog } from "@/components/confirm-dialog"
 import { actionSummary, conditionSummary } from "@/components/mail-rule-utils"
-import { EmptyState } from "@/components/profile-fields"
+import {
+  EmptyState,
+  ProfilePageControls,
+  ProfileRetryAlert,
+  ProfileClearFiltersButton,
+} from "@/components/profile-fields"
 import { StatusBadge } from "@/components/status-badge"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
@@ -122,26 +128,22 @@ export function ProfileRuleList({
     <Card>
       <CardHeader>
         <div className="flex flex-wrap items-center justify-between gap-2">
-          <CardTitle className="flex items-center gap-2">
+          <CardTitle className="flex min-w-0 flex-wrap items-center gap-2">
             {uiText("规则列表")}
             {((!failed && !loading) || items.length > 0) && (
               <Badge variant="secondary">{items.length}</Badge>
             )}
           </CardTitle>
-          <Button type="button" onClick={onNew}>
-            <Plus />
-            {uiText("新建规则")}
+          <Button type="button" className="min-w-0 max-w-full" onClick={onNew}>
+            <ActionLabel icon={Plus}>{uiText("新建规则")}</ActionLabel>
           </Button>
         </div>
       </CardHeader>
       <CardContent className="space-y-3">
         {failed && (
-          <div role="alert" className="flex items-center justify-between gap-2 text-sm">
+          <ProfileRetryAlert disabled={retrying} onRetry={onRetry}>
             {items.length ? uiText("刷新失败，以下为上次加载的规则。") : uiText("无法加载收件规则")}
-            <Button type="button" variant="outline" size="sm" disabled={retrying} onClick={onRetry}>
-              {uiText("重试")}
-            </Button>
-          </div>
+          </ProfileRetryAlert>
         )}
         {loading && (
           <p role="status" className="text-sm text-muted-foreground">
@@ -193,12 +195,11 @@ export function ProfileRuleList({
               </NativeSelect>
             </div>
             {filtering && (
-              <div className="flex items-center justify-between gap-2 text-xs text-muted-foreground">
-                <span role="status">{uiText("显示 {0} / {1} 条规则", [count, items.length])}</span>
-                <Button
-                  type="button"
-                  variant="ghost"
-                  size="sm"
+              <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground">
+                <span role="status" className="min-w-0 wrap-anywhere">
+                  {uiText("显示 {0} / {1} 条规则", [count, items.length])}
+                </span>
+                <ProfileClearFiltersButton
                   onClick={() => {
                     setQuery("")
                     setStatus("")
@@ -207,36 +208,13 @@ export function ProfileRuleList({
                   }}
                 >
                   {uiText("清除筛选")}
-                </Button>
+                </ProfileClearFiltersButton>
               </div>
             )}
             {!count && <EmptyState text={uiText("没有符合筛选条件的规则")} />}
             {pages > 1 && (
-              <nav
-                aria-label={uiText("收件规则分页")}
-                className="flex items-center justify-between gap-2"
-              >
-                <Button
-                  type="button"
-                  size="sm"
-                  variant="outline"
-                  disabled={currentPage === 1}
-                  onClick={() => setPage(currentPage - 1)}
-                >
-                  {uiText("上一页")}
-                </Button>
-                <span role="status" className="text-xs tabular-nums text-muted-foreground">
-                  {uiText("第 {0}/{1} 页", [currentPage, pages])}
-                </span>
-                <Button
-                  type="button"
-                  size="sm"
-                  variant="outline"
-                  disabled={currentPage === pages}
-                  onClick={() => setPage(currentPage + 1)}
-                >
-                  {uiText("下一页")}
-                </Button>
+              <nav aria-label={uiText("收件规则分页")} className="@container">
+                <ProfilePageControls page={currentPage} pages={pages} onPageChange={setPage} />
               </nav>
             )}
             {visible.map((index) => (
@@ -272,8 +250,8 @@ const RuleListItem = React.memo(function RuleListItem({
   const [expanded, setExpanded] = React.useState(false)
   const detailClass = expanded ? "min-w-0 wrap-anywhere whitespace-pre-wrap" : "truncate"
   return (
-    <div className="grid grid-cols-[minmax(0,1fr)_auto_auto] items-center gap-1 rounded-lg bg-muted/40 px-3 py-2.5">
-      <div className="min-w-0 space-y-1">
+    <div className="flex flex-wrap items-center gap-1 rounded-lg bg-muted/40 px-3 py-2.5">
+      <div className="min-w-0 flex-[1_1_11rem] space-y-1">
         <div className="flex flex-wrap items-center gap-1.5">
           <span className="text-xs tabular-nums text-muted-foreground">#{position}</span>
           <StatusBadge tone={item.enabled ? "success" : "muted"}>
@@ -296,27 +274,38 @@ const RuleListItem = React.memo(function RuleListItem({
           </div>
         ))}
       </div>
-      <Button
-        type="button"
-        variant="ghost"
-        size="icon"
-        aria-expanded={expanded}
-        aria-label={uiText(expanded ? "收起规则：{0}" : "展开规则：{0}", [item.name])}
-        onClick={() => setExpanded(!expanded)}
-      >
-        <ChevronDown className={expanded ? "rotate-180" : ""} />
-      </Button>
-      <Button
-        variant="ghost"
-        size="icon"
-        className="size-8 shrink-0 text-muted-foreground hover:bg-destructive/10 hover:text-destructive"
-        aria-label={uiText("删除规则：{0}", [item.name])}
-        title={uiText("删除规则")}
-        disabled={deleting}
-        onClick={() => setConfirmOpen(true)}
-      >
-        <Trash2 className="h-4 w-4" />
-      </Button>
+      <div className="ml-auto flex shrink-0 items-center gap-1">
+        <Button
+          className="size-8"
+          type="button"
+          variant="ghost"
+          size="icon"
+          aria-expanded={expanded}
+          aria-label={uiText(expanded ? "收起规则：{0}" : "展开规则：{0}", [item.name])}
+          onClick={() => setExpanded(!expanded)}
+        >
+          <ChevronDown
+            aria-hidden="true"
+            className={
+              expanded
+                ? "rotate-180 motion-safe:transition-transform"
+                : "motion-safe:transition-transform"
+            }
+          />
+        </Button>
+        <Button
+          type="button"
+          variant="destructive"
+          size="icon"
+          className="size-8"
+          aria-label={uiText("删除规则：{0}", [item.name])}
+          title={uiText("删除规则")}
+          disabled={deleting}
+          onClick={() => setConfirmOpen(true)}
+        >
+          <Trash2 aria-hidden="true" />
+        </Button>
+      </div>
       <ConfirmDialog
         open={confirmOpen}
         title={uiText("删除收件规则？")}

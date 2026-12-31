@@ -2,8 +2,60 @@ package app
 
 import (
 	"fmt"
+	"strings"
 	"testing"
 )
+
+func TestLongReferencesReuseFirstLocalThread(t *testing.T) {
+	a := newTestApp(t)
+	stopTestWorkers(a)
+	client := audit118Client(t, a)
+	_, mb := defaultAdminUserAndMailbox(t, a)
+	inbox := reconcileTestFolder(t, a, mb.ID, "Inbox", "inbox")
+	insertSearchProbeMessage(t, a, mb.ID, inbox, "<root@example.test>", "root", nil, nil)
+	reply := func(header string, refs []string) string {
+		t.Helper()
+		raw := "From: sender@example.test\r\nMessage-ID: " + header +
+			"\r\nIn-Reply-To: " + refs[len(refs)-1] + "\r\nReferences: " + strings.Join(refs, "\r\n ") + "\r\n\r\nreply"
+		msg, _, err := a.parseMaildirMessage([]byte(raw), mb.Address)
+		if err != nil {
+			t.Fatal(err)
+		}
+		msg.MailboxID, msg.FolderID = mb.ID, inbox
+		id, err := a.insertMessage(t.Context(), msg, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return id
+	}
+	first := reply("<first@example.test>", []string{"<root@example.test>"})
+	refs := []string{"<FIRST@example.test>"}
+	for i := 1; i <= maxThreadReferenceIDs; i++ {
+		refs = append(refs, fmt.Sprintf("<gap-%d@example.test>", i))
+	}
+	for _, n := range []int{maxThreadReferenceIDs, maxThreadReferenceIDs + 1} {
+		id := reply(fmt.Sprintf("<reply-%d@example.test>", n), refs[:n])
+		page := getMailMessagePage(t, client, "/api/mail/messages/"+first+"/thread")
+		if !mailPageContains(page.Items, id) {
+			t.Errorf("%d references: reply missing from original thread (%d members)", n, len(page.Items))
+		}
+	}
+
+	// The last of the 32 recent candidates still takes precedence over the first reference.
+	insertSearchProbeMessage(t, a, mb.ID, inbox, refs[1], "recent", nil, nil)
+	check := func(want string) {
+		t.Helper()
+		got, err := a.resolveThreadID(t.Context(), mb.ID, "<next@example.test>", refs[len(refs)-1], strings.Join(refs, " "))
+		if err != nil || got != want {
+			t.Fatalf("thread=%q, want %q, err=%v", got, want, err)
+		}
+	}
+	check("gap-1@example.test")
+	// Conflicting copies of the first reference leave only the original fallback ID.
+	refs[1] = "<missing@example.test>"
+	insertSearchProbeMessage(t, a, mb.ID, inbox, refs[0], "other thread", nil, nil)
+	check("first@example.test")
+}
 
 // TestThreadLookupOrderKeepsParentAndNewestReferences 锁住长线程的引用查询顺序。
 // 旧实现把 References 排在父邮件前面再从尾部截断，长线程（≥32 条引用，Gmail、

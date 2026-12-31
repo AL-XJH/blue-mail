@@ -118,21 +118,38 @@ func parseContactVCards(data string) ([]contactFields, error) {
 	return items, nil
 }
 
-// Split only outside quoted parameters (e.g. ALTREP="cid:..."), so their
-// contents cannot become part of the display name or address.
-func contactVCardProperty(line string) (string, string, error) {
-	quoted := false
-	var key string
-	start := 0
-	for i, ch := range line {
+// Keep the cursor across folds. Quoted values such as ALTREP="cid:part;extra"
+// may contain both delimiters, even on opposite sides of a fold.
+type contactVCardHeader struct {
+	start, pos int
+	quoted     bool
+}
+
+func (h *contactVCardHeader) next(line string) (string, byte) {
+	for h.pos < len(line) {
+		ch := line[h.pos]
+		h.pos++
 		if ch == '"' {
-			quoted = !quoted
+			h.quoted = !h.quoted
 		}
-		if quoted || (ch != ':' && ch != ';') {
-			continue
+		if !h.quoted && (ch == ':' || ch == ';') {
+			part := line[h.start : h.pos-1]
+			h.start = h.pos
+			return part, ch
 		}
-		part := line[start:i]
-		if start == 0 {
+	}
+	return "", 0
+}
+
+func contactVCardProperty(line string) (string, string, error) {
+	var key string
+	var header contactVCardHeader
+	for {
+		part, sep := header.next(line)
+		if sep == 0 {
+			return key, "", errors.New("invalid property")
+		}
+		if key == "" {
 			if _, name, grouped := strings.Cut(part, "."); grouped {
 				part = name
 			}
@@ -163,16 +180,14 @@ func contactVCardProperty(line string) (string, string, error) {
 				}
 			}
 		}
-		if ch == ':' {
+		if sep == ':' {
 			if key == "N" {
-				return key, line[i+1:], nil
+				return key, line[header.pos:], nil
 			}
-			value, err := unescapeContactVCard(line[i+1:])
+			value, err := unescapeContactVCard(line[header.pos:])
 			return key, value, err
 		}
-		start = i + 1
 	}
-	return key, "", errors.New("invalid property")
 }
 
 // N stores family, given, additional, prefix, and suffix components. Each

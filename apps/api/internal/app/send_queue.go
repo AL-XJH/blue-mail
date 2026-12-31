@@ -684,23 +684,35 @@ func (a *App) processSendQueueItem(ctx context.Context, id string) {
 		envelopeFrom = ""
 	}
 	var dataPhaseErr error
-	result, err := sendSMTPWithConfig(*cfg, envelopeFrom, item.Recipients, item.MIMEBytes, func() error {
-		token, err := a.beginSendQueueDATA(ctx, item)
-		if err != nil {
-			dataPhaseErr = err
-			return err
-		}
-		stopRenewal()
-		item.LeaseToken = token
-		stopRenewal, leaseLost = a.startSendLeaseRenewal(ctx, item)
-		return nil
-	})
+	hooks := &smtpDataHooks{
+		beforeData: func() error {
+			token, err := a.beginSendQueueDATA(ctx, item)
+			if err != nil {
+				dataPhaseErr = err
+				return err
+			}
+			stopRenewal()
+			item.LeaseToken = token
+			stopRenewal, leaseLost = a.startSendLeaseRenewal(ctx, item)
+			return nil
+		},
+		onAccepted: func(result smtpSendResult) {
+			a.finishSendQueueAttempt(ctx, item, leaseLost, result, nil)
+		},
+	}
+	result, err := sendSMTPWithConfig(*cfg, envelopeFrom, item.Recipients, item.MIMEBytes, hooks)
 	if dataPhaseErr != nil {
 		// No bytes were sent. The prior token can refund only an unchanged claim.
 		a.releaseUnsentClaim(ctx, item.ID, item.LeaseToken)
 		a.log.Warn("failed to record SMTP DATA phase", "id", item.ID, "error", dataPhaseErr)
 		return
 	}
+	if err != nil {
+		a.finishSendQueueAttempt(ctx, item, leaseLost, result, err)
+	}
+}
+
+func (a *App) finishSendQueueAttempt(ctx context.Context, item sendQueueItem, leaseLost <-chan struct{}, result smtpSendResult, err error) {
 	leaseGone := false
 	select {
 	case <-leaseLost:

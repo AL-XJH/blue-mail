@@ -3,9 +3,83 @@ package app
 import (
 	"context"
 	"encoding/json"
+	"maps"
+	"net/http"
 	"testing"
 	"time"
 )
+
+func TestScheduleRetryAfterSingleDraftEdit(t *testing.T) {
+	a, client, draft := draftConsistencyFixture(t)
+	to := []string{"one@example.test"}
+	first := createScheduledBatch(t, a, client, draft.MailboxID, draft.ID, to, "")[0]
+	edit := map[string]any{"mailboxId": draft.MailboxID, "to": to, "subject": first.Subject, "text": "edited body"}
+	if code := client.do("POST", "/api/mail/drafts/"+draft.ID, edit, nil); code != http.StatusOK {
+		t.Fatal(code)
+	}
+	// 重提当前内容和重放原始请求都应指向同一条排期，且读取最新预览。
+	edit["draftId"], edit["sendAt"] = draft.ID, first.SendAt
+	for _, text := range []string{"edited body", "body"} {
+		edit["text"] = text
+		var replay ScheduledSend
+		if code := client.do("POST", "/api/mail/schedule-send", edit, &replay); code != http.StatusOK || replay.ID != first.ID ||
+			replay.Snippet != "edited body" || !replay.CreatedAt.Equal(first.CreatedAt) {
+			t.Errorf("retry %q HTTP=%d same ID=%t snippet=%q", text, code, replay.ID == first.ID, replay.Snippet)
+		}
+	}
+	a.setNow(func() time.Time { return first.SendAt.Add(time.Minute) })
+	if err := a.processDueScheduledSends(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	var sent, queued int
+	if err := a.db.QueryRow(`SELECT COUNT(*),(SELECT COUNT(*) FROM send_queue) FROM scheduled_sends WHERE status='sent'`).Scan(&sent, &queued); err != nil || sent != 1 || queued != 1 {
+		t.Fatalf("sent=%d queued=%d want 1 each, err=%v", sent, queued, err)
+	}
+}
+
+func TestSingleDraftScheduleMatchScope(t *testing.T) {
+	a, client, draft := draftConsistencyFixture(t)
+	to := []string{"one@example.test"}
+	first := createScheduledBatch(t, a, client, draft.MailboxID, draft.ID, to, "")[0]
+	file := AttachmentInput{Filename: "note.txt", ContentType: "text/plain", ContentBase64: "bmV3"}
+	req := map[string]any{"mailboxId": draft.MailboxID, "to": to, "attachments": []AttachmentInput{file}}
+	if code := client.do("POST", "/api/mail/drafts/"+draft.ID, req, nil); code != http.StatusOK {
+		t.Fatal(code)
+	}
+	req["draftId"], req["sendAt"] = draft.ID, first.SendAt
+	other := file
+	other.ContentBase64 = "b2xk"
+	for field, value := range map[string]any{
+		"sendAt":      first.SendAt.Add(time.Minute),
+		"batchId":     "separate",
+		"text":        "different",
+		"fromName":    "Another sender",
+		"to":          []string{"other@example.test"},
+		"cc":          []string{"cc@example.test"},
+		"bcc":         []string{"bcc@example.test"},
+		"attachments": []AttachmentInput{other},
+		"references":  "<thread@example.test>",
+	} {
+		changed := maps.Clone(req)
+		changed[field] = value
+		if code := client.do("POST", "/api/mail/schedule-send", changed, nil); code != http.StatusCreated {
+			t.Errorf("changed %s HTTP=%d, want 201", field, code)
+		}
+	}
+	// 空主题和附件编码在保存时可能与排期请求不同。取消后不能再复用旧行。
+	file.ContentBase64 = "bm\r\nV3"
+	req["attachments"] = []AttachmentInput{file}
+	var retry ScheduledSend
+	if code := client.do("POST", "/api/mail/schedule-send", req, &retry); code != http.StatusOK || retry.ID != first.ID {
+		t.Fatalf("retry HTTP=%d same ID=%t", code, retry.ID == first.ID)
+	}
+	if code := client.do("DELETE", "/api/mail/schedule-send/"+first.ID, nil, nil); code != http.StatusOK {
+		t.Fatal(code)
+	}
+	if code := client.do("POST", "/api/mail/schedule-send", req, nil); code != http.StatusCreated {
+		t.Fatalf("after cancellation HTTP=%d, want 201", code)
+	}
+}
 
 // 「发最新草稿」：保存草稿时刷新 pending 排期的正文/主题/附件；分别发送
 // 的批次保留每条自己的收件人，不能把当前草稿的全部 To 写进每一条。

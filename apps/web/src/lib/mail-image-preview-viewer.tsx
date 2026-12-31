@@ -110,8 +110,10 @@ export function ImageAttachmentPreview({
             variant="ghost"
             size="icon"
             className={cn(
-              "size-8 text-xs hover:bg-brand-soft hover:text-brand-strong",
-              layout && item.active && "border-brand/30 bg-brand-soft text-brand-strong"
+              "size-8 text-xs",
+              layout &&
+                item.active &&
+                "border-brand/30 bg-brand-soft text-icon-selected hover:bg-brand-soft"
             )}
             title={uiText("{0} ({1})", [item.label, item.shortcut])}
             aria-keyshortcuts={item.shortcut === "+" ? "Plus =" : item.shortcut}

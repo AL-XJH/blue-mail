@@ -35,7 +35,7 @@ const SelectTrigger = React.forwardRef<
   >
     {children}
     <SelectPrimitive.Icon asChild>
-      <ChevronDown className="size-4 shrink-0 text-muted-foreground motion-safe:transition-transform group-data-[state=open]/select:rotate-180" />
+      <ChevronDown className="size-4 shrink-0 text-icon-muted transition-[color,rotate] group-hover/select:text-icon-hover group-focus-visible/select:text-icon-hover group-data-[state=open]/select:text-icon-selected group-data-[state=open]/select:rotate-180" />
     </SelectPrimitive.Icon>
   </SelectPrimitive.Trigger>
 ))

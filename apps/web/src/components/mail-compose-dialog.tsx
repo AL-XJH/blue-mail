@@ -13,8 +13,8 @@ import * as React from "react"
 import { flushSync } from "react-dom"
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
 import {
-  Calendar,
   CircleAlert,
+  Clock3,
   CloudCheck,
   LoaderCircle,
   Paperclip,
@@ -113,6 +113,7 @@ import {
   ComposerSkeleton,
   RejectedAttachments,
   RecipientReview,
+  recipientToggleClass,
   ScheduleSendDialog,
 } from "@/components/mail-composer-parts"
 import { matchesDraft, matchesSentMessage } from "@/lib/compose-receipts"
@@ -2079,36 +2080,32 @@ function ComposeSession({
                 variant="ghost"
                 size="sm"
                 aria-pressed={showCc}
-                className={cn(
-                  "h-8 px-2 font-normal",
-                  showCc &&
-                    "border-brand/30 bg-brand-soft text-brand-strong hover:bg-brand-soft hover:text-brand-strong"
-                )}
+                className={recipientToggleClass}
                 onClick={() => {
                   const next = !showCc
                   recipientFieldToFocusRef.current = next ? "cc" : null
                   setShowCc(next)
                 }}
               >
-                {ccCount ? uiText("抄送 ({0})", [ccCount]) : uiText("抄送")}
+                <span className="truncate">
+                  {ccCount ? uiText("抄送 ({0})", [ccCount]) : uiText("抄送")}
+                </span>
               </Button>
               <Button
                 type="button"
                 variant="ghost"
                 size="sm"
                 aria-pressed={showBcc}
-                className={cn(
-                  "h-8 px-2 font-normal",
-                  showBcc &&
-                    "border-brand/30 bg-brand-soft text-brand-strong hover:bg-brand-soft hover:text-brand-strong"
-                )}
+                className={recipientToggleClass}
                 onClick={() => {
                   const next = !showBcc
                   recipientFieldToFocusRef.current = next ? "bcc" : null
                   setShowBcc(next)
                 }}
               >
-                {bccCount ? uiText("密送 ({0})", [bccCount]) : uiText("密送")}
+                <span className="truncate">
+                  {bccCount ? uiText("密送 ({0})", [bccCount]) : uiText("密送")}
+                </span>
               </Button>
               <span className="mx-0.5 h-4 w-px bg-border" aria-hidden="true" />
               <div className="flex items-center gap-2 px-1 py-1">
@@ -2312,7 +2309,7 @@ function ComposeSession({
       }}
     >
       <DialogContent
-        className="flex h-dvh max-h-dvh w-screen max-w-none overflow-hidden rounded-none border-0 bg-background p-0 sm:h-auto sm:max-h-[92dvh] sm:w-[min(96vw,64rem)] sm:rounded-2xl sm:border [&>div.absolute>button]:grid [&>div.absolute>button]:size-8 [&>div.absolute>button]:place-items-center"
+        className="flex h-dvh max-h-dvh w-screen max-w-none overflow-hidden rounded-none border-0 bg-background p-0 sm:h-auto sm:max-h-[92dvh] sm:w-[min(96vw,64rem)] sm:rounded-2xl sm:border"
         aria-describedby={undefined}
         onEscapeKeyDown={(event) => {
           const input = event.target instanceof HTMLInputElement ? event.target : undefined
@@ -2408,7 +2405,7 @@ function ComposeSession({
                 className={cn(
                   "inline-flex min-w-0 items-center gap-1.5 rounded-lg px-2 py-1 text-xs leading-5 font-medium tabular-nums transition-colors empty:p-0 [&_svg]:size-4 [&_svg]:shrink-0",
                   draftAlert
-                    ? "bg-destructive/10 text-destructive dark:text-rose-300"
+                    ? "bg-destructive/10 text-destructive"
                     : partialSave
                       ? "bg-warning-soft text-warning-strong"
                       : saved
@@ -2455,13 +2452,13 @@ function ComposeSession({
                 ) : draftStatus === "error" ? (
                   uiText("草稿保存失败")
                 ) : draftStatus === "conflict" ? (
-                  <span className="inline-flex flex-wrap items-center gap-x-2">
+                  <span className="inline-flex min-w-0 flex-wrap items-center gap-x-2 wrap-anywhere">
                     {uiText("草稿已在其他窗口修改，可另存以保留两个版本")}
                     <Button
                       type="button"
                       variant="link"
                       size="sm"
-                      className="h-auto p-0 text-xs font-semibold text-brand-strong underline"
+                      className="h-auto min-h-8 px-0 wrap-anywhere whitespace-normal underline"
                       onClick={() => void overrideDraftConflict()}
                     >
                       {uiText("覆盖保存")}
@@ -2521,7 +2518,7 @@ function ComposeSession({
                     type="button"
                     variant="link"
                     size="sm"
-                    className="h-7 px-0 text-xs text-brand-strong"
+                    className="h-auto min-h-8 px-0 wrap-anywhere whitespace-normal"
                     onClick={bccWarning ? keepOnlyBcc : removeDuplicateRecipients}
                   >
                     {uiText(bccWarning ? "重复地址仅保留密送" : "移除重复地址")}
@@ -2532,7 +2529,7 @@ function ComposeSession({
                     type="button"
                     variant="link"
                     size="sm"
-                    className="h-7 px-0 text-xs text-brand-strong"
+                    className="h-auto min-h-8 px-0 wrap-anywhere whitespace-normal"
                     onClick={moveGroupToBcc}
                   >
                     {uiText("全部移至密送并去重")}
@@ -2594,7 +2591,8 @@ function ComposeSession({
               <Button
                 type="button"
                 variant="ghost"
-                className="mr-auto min-h-10 gap-1.5 px-1.5 text-muted-foreground hover:text-foreground sm:px-3"
+                size="lg"
+                className="mr-auto px-1.5 text-icon-muted hover:text-icon-hover focus-visible:text-icon-hover sm:px-3"
                 aria-keyshortcuts="Control+S Meta+S"
                 title={uiText(offerCopy ? "另存草稿 (Ctrl/⌘ + S)" : "保存草稿 (Ctrl/⌘ + S)")}
                 disabled={preparing || !selectedMailbox || draftStatus === "saving"}
@@ -2608,23 +2606,26 @@ function ComposeSession({
                 ) : (
                   <Save aria-hidden="true" className="hidden sm:block" />
                 )}
-                {uiText(
-                  offerCopy
-                    ? "另存草稿"
-                    : draftStatus === "error" || draftStatus === "partial"
-                      ? "重试保存"
-                      : "存草稿"
-                )}
+                <span className="truncate">
+                  {uiText(
+                    offerCopy
+                      ? "另存草稿"
+                      : draftStatus === "error" || draftStatus === "partial"
+                        ? "重试保存"
+                        : "存草稿"
+                  )}
+                </span>
               </Button>
             )}
             <Button
               type="button"
               variant="outline"
-              className="min-h-10 gap-1.5 px-2 sm:px-3"
+              size="lg"
+              className="px-1.5 sm:px-3"
               disabled={send.isPending || scheduleSend.isPending}
               onClick={() => void requestClose()}
             >
-              {uiText("取消")}
+              <span className="truncate">{uiText("取消")}</span>
             </Button>
             {canSend && canSchedule && (
               <Button
@@ -2633,7 +2634,8 @@ function ComposeSession({
                 aria-expanded={!!scheduleDialogOpen}
                 type="button"
                 variant="outline"
-                className="min-h-10 gap-1.5 px-2 sm:px-3"
+                size="lg"
+                className="px-1.5 sm:px-3"
                 disabled={preparing || !selectedMailbox}
                 onClick={() => {
                   // 定时弹窗会锁住焦点，先让用户就地修正地址。
@@ -2643,14 +2645,15 @@ function ComposeSession({
                   }
                 }}
               >
-                <Calendar className="h-4 w-4" />
-                {uiText("定时")}
+                <Clock3 aria-hidden="true" />
+                <span className="truncate">{uiText("定时")}</span>
               </Button>
             )}
             {canSend && (
               <Button
                 type="submit"
-                className="min-h-10 gap-1.5 bg-brand-strong px-3 text-brand-foreground hover:bg-brand-strong/90 active:bg-brand-strong sm:px-5"
+                size="lg"
+                className="px-2 sm:px-5"
                 disabled={preparing || !selectedMailbox}
                 aria-keyshortcuts="Control+Enter Meta+Enter"
                 title={uiText("发送 (Ctrl/⌘ + Enter)")}
@@ -2660,7 +2663,9 @@ function ComposeSession({
                 ) : (
                   <Send aria-hidden="true" />
                 )}
-                {send.isPending ? uiText("发送中...") : uiText("发送")}
+                <span className="truncate">
+                  {send.isPending ? uiText("发送中...") : uiText("发送")}
+                </span>
               </Button>
             )}
           </DialogFooter>

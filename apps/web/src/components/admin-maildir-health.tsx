@@ -1,12 +1,11 @@
 import * as React from "react"
+import { RefreshIcon } from "@/components/refresh-icon"
 import { Button } from "@/components/ui/button"
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
-import { RefreshCcw } from "lucide-react"
 import type { MaildirSyncHealth } from "@/lib/api"
 import { uiText, useLanguage as useUiLanguage } from "@/lib/language"
 import { errorMessage } from "@/lib/ui-errors"
-import { cn, formatDate } from "@/lib/utils"
-import { useMinSpin } from "@/lib/use-min-spin"
+import { formatDate } from "@/lib/utils"
 import { StatusBadge } from "@/components/status-badge"
 import { InfoLine, Empty } from "@/components/admin-fields"
 
@@ -26,7 +25,6 @@ export default function MaildirSyncHealthCard({
   fallbackRoot: string
 }) {
   useUiLanguage()
-  const refreshSpin = useMinSpin(refreshing)
 
   const root = health?.root || fallbackRoot
   const configured = health?.configured ?? !!root
@@ -38,18 +36,19 @@ export default function MaildirSyncHealthCard({
   return (
     <Card>
       <CardHeader>
-        <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-          <div className="space-y-1">
+        <div className="flex flex-col gap-3 sm:flex-row sm:flex-wrap sm:items-center sm:justify-between">
+          <div className="min-w-0 space-y-1 sm:basis-48 sm:grow">
             <CardTitle>{uiText("Maildir 同步健康")}</CardTitle>
             <div className="break-all text-xs text-muted-foreground">
               {root || uiText("未配置 Maildir 根目录")}
             </div>
           </div>
-          <div className="flex items-center gap-2">
-            <StatusBadge tone={configured ? "success" : "muted"}>
+          <div className="flex min-w-0 flex-wrap items-center gap-2 wrap-anywhere">
+            <StatusBadge className="max-w-full" tone={configured ? "success" : "muted"}>
               {configured ? uiText("已配置") : uiText("未配置")}
             </StatusBadge>
             <StatusBadge
+              className="max-w-full"
               tone={health?.running ? "success" : health?.workerStarted ? "warning" : "muted"}
             >
               {health?.running
@@ -62,11 +61,12 @@ export default function MaildirSyncHealthCard({
               type="button"
               variant="outline"
               size="sm"
+              className="min-w-0 max-w-full"
               onClick={onRefresh}
               disabled={loading || refreshing}
             >
-              <RefreshCcw className={cn("h-4 w-4", refreshSpin && "animate-spin")} />
-              {uiText("刷新")}
+              <RefreshIcon active={refreshing} />
+              <span className="truncate">{uiText("刷新")}</span>
             </Button>
           </div>
         </div>

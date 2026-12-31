@@ -75,7 +75,7 @@ export default function ScheduleForm({
   return (
     <form className="grid min-w-0 gap-4" onSubmit={submit}>
       {!retrying && (
-        <div className="grid grid-cols-2 gap-2">
+        <div className="grid grid-cols-2 gap-2 @max-3xs:grid-cols-1">
           {scheduledSendPresets.map((preset) => (
             <Button
               type="button"
@@ -83,7 +83,8 @@ export default function ScheduleForm({
               disabled={pending}
               aria-pressed={presetLabel === preset.label}
               variant={presetLabel === preset.label ? "secondary" : "outline"}
-              className="h-10 min-w-0 justify-start gap-1.5 px-2 text-[13px] font-normal tabular-nums aria-pressed:border-brand/40 aria-pressed:bg-brand-soft aria-pressed:font-medium aria-pressed:text-brand-strong sm:gap-2 sm:px-3 sm:text-sm"
+              size="lg"
+              className="group min-w-0 justify-start px-2 tabular-nums aria-pressed:border-brand/40 aria-pressed:bg-brand-soft aria-pressed:text-brand-strong sm:px-3"
               onClick={() => {
                 const current = Date.now()
                 setNow(current)
@@ -94,11 +95,14 @@ export default function ScheduleForm({
               }}
             >
               {presetLabel === preset.label ? (
-                <Check aria-hidden="true" />
+                <Check aria-hidden="true" className="text-icon-selected" />
               ) : (
-                <Clock3 aria-hidden="true" className="text-muted-foreground" />
+                <Clock3
+                  aria-hidden="true"
+                  className="text-icon-muted transition-colors group-hover:text-icon-hover group-focus-visible:text-icon-hover"
+                />
               )}
-              {uiText(preset.label)}
+              <span className="truncate">{uiText(preset.label)}</span>
             </Button>
           ))}
         </div>
@@ -130,7 +134,7 @@ export default function ScheduleForm({
             "flex items-start gap-2 rounded-lg border px-3 py-2.5 text-[13px] leading-5 tabular-nums",
             feedback.ok
               ? "border-border/70 bg-muted/40 text-muted-foreground"
-              : "border-destructive/25 bg-destructive/5 text-destructive dark:text-rose-300"
+              : "border-destructive/25 bg-destructive/5 text-destructive"
           )}
         >
           {feedback.ok ? (
@@ -141,22 +145,20 @@ export default function ScheduleForm({
           {uiText(retrying && !feedback.ok ? expiredScheduleRetryMessage : feedback.message)}
         </p>
       </div>
-      <DialogFooter className="flex-row justify-end border-t pt-3 [&>button]:flex-1 sm:[&>button]:flex-none">
+      <DialogFooter className="grid grid-cols-2 justify-end border-t pt-3 sm:flex @max-3xs:grid-cols-1">
         <Button
           type="button"
           variant="outline"
           onClick={() => onOpenChange(false)}
           disabled={pending}
         >
-          {uiText("取消")}
+          <span className="truncate">{uiText("取消")}</span>
         </Button>
-        <Button
-          type="submit"
-          className="bg-brand-strong text-brand-foreground hover:bg-brand-strong/90 active:bg-brand-strong"
-          disabled={pending || !feedback.ok}
-        >
+        <Button type="submit" disabled={pending || !feedback.ok}>
           {pending && <LoaderCircle aria-hidden="true" className="motion-safe:animate-spin" />}
-          {pending ? uiText("正在设置...") : uiText(retrying ? "重试原排期" : "确认定时")}
+          <span className="truncate">
+            {pending ? uiText("正在设置...") : uiText(retrying ? "重试原排期" : "确认定时")}
+          </span>
         </Button>
       </DialogFooter>
     </form>

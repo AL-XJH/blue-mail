@@ -356,12 +356,16 @@ func (a *App) applyDeliveryStatusBatch(ctx context.Context, statuses []openAPISe
 	}
 	defer rows.Close()
 	type lookup struct{ messageID, queueID string }
-	events := make(map[lookup][]openAPIRecipientStatus, len(messageIDs)+len(queueIDs))
+	type receiptGroup struct {
+		items        []openAPIRecipientStatus
+		pendingLocal bool
+	}
+	events := make(map[lookup]receiptGroup, len(messageIDs)+len(queueIDs))
 	for rows.Next() {
 		var lookupID, occurredAt string
-		var byQueue int
+		var byQueue, pending int
 		var item openAPIRecipientStatus
-		if err := rows.Scan(&byQueue, &lookupID, &item.Recipient, &item.Status, &item.Reason, &item.Provider, &occurredAt); err != nil {
+		if err := rows.Scan(&byQueue, &lookupID, &item.Recipient, &item.Status, &item.Reason, &item.Provider, &occurredAt, &pending); err != nil {
 			return err
 		}
 		key := lookup{messageID: lookupID}
@@ -374,7 +378,10 @@ func (a *App) applyDeliveryStatusBatch(ctx context.Context, statuses []openAPISe
 			continue
 		}
 		item.OccurredAt = parseTime(occurredAt)
-		events[key] = append(events[key], item)
+		group := events[key]
+		group.items = append(group.items, item)
+		group.pendingLocal = pending != 0
+		events[key] = group
 	}
 	if err := rows.Err(); err != nil {
 		return err
@@ -384,8 +391,11 @@ func (a *App) applyDeliveryStatusBatch(ctx context.Context, statuses []openAPISe
 		if key.messageID == "" {
 			key.queueID = strings.TrimSpace(statuses[i].QueueID)
 		}
-		if items := events[key]; len(items) > 0 {
-			applyDeliveryStatusEvents(&statuses[i], items)
+		if group, ok := events[key]; ok {
+			applyDeliveryStatusEvents(&statuses[i], group.items)
+			if group.pendingLocal && statuses[i].Status == "delivered" {
+				statuses[i].Status = "partial"
+			}
 		}
 	}
 	return nil
@@ -396,7 +406,7 @@ func (a *App) applyDeliveryStatusBatch(ctx context.Context, statuses []openAPISe
 // the sort or across the DB connection. A receipt can win in both lookup types.
 func (a *App) latestSendReceiptRows(ctx context.Context, messageIDs, queueIDs []string) (*sql.Rows, error) {
 	branches := make([]string, 0, 2)
-	args := make([]any, 0, len(messageIDs)+len(queueIDs))
+	args := make([]any, 0, 2*len(messageIDs)+len(queueIDs))
 	add := func(column string, ids []string, byQueue string) {
 		if len(ids) == 0 {
 			return
@@ -410,6 +420,18 @@ func (a *App) latestSendReceiptRows(ctx context.Context, messageIDs, queueIDs []
 	}
 	add("sent_message_id", messageIDs, "0")
 	add("queue_id", queueIDs, "1")
+	// Read the actual targets in the same snapshot as their receipts. Aliases
+	// can expand or converge, so the number of input addresses is insufficient.
+	pending, join := "0", ""
+	if len(messageIDs) > 0 {
+		pending = "COALESCE(j.pending,0)"
+		join = ` LEFT JOIN (SELECT source_id,MAX(CASE WHEN status IN ('queued','sending') THEN 1 ELSE 0 END) AS pending
+			FROM local_delivery_jobs WHERE source_id IN (` + strings.TrimSuffix(strings.Repeat("?,", len(messageIDs)), ",") + `)
+			GROUP BY source_id) j ON r.by_queue=0 AND j.source_id=r.lookup_id`
+		for _, id := range messageIDs {
+			args = append(args, id)
+		}
+	}
 	partition := "lookup_id,recipient"
 	if a.config().DBDriver == databaseDriverMySQL {
 		// Preserve Go's case-sensitive grouping under a case-insensitive collation.
@@ -419,8 +441,8 @@ func (a *App) latestSendReceiptRows(ctx context.Context, messageIDs, queueIDs []
 		ranked AS (SELECT id,occurred_at,lookup_id,by_queue,
 			ROW_NUMBER() OVER (PARTITION BY by_queue,`+partition+` ORDER BY occurred_at DESC,id DESC) AS rn
 			FROM candidates)
-		SELECT r.by_queue,r.lookup_id,d.recipient,d.status,d.reason,d.provider,r.occurred_at
-		FROM ranked r JOIN delivery_events d ON d.id=r.id WHERE r.rn=1
+		SELECT r.by_queue,r.lookup_id,d.recipient,d.status,d.reason,d.provider,r.occurred_at,`+pending+`
+		FROM ranked r JOIN delivery_events d ON d.id=r.id`+join+` WHERE r.rn=1
 		ORDER BY r.occurred_at DESC,r.id DESC`, args...)
 }
 

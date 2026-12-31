@@ -4,6 +4,7 @@ import (
 	"errors"
 	"io"
 	"mime/quotedprintable"
+	"strconv"
 	"strings"
 	"unicode/utf8"
 )
@@ -12,6 +13,7 @@ var contactCardUnescape = strings.NewReplacer(`\\`, `\`, `\n`, "\n", `\N`, "\n",
 
 type contactCard struct {
 	start             int
+	namePref          int
 	entry             contactImportEntry
 	fallback, problem string
 	emails            []string
@@ -19,12 +21,11 @@ type contactCard struct {
 
 func (c *contactCard) finish(b *contactImportBatch) error {
 	if c.problem != "" {
-		return b.add(c.start, c.entry, c.problem)
+		return b.rejectRecord(c.start, len(c.emails), c.problem)
 	}
 	if len(c.emails) == 0 {
 		return b.add(c.start, c.entry, "missing email")
 	}
-	c.entry.name = strings.TrimSpace(c.entry.name)
 	c.entry.note = strings.TrimSpace(c.entry.note)
 	if c.entry.name == "" {
 		c.entry.name = c.fallback
@@ -38,43 +39,60 @@ func (c *contactCard) finish(b *contactImportBatch) error {
 	return nil
 }
 
-// Parameters may include quoted URIs with a colon. Ignore unrelated
-// properties (including remote PHOTO and URL) without dereferencing them.
-func contactCardProperty(line string) (string, string, string) {
-	quoted := false
-	for i, ch := range line {
-		if ch == '"' {
-			quoted = !quoted
-		}
-		if ch == ':' && !quoted {
-			key, params, _ := strings.Cut(line[:i], ";")
-			key = key[strings.LastIndexByte(key, '.')+1:]
-			return strings.ToUpper(key), strings.ToUpper(params), line[i+1:]
-		}
-	}
-	return "", "", ""
+type contactCardProperty struct {
+	header          contactVCardHeader
+	complete        bool
+	key             string
+	pref            int
+	qp, unsupported bool
 }
 
-func (c *contactCard) property(line string) error {
-	key, params, value := contactCardProperty(line)
-	switch key {
-	case "FN", "N", "NOTE", "EMAIL", "CATEGORIES":
-	case "":
+func (p *contactCardProperty) readHeader(line string) {
+	for !p.complete {
+		first := p.header.start == 0
+		part, sep := p.header.next(line)
+		if sep == 0 {
+			return
+		}
+		if first {
+			p.key = strings.ToUpper(part[strings.LastIndexByte(part, '.')+1:])
+			// RFC 6350 ranks 1 through 100 ahead of an unspecified preference.
+			p.pref = 101
+		} else if name, value, ok := strings.Cut(part, "="); ok {
+			switch {
+			case strings.EqualFold(name, "ENCODING"):
+				if strings.EqualFold(value, "QUOTED-PRINTABLE") {
+					p.qp = true
+				} else if !strings.EqualFold(value, "8BIT") && !strings.EqualFold(value, "7BIT") {
+					p.unsupported = true
+				}
+			case p.key == "FN" && strings.EqualFold(name, "PREF") && (len(value) <= 2 || value == "100"):
+				if rank, err := strconv.ParseUint(value, 10, 8); err == nil && rank >= 1 && rank <= 100 {
+					p.pref = int(rank)
+				}
+			}
+		}
+		p.complete = sep == ':'
+	}
+}
+
+func (c *contactCard) property(line string, prop *contactCardProperty) error {
+	prop.readHeader(line)
+	if !prop.complete || prop.key == "" {
 		c.problem = "invalid vCard property"
 		return nil
+	}
+	switch prop.key {
+	case "FN", "N", "NOTE", "EMAIL", "CATEGORIES":
 	default:
 		return nil
 	}
-	qp := false
-	for param := range strings.SplitSeq(params, ";") {
-		if param == "ENCODING=QUOTED-PRINTABLE" {
-			qp = true
-		} else if strings.HasPrefix(param, "ENCODING=") && param != "ENCODING=8BIT" && param != "ENCODING=7BIT" {
-			c.problem = "unsupported vCard encoding"
-			return nil
-		}
+	if prop.unsupported {
+		c.problem = "unsupported vCard encoding"
+		return nil
 	}
-	if qp {
+	value := line[prop.header.pos:]
+	if prop.qp {
 		decoded, err := io.ReadAll(quotedprintable.NewReader(strings.NewReader(value)))
 		if err != nil || !utf8.Valid(decoded) {
 			c.problem = "invalid vCard encoding"
@@ -82,9 +100,14 @@ func (c *contactCard) property(line string) error {
 		}
 		value = string(decoded)
 	}
-	switch key {
+	switch prop.key {
 	case "FN":
-		c.entry.name = contactCardUnescape.Replace(value)
+		// Keep the first nonempty name at the best rank, including ties.
+		if c.entry.name == "" || prop.pref < c.namePref {
+			if name := strings.TrimSpace(contactCardUnescape.Replace(value)); name != "" {
+				c.entry.name, c.namePref = name, prop.pref
+			}
+		}
 	case "N":
 		parts := splitContactValues(value, ';', true)
 		var name []string
@@ -115,6 +138,7 @@ func (c *contactCard) property(line string) error {
 func parseContactUploadVCards(data string, b *contactImportBatch) error {
 	var card *contactCard
 	var line strings.Builder
+	var prop contactCardProperty
 	start := 0
 	flush := func() error {
 		text := line.String()
@@ -125,7 +149,7 @@ func parseContactUploadVCards(data string, b *contactImportBatch) error {
 		switch {
 		case strings.EqualFold(strings.TrimSpace(text), "BEGIN:VCARD"):
 			if card != nil {
-				if err := b.add(card.start, card.entry, "unterminated vCard"); err != nil {
+				if err := b.rejectRecord(card.start, len(card.emails), "unterminated vCard"); err != nil {
 					return err
 				}
 			}
@@ -138,14 +162,14 @@ func parseContactUploadVCards(data string, b *contactImportBatch) error {
 			}
 			card = nil
 		default:
-			return card.property(text)
+			return card.property(text, &prop)
 		}
 		return nil
 	}
 	// Unfold before unescaping. A continuation consumes exactly one space or
 	// tab, and 2.1 quoted-printable soft breaks may have no indentation.
 	row := 0
-	softBreak, qp := false, false
+	softBreak := false
 	for physical := range strings.SplitSeq(data, "\n") {
 		row++
 		physical = strings.TrimSuffix(physical, "\r")
@@ -155,8 +179,7 @@ func parseContactUploadVCards(data string, b *contactImportBatch) error {
 				return err
 			}
 			start = row
-			header, _, _ := strings.Cut(physical, ":")
-			qp = strings.Contains(strings.ToUpper(header), ";ENCODING=QUOTED-PRINTABLE")
+			prop = contactCardProperty{}
 		} else if folded {
 			physical = physical[1:]
 		}
@@ -164,13 +187,18 @@ func parseContactUploadVCards(data string, b *contactImportBatch) error {
 			line.WriteString("\r\n")
 		}
 		line.WriteString(physical)
-		softBreak = qp && strings.HasSuffix(physical, "=")
+		// A fold after a parameter's '=' is not a soft break in the value.
+		softBreak = false
+		if strings.HasSuffix(physical, "=") {
+			prop.readHeader(line.String())
+			softBreak = prop.complete && prop.qp
+		}
 	}
 	if err := flush(); err != nil {
 		return err
 	}
 	if card != nil {
-		return b.add(card.start, card.entry, "unterminated vCard")
+		return b.rejectRecord(card.start, len(card.emails), "unterminated vCard")
 	}
 	return nil
 }

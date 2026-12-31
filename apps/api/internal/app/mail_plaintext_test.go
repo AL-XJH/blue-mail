@@ -92,6 +92,30 @@ func TestMailParseHTMLOnlySeparatesCenteredBlocks(t *testing.T) {
 	}
 }
 
+func TestMailHTMLDescriptionListSeparatesValues(t *testing.T) {
+	a := newTestApp(t)
+	const html = "<dl><dt>可选数量</dt><dd>12</dd><dd><span>3</span><strong>4</strong></dd></dl>"
+	const want = "可选数量\n\n12\n\n34"
+	raw := "From: orders@example.test\r\nContent-Type: text/html; charset=utf-8\r\n\r\n" + html
+	msg, _, err := a.parseMaildirMessage([]byte(raw), "reader@example.test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if msg.BodyText != want || msg.Snippet != "可选数量 12 34" {
+		t.Errorf("body=%q preview=%q", msg.BodyText, msg.Snippet)
+	}
+	for _, body := range []string{msg.BodyText, "可选数量1234"} {
+		if got := emailPlainBody(body, msg.BodyHTML, msg.Snippet); got != want {
+			t.Errorf("notification for body %q = %q, want %q", body, got, want)
+		}
+	}
+	compose := mailComposeInput{HTML: html}
+	a.sanitizeComposeBody(&compose)
+	if compose.Text != want {
+		t.Errorf("composed text=%q, want %q", compose.Text, want)
+	}
+}
+
 func TestMailParseImageOnlyLinkUsesAltText(t *testing.T) {
 	a := newTestApp(t)
 	raw := "From: notes@example.test\r\nContent-Type: text/html\r\n\r\n<a href=\"https://example.test/deal\"><img alt=\"Annual report\" src=\"https://example.test/banner\"></a>"

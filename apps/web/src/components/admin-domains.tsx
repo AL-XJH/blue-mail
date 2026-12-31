@@ -31,7 +31,7 @@ import {
 } from "@/components/ui/dialog"
 import { Separator } from "@/components/ui/separator"
 import { ConfirmDialog } from "@/components/confirm-dialog"
-import { dnsTone, destructiveOutlineClass, type PendingConfirm } from "@/components/admin-config"
+import { dnsTone, type PendingConfirm } from "@/components/admin-config"
 import { StatusBadge } from "@/components/status-badge"
 import { useMe } from "@/hooks/use-me"
 import { toast } from "@/hooks/use-toast"
@@ -54,7 +54,7 @@ export function DomainsSection({
   useUiLanguage()
 
   const loading = request.isPending
-  const { slice: domainSlice, filters, setPage } = useAddressList(domains)
+  const { slice: domainSlice, filters, setPage } = useAddressList(domains, undefined, request)
   const me = useMe()
   const user = me.data?.user
   const qc = useQueryClient()
@@ -149,12 +149,8 @@ export function DomainsSection({
                 )}
                 {canDelete && (
                   <Button
-                    variant="outline"
+                    variant="destructive"
                     size="sm"
-                    className={cn(
-                      destructiveOutlineClass,
-                      "dark:text-rose-300 dark:hover:text-rose-200"
-                    )}
                     disabled={writing}
                     onClick={() =>
                       setPendingConfirm({
@@ -358,7 +354,7 @@ function DNSPanel({ domain, embedded = false }: { domain?: Domain; embedded?: bo
                     ? "border-warning-border bg-warning-soft text-warning-strong"
                     : v.ok
                       ? "border-success-border bg-success-soft text-success-strong"
-                      : "border-destructive/25 bg-destructive/5 text-destructive dark:text-rose-300"
+                      : "border-destructive/25 bg-destructive/5 text-destructive"
                 )}
               >
                 <span className="mt-1 shrink-0 [&>svg]:size-4" aria-hidden="true">
@@ -431,20 +427,20 @@ function DNSRecordRow({ record }: { record: DNSRecord }) {
   const desc = dnsDescription(record)
   return (
     <div className="min-w-0 rounded-lg border border-border/80 bg-card p-3">
-      <div className="mb-2 flex items-center justify-between">
+      <div className="mb-2 flex flex-wrap items-center gap-2">
         <Badge className="font-mono tracking-wide">{record.type}</Badge>
         <Button
           size="sm"
-          variant="ghost"
-          className="h-8 gap-1.5 text-xs text-brand-strong hover:bg-brand-soft hover:text-brand-strong"
+          variant="outline"
+          className="ml-auto max-w-full"
           onClick={() => {
             void copyToClipboard(text).then((ok) =>
               toast({ title: uiText(ok ? "已复制" : "复制失败，请手动选择") })
             )
           }}
         >
-          <Copy className="h-3.5 w-3.5" />
-          {uiText("复制")}
+          <Copy aria-hidden="true" />
+          <span className="truncate">{uiText("复制")}</span>
         </Button>
       </div>
       {desc && (

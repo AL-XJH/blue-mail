@@ -1,9 +1,9 @@
 import * as React from "react"
-import { ChevronDown, ChevronUp, Copy, FileText } from "lucide-react"
+import { Copy, FileText } from "lucide-react"
+import { MailTextSearchActions } from "@/components/mail-text-search-actions"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { uiText } from "@/lib/language"
-import { cn } from "@/lib/utils"
 import { copyToClipboard } from "@/lib/clipboard"
 import { toast } from "@/hooks/use-toast"
 import {
@@ -66,12 +66,14 @@ export function TextAttachmentPreview({
     [text, query, caseSensitive]
   )
   const offset = matches[index]
+  function scrollToMatch() {
+    active.current?.scrollIntoView({ block: "center", inline: "nearest" })
+  }
+  React.useLayoutEffect(scrollToMatch, [offset, query, wrap, encoding])
   function advance(direction: number) {
+    if (matches.length === 1) return scrollToMatch()
     if (matches.length) setIndex((i) => (i + direction + matches.length) % matches.length)
   }
-  React.useLayoutEffect(() => {
-    active.current?.scrollIntoView({ block: "center", inline: "nearest" })
-  }, [offset, query, wrap, encoding])
   const empty = (
     <p className="flex min-h-24 flex-1 flex-col items-center justify-center gap-3 p-4 text-center text-sm text-muted-foreground">
       <span
@@ -130,11 +132,11 @@ export function TextAttachmentPreview({
         empty
       ) : (
         <>
-          <div className="flex shrink-0 flex-wrap items-center gap-2 border-b border-border/80 bg-muted/20 p-2 @md:px-3">
+          <div className="@container/find flex shrink-0 flex-wrap items-center gap-2 border-b border-border/80 bg-muted/20 p-2 @md:px-3">
             <Input
               ref={searchRef}
               type="search"
-              className="h-8 min-w-0 flex-1 basis-full bg-card px-2.5 shadow-none placeholder:text-sm @sm:basis-24"
+              className="h-8 min-w-0 flex-1 basis-32 bg-card px-2.5 shadow-none placeholder:text-sm"
               aria-label={uiText("在附件中查找")}
               aria-keyshortcuts="Control+F Meta+F"
               placeholder={uiText("在附件中查找")}
@@ -160,61 +162,18 @@ export function TextAttachmentPreview({
                 advance(event.shiftKey ? -1 : 1)
               }}
             />
-            <Button
-              type="button"
-              size="sm"
-              className="h-8 px-2 aria-pressed:border-brand/30 aria-pressed:bg-brand-soft aria-pressed:text-brand-strong"
-              variant={caseSensitive ? "secondary" : "outline"}
-              aria-label={uiText("区分大小写")}
-              title={uiText("区分大小写")}
-              aria-pressed={caseSensitive}
-              onClick={() => {
+            <MailTextSearchActions
+              caseSensitive={caseSensitive}
+              hasQuery={!!query}
+              index={index}
+              count={matches.length}
+              onAdvance={advance}
+              onToggleCase={() => {
                 setCaseSensitive((value) => !value)
                 setIndex(0)
                 searchRef.current?.focus()
               }}
-            >
-              Aa
-            </Button>
-            <span
-              role="status"
-              className={cn(
-                "min-w-11 flex-1 rounded-md px-1.5 text-center text-xs leading-6 font-medium tabular-nums empty:p-0 @sm:flex-none",
-                query &&
-                  (matches.length
-                    ? "bg-brand-soft text-brand-strong"
-                    : "bg-warning-soft text-warning-strong")
-              )}
-            >
-              {query &&
-                (matches.length
-                  ? uiText("{0} / {1}", [index + 1, matches.length])
-                  : uiText("无匹配"))}
-            </span>
-            <Button
-              type="button"
-              size="icon"
-              variant="ghost"
-              className="size-8 border-border/80 bg-card"
-              disabled={matches.length < 2}
-              aria-label={uiText("上一个匹配项")}
-              title={uiText("上一个匹配项 (Shift + Enter)")}
-              onClick={() => advance(-1)}
-            >
-              <ChevronUp />
-            </Button>
-            <Button
-              type="button"
-              size="icon"
-              variant="ghost"
-              className="size-8 border-border/80 bg-card"
-              disabled={matches.length < 2}
-              aria-label={uiText("下一个匹配项")}
-              title={uiText("下一个匹配项 (Enter)")}
-              onClick={() => advance(1)}
-            >
-              <ChevronDown />
-            </Button>
+            />
           </div>
           <pre
             tabIndex={0}

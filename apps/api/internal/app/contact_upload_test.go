@@ -91,6 +91,108 @@ func TestContactImportCSV(t *testing.T) {
 	}
 }
 
+func TestContactUploadCSVHeaders(t *testing.T) {
+	owner, _ := searchTestUsers(t, newTestApp(t))
+	t.Run("display name", func(t *testing.T) {
+		out := sendContactFile(t, owner, "text/csv", "显示名称,邮箱\n示例,display@example.test\n", 200)
+		if got := importedContacts(t, owner)["display@example.test"].Name; out.Imported != 1 || got != "示例" {
+			t.Fatalf("name = %q, result = %+v", got, out)
+		}
+	})
+	t.Run("numbered addresses", func(t *testing.T) {
+		const data = "Name,E-mail 1 - Value,E-mail 4 - Value,Email 256 Address,Groups\n" +
+			"Team,one@example.test,four@example.test,,Work\n" +
+			"Other,,invalid,last@example.test,Work\n"
+		out := sendContactFile(t, owner, "text/csv", data, 200)
+		wantErrors := []contactImportError{{Row: 3, Error: "invalid email"}}
+		if out.Total != 4 || out.Imported != 3 || out.Failed != 1 || !slices.Equal(out.Errors, wantErrors) || out.GroupsCreated != 1 || out.MembershipsAdded != 3 {
+			t.Fatalf("result = %+v", out)
+		}
+		items := importedContacts(t, owner)
+		if items["one@example.test"].Name != "Team" || items["four@example.test"].Name != "Team" || items["last@example.test"].Name != "Other" {
+			t.Fatal("missing address or incorrect name after import")
+		}
+		again := sendContactFile(t, owner, "text/csv", data, 200)
+		if again.Duplicates != 3 || again.Imported != 0 || again.MembershipsAdded != 0 || !slices.Equal(again.Errors, wantErrors) {
+			t.Fatalf("replay = %+v", again)
+		}
+	})
+	t.Run("upload aliases", func(t *testing.T) {
+		const data = "电子邮件,邮箱地址,标签\nfirst@example.test,second@example.test,Friends\n"
+		out := sendContactFile(t, owner, "text/csv", data, 200)
+		if out.Imported != 2 || out.GroupsCreated != 1 || out.MembershipsAdded != 2 {
+			t.Fatalf("result = %+v", out)
+		}
+	})
+}
+
+func TestContactUploadRejectedAddresses(t *testing.T) {
+	for _, tc := range []struct {
+		typ, data, imported string
+		want                []contactImportError
+	}{
+		{
+			typ: "text/csv",
+			data: "Email 1,Email 2,Note\n" +
+				"a@example.test,b@example.test\n" +
+				"   ,c@example.test,note,extra@example.test\n" +
+				"   \n" +
+				"d@example.test,e@example.test,bad\"quote\n" +
+				"csv@example.test,,ok\n",
+			imported: "csv@example.test",
+			want: []contactImportError{
+				{2, "invalid CSV record"}, {2, "invalid CSV record"},
+				{3, "invalid CSV record"}, {4, "invalid CSV record"},
+				{5, "invalid CSV record"},
+			},
+		},
+		{
+			typ: "text/vcard",
+			data: "BEGIN:VCARD\nFN;ENCODING=b:VGVzdA==\nEMAIL:a@example.test\nEMAIL:b@example.test\nEND:VCARD\n" +
+				"BEGIN:VCARD\nEMAIL:c@example.test\nEMAIL:d@example.test\n" +
+				"BEGIN:VCARD\nEMAIL:card@example.test\nEND:VCARD\n" +
+				"BEGIN:VCARD\nEMAIL:e@example.test\nEMAIL:f@example.test",
+			imported: "card@example.test",
+			want: []contactImportError{
+				{1, "unsupported vCard encoding"}, {1, "unsupported vCard encoding"},
+				{6, "unterminated vCard"}, {6, "unterminated vCard"},
+				{12, "unterminated vCard"}, {12, "unterminated vCard"},
+			},
+		},
+	} {
+		t.Run(tc.typ, func(t *testing.T) {
+			owner, _ := searchTestUsers(t, newTestApp(t))
+			out := sendContactFile(t, owner, tc.typ, tc.data, 200)
+			if out.Total != len(tc.want)+1 || out.Imported != 1 || out.Failed != len(tc.want) || out.ErrorsTruncated || !slices.Equal(out.Errors, tc.want) {
+				t.Fatalf("result = %+v, want errors %v", out, tc.want)
+			}
+			if _, ok := importedContacts(t, owner)[tc.imported]; !ok {
+				t.Fatal("valid record missing after rejected records")
+			}
+		})
+	}
+}
+
+func TestContactUploadRejectedAddressLimits(t *testing.T) {
+	for _, tc := range []struct{ typ, header, valid, rejected string }{
+		{"text/csv", "Email 1,Email 2,Note\n", "ok@example.test,,ok\n", "a@example.test,b@example.test\n"},
+		{"text/vcard", "", "BEGIN:VCARD\nEMAIL:ok@example.test\nEND:VCARD\n", "BEGIN:VCARD\nFN;ENCODING=b:VGVzdA==\nEMAIL:a@example.test\nEMAIL:b@example.test\nEND:VCARD\n"},
+	} {
+		t.Run(tc.typ, func(t *testing.T) {
+			owner, _ := searchTestUsers(t, newTestApp(t))
+			bad := strings.Repeat(tc.rejected, maxContactImportRows/2)
+			out := sendContactFile(t, owner, tc.typ, tc.header+bad, 200)
+			if out.Total != maxContactImportRows || out.Failed != maxContactImportRows || len(out.Errors) != maxContactImportErrors || !out.ErrorsTruncated {
+				t.Errorf("total=%d failed=%d errors=%d truncated=%v", out.Total, out.Failed, len(out.Errors), out.ErrorsTruncated)
+			}
+			sendContactFile(t, owner, tc.typ, tc.header+tc.valid+bad, 413)
+			if len(importedContacts(t, owner)) != 0 {
+				t.Fatal("over-limit upload wrote contacts")
+			}
+		})
+	}
+}
+
 func TestContactImportMultipartAndLimits(t *testing.T) {
 	owner, _ := searchTestUsers(t, newTestApp(t))
 	var buf bytes.Buffer

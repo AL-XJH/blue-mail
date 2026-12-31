@@ -446,7 +446,7 @@
       },
       "post": {
         "summary": "Submit a message from an owned active mailbox",
-        "description": "Requires mail.messages.send. Submit a message from an owned active mailbox. A 201 response can indicate local acceptance or queueing. A reused key and request return the existing result.",
+        "description": "Requires mail.messages.send. Submit a message from an owned active mailbox. Local and SMTP jobs are queued in one transaction. A 201 response confirms acceptance for delivery. Final delivery may still be pending. A reused key and request return the existing result.",
         "security": [{"bearerAuth": ["messages:send"]}],
         "parameters": [{"$ref": "#/components/parameters/IdempotencyKey"}],
         "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/SendRequest"}}}},
@@ -849,6 +849,7 @@
           "queueId": {"type": "string"},
           "status": {
             "type": "string",
+            "description": "Overall delivery status. If receipts indicate delivered but a local target is still queued or sending, the status remains partial. This includes mailboxes reached through aliases.",
             "enum": [
               "accepted",
               "queued",

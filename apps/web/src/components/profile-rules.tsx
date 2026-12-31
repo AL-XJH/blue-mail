@@ -11,7 +11,7 @@ import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog"
 import { ConfirmDialog } from "@/components/confirm-dialog"
 import { isForwardEmail, type RuleCreatePayload } from "@/components/mail-rule-utils"
-import { EmptyState } from "@/components/profile-fields"
+import { EmptyState, ProfileRetryAlert } from "@/components/profile-fields"
 
 const RuleForm = React.lazy(() =>
   import("@/components/profile-rule-form").catch(() => ({
@@ -181,12 +181,9 @@ function ForwardAddressesCard({
       <CardContent className="space-y-3">
         <ForwardAddressForm pending={pending || loading || failed} onRequest={onRequest} />
         {failed && (
-          <div role="alert" className="flex items-center justify-between gap-2 text-sm">
+          <ProfileRetryAlert disabled={loading} onRetry={onRetry}>
             {uiText("无法刷新转发邮箱，请重试后再操作。")}
-            <Button type="button" size="sm" variant="outline" disabled={loading} onClick={onRetry}>
-              {uiText("重试")}
-            </Button>
-          </div>
+          </ProfileRetryAlert>
         )}
         {items.map((item) => (
           <ForwardAddressRow
@@ -309,9 +306,9 @@ function ForwardAddressRow({
         </form>
       )}
       <Button
-        variant="ghost"
+        variant="destructive"
         size="icon"
-        className="size-8 shrink-0 text-muted-foreground hover:bg-destructive/10 hover:text-destructive"
+        className="size-8"
         disabled={pending || unavailable}
         onClick={() => setConfirmOpen(true)}
         aria-label={uiText("移除转发邮箱")}

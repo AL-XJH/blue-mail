@@ -10,7 +10,6 @@ import (
 	"time"
 
 	"github.com/emersion/go-imap/v2"
-	"github.com/emersion/go-imap/v2/imapclient"
 )
 
 // 同步里单封取信/解析/入库失败时，last_uid 仍然前进（不能一封坏信卡死后面
@@ -285,7 +284,7 @@ func TestExternalIMAPPendingFetchUsesExactUID(t *testing.T) {
 	_, mailbox := defaultAdminUserAndMailbox(t, a)
 	account := insertExternalIMAPPendingTestAccount(t, a, "ximap_pending_exact", mailbox.UserID, mailbox.ID)
 	trace := &remoteAttachmentTestTrace{}
-	client := newDeliveryIMAPClientWithOptions(t, imap.CapSet{imap.CapIMAP4rev1: {}, imap.CapUIDPlus: {}}, &imapclient.Options{DebugWriter: trace})
+	client := newDeliveryIMAPClientWithTrace(t, imap.CapSet{imap.CapIMAP4rev1: {}, imap.CapUIDPlus: {}}, trace)
 	ctx := t.Context()
 	remote := &goExternalIMAPClient{client: client, headerOnly: true, maxMessageBytes: a.externalIMAPMaxMessageBytes()}
 	const folderName = "INBOX"

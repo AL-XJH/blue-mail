@@ -1,7 +1,9 @@
 import { type UiText, uiText, useLanguage as useUiLanguage } from "@/lib/language"
 import * as React from "react"
-import { Inbox } from "lucide-react"
+import { Inbox, RotateCcw, X } from "lucide-react"
 import type { Mailbox } from "@/lib/api"
+import { cn } from "@/lib/utils"
+import { Button } from "@/components/ui/button"
 import { Label } from "@/components/ui/label"
 import { DirectorySelect } from "@/components/ui/directory-select"
 
@@ -57,6 +59,110 @@ export function Field({ label, children }: { label: string; children: React.Reac
     </div>
   )
 }
+
+export function ProfileRetryAlert({
+  children,
+  className,
+  retryLabel = uiText("重试"),
+  disabled,
+  onRetry,
+}: {
+  children: React.ReactNode
+  className?: string
+  retryLabel?: string
+  disabled?: boolean
+  onRetry: () => void
+}) {
+  return (
+    <div
+      role="alert"
+      className={cn(
+        "flex flex-wrap items-center justify-between gap-2 text-sm wrap-anywhere",
+        className
+      )}
+    >
+      {children}
+      <Button
+        type="button"
+        variant="outline"
+        size="sm"
+        className="min-w-0 max-w-full"
+        disabled={disabled}
+        onClick={onRetry}
+      >
+        <RotateCcw aria-hidden="true" />
+        <span className="truncate">{retryLabel}</span>
+      </Button>
+    </div>
+  )
+}
+
+export function ProfileClearFiltersButton({
+  children,
+  size = "sm",
+  disabled,
+  onClick,
+}: {
+  children: string
+  size?: "sm" | "default"
+  disabled?: boolean
+  onClick: () => void
+}) {
+  return (
+    <Button
+      type="button"
+      variant="outline"
+      size={size}
+      className="min-w-0 max-w-full"
+      disabled={disabled}
+      onClick={onClick}
+    >
+      <X aria-hidden="true" />
+      <span className="truncate">{children}</span>
+    </Button>
+  )
+}
+
+// 外层 @container 取卡片实际可用宽度。窄栏将页码单独排在上方，两个按钮仍同排。
+export function ProfilePageControls({
+  page,
+  pages,
+  onPageChange,
+}: {
+  page: number
+  pages: number
+  onPageChange: (page: number) => void
+}) {
+  return (
+    <div className="flex min-w-0 flex-wrap items-center justify-between gap-2 @min-[14rem]:flex-nowrap">
+      <Button
+        type="button"
+        size="sm"
+        variant="outline"
+        disabled={page === 1}
+        onClick={() => onPageChange(page - 1)}
+      >
+        {uiText("上一页")}
+      </Button>
+      <span
+        role="status"
+        className="min-w-0 text-center text-xs wrap-anywhere tabular-nums text-muted-foreground @max-[14rem]:order-first @max-[14rem]:w-full"
+      >
+        {uiText("第 {0}/{1} 页", [page, pages])}
+      </span>
+      <Button
+        type="button"
+        size="sm"
+        variant="outline"
+        disabled={page === pages}
+        onClick={() => onPageChange(page + 1)}
+      >
+        {uiText("下一页")}
+      </Button>
+    </div>
+  )
+}
+
 export function EmptyState({ text }: { text: string }) {
   useUiLanguage()
 

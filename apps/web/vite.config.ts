@@ -105,7 +105,8 @@ export default defineConfig({
             },
             {
               name: "list-tools",
-              test: /[\\/]src[\\/]lib[\\/](?:clipboard|display-mode|display-preference|mail-storage|permissions|use-min-spin|use-debounced-value|command-palette)\.tsx?$/,
+              // 刷新图标与 useMinSpin 同时使用，避免单独请求图标组件。
+              test: /[\\/]src[\\/](?:lib[\\/](?:clipboard|display-mode|display-preference|mail-storage|permissions|use-min-spin|use-debounced-value|command-palette)\.tsx?|components[\\/]refresh-icon\.tsx)$/,
               includeDependenciesRecursively: false,
             },
             {
@@ -153,7 +154,8 @@ export default defineConfig({
             },
             {
               name: "dialogs",
-              test: /[\\/]src[\\/]components[\\/](?:confirm-dialog|ui[\\/]dialog)\.tsx$/,
+              // 账号管理与后台表单都已加载弹窗和忙碌图标，按钮标签无需单独请求。
+              test: /[\\/]src[\\/]components[\\/](?:action-label|confirm-dialog|ui[\\/]dialog)\.tsx$/,
               includeDependenciesRecursively: false,
             },
             // 入口引用所有懒加载分块的文件名。单独缓存首屏框架，页面改动时可复用。

@@ -7,7 +7,7 @@ import { ApiError, errorMessage } from "@/lib/ui-errors"
 import { useDebouncedValue } from "@/lib/use-debounced-value"
 import * as React from "react"
 import { useIsMutating, useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
-import { MoreHorizontal, Plus, RefreshCcw, Search } from "lucide-react"
+import { Ellipsis, Plus, RotateCcw, Search } from "lucide-react"
 import type {
   PermissionGroup,
   PermissionInfo,
@@ -15,6 +15,7 @@ import type {
   PermissionLimits,
   User,
 } from "@/lib/api-types"
+import { RefreshIcon } from "@/components/refresh-icon"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
@@ -199,6 +200,9 @@ export default function PermissionGroupsSection({
     setGroupPage(1)
   }, [debouncedQuery])
   const groupSlice = paginateSlice(filtered, groupPage)
+  if (groupPage !== groupSlice.page && !loading && !unavailable && !refreshing) {
+    setGroupPage(groupSlice.page)
+  }
   // 当前接口返回每个组的限额。仅旧数据缺失时整页共用一次兜底查询。
   const defaults = useQuery({
     queryKey: ["admin", "permission-limits", "defaults"],
@@ -212,20 +216,21 @@ export default function PermissionGroupsSection({
   return (
     <Card>
       <CardHeader>
-        <div className="flex flex-col gap-3 md:flex-row md:items-center md:justify-between">
+        <div className="flex flex-col gap-3 md:flex-row md:flex-wrap md:items-center md:justify-between">
           <div>
             <CardTitle>{uiText("权限组管理")}</CardTitle>
           </div>
-          <div className="flex items-center gap-2">
+          <div className="flex min-w-0 max-w-full flex-wrap items-center gap-2">
             <Button
               type="button"
               variant="outline"
               size="sm"
+              className="min-w-0 max-w-full"
               disabled={refreshing}
               onClick={onRefresh}
             >
-              <RefreshCcw className={refreshing ? "animate-spin" : undefined} />
-              {uiText(unavailable ? "重试" : "刷新")}
+              <RefreshIcon active={refreshing} icon={unavailable ? RotateCcw : undefined} />
+              <span className="truncate">{uiText(unavailable ? "重试" : "刷新")}</span>
             </Button>
             {canCreate && !!rawCatalog.length && (
               <PermissionGroupDialog
@@ -286,7 +291,7 @@ export default function PermissionGroupsSection({
                           disabled={busy || refreshing}
                           aria-label={uiText("更多操作")}
                         >
-                          <MoreHorizontal className="h-4 w-4" />
+                          <Ellipsis className="h-4 w-4" />
                         </Button>
                       </DropdownMenuTrigger>
                       <DropdownMenuContent align="end">
@@ -298,7 +303,7 @@ export default function PermissionGroupsSection({
                         </DropdownMenuItem>
                         <DropdownMenuSeparator />
                         <DropdownMenuItem
-                          className="text-destructive"
+                          variant="destructive"
                           disabled={!mayDelete(user, group)}
                           onSelect={() => setRemoving(group)}
                         >
@@ -393,9 +398,9 @@ function PermissionGroupDialog({
   const blocked = changed || disabled || waitingForDefaultLimits || mutation.isPending
   const trigger = group ? null : (
     <DialogTrigger asChild>
-      <Button size="sm" disabled={disabled}>
-        <Plus className="h-4 w-4" />
-        {uiText("权限组")}
+      <Button size="sm" className="min-w-0 max-w-full" disabled={disabled}>
+        <Plus aria-hidden="true" />
+        <span className="truncate">{uiText("权限组")}</span>
       </Button>
     </DialogTrigger>
   )
@@ -745,9 +750,9 @@ const PermissionBadges = React.memo(function PermissionBadges({
       {permissions.length > 10 && (
         <Button
           type="button"
-          variant="secondary"
+          variant="ghost"
           size="sm"
-          className="h-6 px-2"
+          className="px-2"
           aria-expanded={expanded}
           onClick={() => setExpanded((value) => !value)}
         >

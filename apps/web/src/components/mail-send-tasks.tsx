@@ -1,7 +1,7 @@
 import * as React from "react"
 import {
+  ArrowLeft,
   ChevronDown,
-  ChevronLeft,
   Clock3,
   History,
   MailOpen,
@@ -19,6 +19,7 @@ import {
   MailPageSelection,
   MailListScrollArea,
   MailPagination,
+  MailStateButton,
   MessageSkeleton,
   ReaderEmptyState,
 } from "@/components/mail-list-parts"
@@ -238,11 +239,11 @@ export function ScheduledSendView(props: {
                   <Button
                     variant="ghost"
                     size="icon"
-                    className="size-8 shrink-0"
+                    className="size-8"
                     onClick={onClose}
                     aria-label={uiText("返回列表")}
                   >
-                    <ChevronLeft className="h-4 w-4" />
+                    <ArrowLeft />
                   </Button>
                 )}
                 <h2 className="min-w-0 break-words text-xl font-semibold tracking-tight">
@@ -255,9 +256,8 @@ export function ScheduledSendView(props: {
                 </Button>
                 {props.canMutate && canCancelItem && (
                   <Button
-                    variant="outline"
+                    variant="destructive"
                     size="sm"
-                    className="border-destructive/30 text-destructive dark:[--destructive:346_78%_76%] hover:border-destructive/50 hover:bg-destructive/10 hover:text-destructive"
                     disabled={props.pendingIds.has(item.id)}
                     onClick={() => props.onCancel(item)}
                   >
@@ -302,7 +302,7 @@ export function ScheduledSendView(props: {
             </p>
           )}
           {item.status === "failed" && item.error && (
-            <div className="rounded-lg border border-destructive/25 bg-destructive/5 p-4 text-sm leading-relaxed text-destructive [overflow-wrap:anywhere] dark:[--destructive:346_78%_76%]">
+            <div className="rounded-lg border border-destructive/25 bg-destructive/5 p-4 text-sm leading-relaxed text-destructive [overflow-wrap:anywhere]">
               <div className="mb-1.5 font-medium">{uiText("失败原因")}</div>
               <div className="whitespace-pre-wrap break-words leading-relaxed">
                 {uiText(deliveryErrorMessage(item.error))}
@@ -393,8 +393,7 @@ function ScheduledStatusBadge({ status }: { status: ScheduledSend["status"] }) {
   const styles: Record<ScheduledSend["status"], string> = {
     pending: "border-border bg-muted/60 text-muted-foreground",
     sending: "border-warning-border bg-warning-soft text-warning-strong dark:text-warning",
-    failed:
-      "border-destructive/30 bg-destructive/10 text-destructive dark:[--destructive:346_78%_76%]",
+    failed: "border-destructive/30 bg-destructive/10 text-destructive",
     sent: "border-success-border bg-success-soft text-success-strong dark:text-success",
     canceled: "border-border bg-muted text-muted-foreground/80",
     cancelled: "border-border bg-muted text-muted-foreground/80",
@@ -582,11 +581,11 @@ export function SendQueueView({
                   <Button
                     variant="ghost"
                     size="icon"
-                    className="size-8 shrink-0"
+                    className="size-8"
                     onClick={onClose}
                     aria-label={uiText("返回列表")}
                   >
-                    <ChevronLeft className="h-4 w-4" />
+                    <ArrowLeft />
                   </Button>
                 )}
                 <h2 className="min-w-0 break-words text-xl font-semibold tracking-tight">
@@ -611,16 +610,18 @@ export function SendQueueView({
                     onClick={() => onRetry(item)}
                   >
                     <RotateCcw
-                      className={cn("h-4 w-4", pendingIds.has(item.id) && "animate-spin")}
+                      className={cn(
+                        "h-4 w-4",
+                        pendingIds.has(item.id) && "motion-safe:animate-spin"
+                      )}
                     />
                     {uiText("重试任务")}
                   </Button>
                 )}
                 {canMutate && canCancel && (
                   <Button
-                    variant="outline"
+                    variant="destructive"
                     size="sm"
-                    className="border-destructive/30 text-destructive dark:[--destructive:346_78%_76%] hover:border-destructive/50 hover:bg-destructive/10 hover:text-destructive"
                     disabled={clearing || pendingIds.has(item.id)}
                     onClick={() => onCancel(item)}
                   >
@@ -704,7 +705,7 @@ export function SendQueueView({
             </div>
           )}
           {failure && (
-            <div className="rounded-lg border border-destructive/25 bg-destructive/5 p-4 text-sm leading-relaxed text-destructive [overflow-wrap:anywhere] dark:[--destructive:346_78%_76%]">
+            <div className="rounded-lg border border-destructive/25 bg-destructive/5 p-4 text-sm leading-relaxed text-destructive [overflow-wrap:anywhere]">
               <div className="mb-1.5 font-medium">{uiText("失败原因")}</div>
               <div className="whitespace-pre-wrap break-words leading-relaxed">
                 {uiText(deliveryErrorMessage(failure))}
@@ -857,7 +858,8 @@ export function SendQueueView({
                 setFilterDialogOpen(false)
               }}
             >
-              {uiText("重置筛选")}
+              <X aria-hidden="true" />
+              <span className="truncate">{uiText("重置筛选")}</span>
             </Button>
             <Button type="button" onClick={() => setFilterDialogOpen(false)}>
               {uiText("完成")}
@@ -1048,7 +1050,7 @@ function MailboxStyleListView<T extends DeliveryTask>({
           )}
           {onBatchCancel && (
             <DropdownMenuItem
-              className="text-destructive dark:[--destructive:346_78%_76%]"
+              variant="destructive"
               disabled={
                 batchPending ||
                 !checkedRows.some((row) => canRunDeliveryTask(row.raw, cancelAction))
@@ -1070,18 +1072,17 @@ function MailboxStyleListView<T extends DeliveryTask>({
       <DropdownMenuTrigger asChild>
         <Button
           type="button"
-          variant="ghost"
+          variant="outline"
+          size={compactMode ? "sm" : "default"}
           aria-label={uiText(filterLabel)}
           title={uiText(filterLabel)}
           className={cn(
-            "relative inline-flex h-9 flex-none items-center gap-1.5 rounded-lg border px-2.5 text-xs font-normal transition-[border-color,background-color,color,box-shadow] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand/20",
-            filterActive
-              ? "border-brand/30 bg-brand-soft text-brand-strong"
-              : "border-input bg-card text-muted-foreground shadow-[var(--control-shadow)] hover:border-brand/30 hover:bg-accent/70 hover:text-foreground"
+            "max-w-full shrink-0 gap-1.5 px-2.5 text-xs text-icon-muted hover:text-icon-hover focus-visible:text-icon-hover data-[state=open]:bg-brand-soft data-[state=open]:text-icon-selected @min-[11rem]/search:max-w-1/2 @max-[18rem]/tools:aspect-square @max-[18rem]/tools:p-0",
+            filterActive && "border-brand/30 bg-brand-soft text-icon-selected"
           )}
         >
-          <SlidersHorizontal className="h-4 w-4" />
-          <span className="hidden @[18rem]/tools:inline">{uiText(filterLabel)}</span>
+          <SlidersHorizontal />
+          <span className="hidden truncate @[18rem]/tools:block">{uiText(filterLabel)}</span>
         </Button>
       </DropdownMenuTrigger>
       <DropdownMenuContent align="end">
@@ -1124,7 +1125,7 @@ function MailboxStyleListView<T extends DeliveryTask>({
         <Button
           variant="ghost"
           size="icon"
-          className="size-8 flex-none text-muted-foreground hover:bg-brand-soft hover:text-brand-strong"
+          className="size-8"
           onClick={onClearFilters}
           title={uiText("重置筛选")}
           aria-label={uiText("重置筛选")}
@@ -1135,9 +1136,9 @@ function MailboxStyleListView<T extends DeliveryTask>({
       {onClearAll && !loadError && (
         <Button
           type="button"
-          variant="ghost"
+          variant="destructive"
           size="icon"
-          className="size-8 flex-none text-destructive dark:[--destructive:346_78%_76%] hover:bg-destructive/10 hover:text-destructive"
+          className="size-8"
           onClick={onClearAll.onClear}
           disabled={onClearAll.disabled || pending}
           title={onClearAll.label}
@@ -1181,15 +1182,9 @@ function MailboxStyleListView<T extends DeliveryTask>({
           icon={<MailOpen className="h-6 w-6" />}
           action={
             onClearFilters && filterActive ? (
-              <Button
-                type="button"
-                variant="link"
-                size="sm"
-                className="text-muted-foreground"
-                onClick={onClearFilters}
-              >
+              <MailStateButton type="button" icon={X} onClick={onClearFilters}>
                 {uiText("重置筛选")}
-              </Button>
+              </MailStateButton>
             ) : undefined
           }
         />
@@ -1295,8 +1290,7 @@ function SendQueueStatusBadge({
     queued: "border-border bg-muted/60 text-muted-foreground",
     sending: "border-warning-border bg-warning-soft text-warning-strong dark:text-warning",
     delivered: "border-success-border bg-success-soft text-success-strong dark:text-success",
-    failed:
-      "border-destructive/30 bg-destructive/10 text-destructive dark:[--destructive:346_78%_76%]",
+    failed: "border-destructive/30 bg-destructive/10 text-destructive",
     canceled: "border-border bg-muted text-muted-foreground/80",
     warning: "border-warning-border bg-warning-soft text-warning-strong dark:text-warning",
   }
@@ -1323,12 +1317,10 @@ function TaskLoadError({
 }) {
   return (
     <div role="alert" className="space-y-3 p-6 text-center text-sm">
-      <p className="text-destructive [overflow-wrap:anywhere] dark:[--destructive:346_78%_76%]">
-        {uiText(message)}
-      </p>
-      <Button type="button" variant="outline" size="sm" onClick={onRetry} disabled={retrying}>
+      <p className="text-destructive [overflow-wrap:anywhere]">{uiText(message)}</p>
+      <MailStateButton type="button" icon={RotateCcw} onClick={onRetry} disabled={retrying}>
         {uiText(retrying ? "正在重试…" : "重试")}
-      </Button>
+      </MailStateButton>
     </div>
   )
 }
@@ -1395,7 +1387,7 @@ export function SendQueueAuditDialog({
                       <span>{uiText("尝试次数：{0}", [event.attemptCount])}</span>
                     )}
                     {event.error && (
-                      <span className="w-full rounded bg-destructive/[0.08] px-2 py-1.5 leading-relaxed text-destructive [overflow-wrap:anywhere] dark:[--destructive:346_78%_76%]">
+                      <span className="w-full rounded bg-destructive/[0.08] px-2 py-1.5 leading-relaxed text-destructive [overflow-wrap:anywhere]">
                         {uiText(deliveryErrorMessage(event.error))}
                       </span>
                     )}

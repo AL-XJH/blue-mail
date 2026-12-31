@@ -11,7 +11,6 @@ import (
 	"io"
 	"net"
 	"net/http"
-	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -186,13 +185,18 @@ func translateAISystemPrompt(prompt, target string) string {
 	return system + "\n目标语言：" + translateTargetName(target)
 }
 
+var errTranslateAIBudget = errors.New("ai translate: batch time budget exhausted")
+
 // 同一封邮件内相同的原文只发一次请求，按原下标写回所有重复节点。
+// 仅在 AI 阶段到期时返回部分结果，空字符串表示该节点尚未完成。
 func (cfg *Config) aiTranslateTexts(ctx context.Context, texts []string, target string) ([]string, error) {
 	positions := make(map[string][]int)
 	jobs := make(chan string, len(texts))
+	out := make([]string, len(texts))
 	for i, text := range texts {
 		text = strings.TrimSpace(text)
 		if text == "" {
+			out[i] = texts[i]
 			continue
 		}
 		if _, seen := positions[text]; !seen {
@@ -202,7 +206,13 @@ func (cfg *Config) aiTranslateTexts(ctx context.Context, texts []string, target 
 	}
 	close(jobs)
 
-	out := slices.Clone(texts)
+	// 多轮请求可能各自按时完成却耗尽整封邮件的时限。留出剩余时间的
+	// 六分之一给内置引擎（默认 60 秒中留 10 秒），不缩短单轮请求。
+	if deadline, ok := ctx.Deadline(); ok && len(positions) > translateAIConcurrency {
+		var stop context.CancelFunc
+		ctx, stop = context.WithDeadlineCause(ctx, deadline.Add(-time.Until(deadline)/6), errTranslateAIBudget)
+		defer stop()
+	}
 	ctx, cancel := context.WithCancelCause(ctx)
 	defer cancel(nil)
 	var wg sync.WaitGroup
@@ -224,10 +234,11 @@ func (cfg *Config) aiTranslateTexts(ctx context.Context, texts []string, target 
 		})
 	}
 	wg.Wait()
-	if err := context.Cause(ctx); err != nil {
+	err := context.Cause(ctx)
+	if err != nil && err != errTranslateAIBudget {
 		return nil, err
 	}
-	return out, nil
+	return out, err
 }
 
 func aiTranslateSegment(ctx context.Context, cfg *Config, text, target string) (string, error) {
@@ -278,53 +289,21 @@ func aiTranslateSegment(ctx context.Context, cfg *Config, text, target string) (
 	return content, err
 }
 
-// 按 data: 增量读取 SSE。部分兼容端点忽略 stream，直接返回一个 JSON 对象。
+// 按 SSE 事件解码。部分兼容端点忽略 stream，直接返回一个 JSON 对象。
 func parseTranslateAIChatContent(body io.Reader) (string, error) {
 	reader := bufio.NewReader(body)
 	var text strings.Builder
 	var streaming, complete bool
-	for {
-		line, err := reader.ReadBytes('\n')
-		if err != nil && err != io.EOF {
-			return "", err
-		}
-		if len(line) == 0 {
-			break
-		}
-		line = bytes.TrimSpace(line)
-		payload, stream := bytes.CutPrefix(line, []byte("data:"))
-		if stream {
-			streaming = true
-			payload = bytes.TrimSpace(payload)
-			if bytes.Equal(payload, []byte("[DONE]")) {
-				complete = true
-				break
-			}
-			if len(payload) == 0 {
-				continue
-			}
-		} else if bytes.HasPrefix(line, []byte("{")) {
-			if streaming {
-				return "", errors.New("ai translate: mixed response formats")
-			}
-			rest, err := io.ReadAll(reader)
-			if err != nil {
-				return "", err
-			}
-			payload = append(line, rest...)
-		} else {
-			continue
-		}
-
+	consume := func(payload []byte) error {
 		var chunk translateAIChatResponse
 		if err := json.Unmarshal(payload, &chunk); err != nil {
-			return "", fmt.Errorf("ai translate: invalid response: %w", err)
+			return fmt.Errorf("ai translate: invalid response: %w", err)
 		}
 		if chunk.Error != nil {
-			return "", errors.New("ai translate: upstream returned an error")
+			return errors.New("ai translate: upstream returned an error")
 		}
 		if len(chunk.Choices) == 0 {
-			continue
+			return nil
 		}
 		choice := chunk.Choices[0]
 		// A clean TCP EOF can still be a truncated translation. Compatible
@@ -334,13 +313,70 @@ func parseTranslateAIChatContent(body io.Reader) (string, error) {
 			complete = true
 		case "":
 		default:
-			return "", errors.New("ai translate: incomplete translation")
+			return errors.New("ai translate: incomplete translation")
 		}
-		if !stream {
+		if streaming {
+			text.WriteString(choice.Delta.Content)
+		} else {
 			text.WriteString(choice.Message.Content)
+		}
+		return nil
+	}
+
+	var event []byte
+	for first := true; ; first = false {
+		line, err := reader.ReadBytes('\n')
+		if err != nil && err != io.EOF {
+			return "", err
+		}
+		if first {
+			line = bytes.TrimPrefix(line, []byte("\ufeff"))
+		}
+		line = bytes.TrimSpace(line)
+		if bytes.HasPrefix(line, []byte("{")) {
+			if streaming {
+				return "", errors.New("ai translate: mixed response formats")
+			}
+			rest, err := io.ReadAll(reader)
+			if err != nil {
+				return "", err
+			}
+			if err := consume(append(line, rest...)); err != nil {
+				return "", err
+			}
 			break
 		}
-		text.WriteString(choice.Delta.Content)
+
+		data, ok := bytes.CutPrefix(line, []byte("data:"))
+		if ok {
+			streaming = true
+			data = bytes.TrimSpace(data)
+			if len(data) == 0 {
+				continue
+			}
+		} else if len(line) != 0 {
+			continue // 心跳注释及其他 SSE 字段不分隔事件。
+		}
+		done := bytes.Equal(data, []byte("[DONE]"))
+		// 兼容省略事件间空行、直接连续发送 JSON 对象的端点。
+		adjacent := bytes.HasSuffix(event, []byte("}")) && bytes.HasPrefix(data, []byte("{"))
+		if len(event) > 0 && ok && !done && !adjacent {
+			event = append(append(event, '\n'), data...)
+			continue
+		}
+		if len(event) > 0 {
+			if err := consume(event); err != nil {
+				return "", err
+			}
+		}
+		if done {
+			complete = true
+			break
+		}
+		if len(line) == 0 && err == io.EOF {
+			break
+		}
+		event = data
 	}
 	if streaming && !complete {
 		return "", errors.New("ai translate: interrupted stream")

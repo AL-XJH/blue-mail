@@ -31,7 +31,7 @@ const menuClass =
 const itemClass =
   "h-8 w-full justify-start gap-2.5 rounded-md px-2.5 py-1.5 text-left text-sm font-normal hover:bg-brand-soft hover:text-brand-strong focus-visible:bg-brand-soft focus-visible:text-brand-strong focus-visible:ring-1 focus-visible:ring-brand/60 focus-visible:ring-inset focus-visible:ring-offset-0 pointer-coarse:h-10"
 const destructiveItemClass =
-  "text-destructive dark:[--destructive:346_78%_76%] hover:bg-destructive/10 hover:text-destructive focus-visible:bg-destructive/10 focus-visible:text-destructive focus-visible:ring-destructive/60"
+  "text-destructive hover:bg-destructive/10 hover:text-destructive focus-visible:bg-destructive/10 focus-visible:text-destructive focus-visible:ring-destructive/60"
 
 export type MessageContextMenuState = { message: MailMessage; x: number; y: number }
 export type SidebarContextMenuState = { item: MailMenuItem | null; x: number; y: number }
@@ -552,7 +552,7 @@ export function MessageContextMenu({
           <div role="separator" className="mx-1 my-1 h-px bg-border/80" />
           {item(
             message.isRead ? uiText("标为未读") : uiText("标为已读"),
-            <MailCheck className="h-4 w-4" />,
+            message.isRead ? <Mail /> : <MailCheck />,
             "read"
           )}
           {item(

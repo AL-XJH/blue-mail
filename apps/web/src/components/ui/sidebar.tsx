@@ -396,7 +396,8 @@ const SidebarRail = React.forwardRef<HTMLButtonElement, React.ComponentProps<"bu
     const { toggleSidebar } = useSidebar()
 
     return (
-      <button
+      <Button
+        variant="ghost"
         ref={ref}
         type="button"
         data-sidebar="rail"
@@ -405,7 +406,7 @@ const SidebarRail = React.forwardRef<HTMLButtonElement, React.ComponentProps<"bu
         onClick={toggleSidebar}
         title={uiText("切换侧栏")}
         className={cn(
-          "absolute inset-y-0 z-20 hidden w-4 -translate-x-1/2 transition-all after:absolute after:inset-y-0 after:left-1/2 after:w-[2px] hover:after:bg-sidebar-border group-data-[side=left]:-right-4 group-data-[side=right]:left-0 sm:flex",
+          "absolute inset-y-0 z-20 hidden h-full w-4 -translate-x-1/2 border-0 p-0 hover:bg-transparent active:bg-transparent after:absolute after:inset-y-0 after:left-1/2 after:w-[2px] hover:after:bg-sidebar-border group-data-[side=left]:-right-4 group-data-[side=right]:left-0 sm:flex",
           "[[data-side=left]_&]:cursor-w-resize [[data-side=right]_&]:cursor-e-resize",
           "[[data-side=left][data-state=collapsed]_&]:cursor-e-resize [[data-side=right][data-state=collapsed]_&]:cursor-w-resize",
           "group-data-[collapsible=offcanvas]:translate-x-0 group-data-[collapsible=offcanvas]:after:left-full group-data-[collapsible=offcanvas]:hover:bg-sidebar",
@@ -478,7 +479,7 @@ const SidebarContent = React.forwardRef<HTMLDivElement, React.ComponentProps<"di
         ref={ref}
         data-sidebar="content"
         className={cn(
-          "flex min-h-0 flex-1 flex-col overflow-x-hidden overflow-y-auto px-1 py-2 group-data-[collapsible=icon]:px-0 group-data-[collapsible=icon]:[scrollbar-gutter:stable_both-edges]",
+          "flex min-h-0 flex-1 flex-col overflow-x-hidden overflow-y-auto px-1 py-2 [scrollbar-gutter:stable] group-data-[collapsible=icon]:gap-1 group-data-[collapsible=icon]:px-0 group-data-[collapsible=icon]:[scrollbar-gutter:stable_both-edges]",
           className
         )}
         {...props}
@@ -494,7 +495,10 @@ const SidebarGroup = React.forwardRef<HTMLDivElement, React.ComponentProps<"div"
       <div
         ref={ref}
         data-sidebar="group"
-        className={cn("relative flex w-full min-w-0 shrink-0 flex-col", className)}
+        className={cn(
+          "relative flex w-full min-w-0 shrink-0 flex-col group-data-[collapsible=icon]:not-has-[li,.skeleton-shimmer]:hidden",
+          className
+        )}
         {...props}
       />
     )

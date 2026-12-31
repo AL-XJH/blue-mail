@@ -43,8 +43,8 @@ export const PaginationBar = React.memo(function PaginationBar({
             <Button
               type="button"
               variant="outline"
-              size="sm"
-              className="w-8 px-0"
+              size="icon"
+              className="size-8"
               aria-label={uiText("第一页")}
               title={uiText("第一页")}
               disabled={page <= 1}
@@ -75,8 +75,8 @@ export const PaginationBar = React.memo(function PaginationBar({
             <Button
               type="button"
               variant="outline"
-              size="sm"
-              className="w-8 px-0"
+              size="icon"
+              className="size-8"
               aria-label={uiText("最后一页")}
               title={uiText("最后一页")}
               disabled={page >= totalPages}
@@ -113,7 +113,7 @@ export const PaginationBar = React.memo(function PaginationBar({
               />
               <Button
                 type="button"
-                variant="secondary"
+                variant="outline"
                 size="sm"
                 className="shrink-0"
                 disabled={!valid || target === page}

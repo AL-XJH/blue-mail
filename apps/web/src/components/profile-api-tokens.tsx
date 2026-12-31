@@ -28,7 +28,12 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog"
 import { ConfirmDialog } from "@/components/confirm-dialog"
-import { type PendingConfirm, Field, EmptyState } from "@/components/profile-fields"
+import {
+  type PendingConfirm,
+  Field,
+  EmptyState,
+  ProfilePageControls,
+} from "@/components/profile-fields"
 import { formatDateTime } from "@/lib/profile-helpers"
 
 function dateInputValue(date: Date) {
@@ -288,7 +293,7 @@ export default function ApiTokensSection({
   const conflictAlert = dialogError && !pending && (
     <p
       role="alert"
-      className="rounded-lg border border-destructive/25 bg-destructive/5 p-3 text-sm text-destructive dark:text-rose-300"
+      className="rounded-lg border border-destructive/25 bg-destructive/5 p-3 text-sm text-destructive"
     >
       {uiText(dialogError)}
     </p>
@@ -478,7 +483,7 @@ export default function ApiTokensSection({
           {failed && (
             <div
               role="alert"
-              className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-destructive/25 bg-destructive/5 p-3 text-sm text-destructive dark:text-rose-300"
+              className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-destructive/25 bg-destructive/5 p-3 text-sm text-destructive"
             >
               {uiText(
                 items.length ? "刷新失败，当前显示上次加载的数据。" : "Token 列表加载失败，请重试。"
@@ -509,7 +514,7 @@ export default function ApiTokensSection({
                 }}
               />
               <NativeSelect
-                className="flex-1 @min-[26rem]:flex-none @min-[26rem]:w-auto"
+                className="max-w-full flex-1 basis-32 @min-[26rem]:flex-none @min-[26rem]:w-auto"
                 aria-label={uiText("Token 状态")}
                 value={status}
                 onChange={(event) => {
@@ -527,8 +532,7 @@ export default function ApiTokensSection({
               {filtering && (
                 <Button
                   type="button"
-                  size="sm"
-                  variant="ghost"
+                  variant="outline"
                   onClick={() => {
                     setQuery("")
                     setStatus("all")
@@ -544,31 +548,8 @@ export default function ApiTokensSection({
             <EmptyState text={uiText("没有匹配的 Token")} />
           )}
           {pages > 1 && (
-            <nav
-              aria-label={uiText("Token 分页")}
-              className="flex items-center justify-between gap-2"
-            >
-              <Button
-                type="button"
-                variant="outline"
-                size="sm"
-                disabled={currentPage === 1}
-                onClick={() => setPage(currentPage - 1)}
-              >
-                {uiText("上一页")}
-              </Button>
-              <span role="status" className="text-xs tabular-nums text-muted-foreground">
-                {uiText("第 {0}/{1} 页", [currentPage, pages])}
-              </span>
-              <Button
-                type="button"
-                variant="outline"
-                size="sm"
-                disabled={currentPage === pages}
-                onClick={() => setPage(currentPage + 1)}
-              >
-                {uiText("下一页")}
-              </Button>
+            <nav aria-label={uiText("Token 分页")} className="@container">
+              <ProfilePageControls page={currentPage} pages={pages} onPageChange={setPage} />
             </nav>
           )}
           {visibleRows
@@ -847,9 +828,8 @@ const TokenRow = React.memo(function TokenRow({
         )}
         <Button
           type="button"
-          variant="outline"
+          variant="destructive"
           size="sm"
-          className="border-destructive/30 text-destructive hover:border-destructive/50 hover:bg-destructive/10 hover:text-destructive dark:text-rose-300 dark:hover:text-rose-200"
           disabled={pending}
           onClick={() => onRevoke(item)}
         >

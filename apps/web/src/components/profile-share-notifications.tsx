@@ -1,8 +1,10 @@
 import { useState } from "react"
 import { useIsMutating, useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
-import { Bell } from "lucide-react"
+import { Bell, MailCheck } from "lucide-react"
+import { ActionLabel } from "@/components/action-label"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
+import { ProfileRetryAlert } from "@/components/profile-fields"
 import { toast } from "@/hooks/use-toast"
 import { api } from "@/lib/api"
 import {
@@ -96,11 +98,11 @@ function ShareNotificationList({ generation }: { generation: number }) {
             type="button"
             size="sm"
             variant="outline"
-            className="ml-auto"
+            className="ml-auto max-w-full"
             disabled={busy}
             onClick={() => markRead(visible.map((item) => item.id))}
           >
-            {uiText("本页标为已读")}
+            <ActionLabel icon={MailCheck}>{uiText("本页标为已读")}</ActionLabel>
           </Button>
         )}
       </div>
@@ -110,18 +112,13 @@ function ShareNotificationList({ generation }: { generation: number }) {
         </div>
       )}
       {notices.isError && (
-        <div role="alert" className="flex items-center gap-2 text-sm text-destructive">
+        <ProfileRetryAlert
+          className="justify-start text-destructive"
+          disabled={busy}
+          onRetry={() => void notices.refetch()}
+        >
           {uiText("共享通知加载失败")}
-          <Button
-            type="button"
-            size="sm"
-            variant="outline"
-            disabled={busy}
-            onClick={() => void notices.refetch()}
-          >
-            {uiText("重试")}
-          </Button>
-        </div>
+        </ProfileRetryAlert>
       )}
       {notices.isSuccess && !visible.length && (
         <p className="text-sm text-muted-foreground">{uiText("本页已无未读通知")}</p>
@@ -133,21 +130,23 @@ function ShareNotificationList({ generation }: { generation: number }) {
             type="button"
             variant="ghost"
             disabled={busy}
-            className="h-auto w-full flex-col items-start justify-between gap-1 whitespace-normal px-3 py-2 text-left font-normal sm:flex-row sm:gap-4"
+            className="h-auto w-full flex-wrap items-start justify-between gap-x-4 gap-y-1 whitespace-normal px-3 py-2 text-left font-normal"
             onClick={() => markRead([item.id])}
           >
-            <span className="min-w-0 max-w-full [overflow-wrap:anywhere]">
+            <span className="min-w-0 grow basis-52 wrap-anywhere">
               <span className="block text-sm font-medium">{item.title}</span>
               <span className="block text-xs text-muted-foreground">{item.body}</span>
             </span>
-            <span className="shrink-0 text-xs text-muted-foreground">
+            <span className="min-w-0 wrap-anywhere text-xs text-muted-foreground">
               {formatDateTimeFull(item.createdAt, getInitialLanguage())}
-              <span className="block text-brand-strong sm:text-right">{uiText("标为已读")}</span>
+              <span className="flex items-center gap-1.5 text-brand-strong sm:justify-end">
+                <ActionLabel icon={MailCheck}>{uiText("标为已读")}</ActionLabel>
+              </span>
             </span>
           </Button>
         ))}
       {(cursor || page > 0 || hasNext) && (
-        <div className="flex flex-wrap items-center justify-end gap-2">
+        <div className="flex flex-wrap items-center justify-end gap-2 [&>button]:max-w-full">
           <Button
             type="button"
             size="sm"
@@ -155,7 +154,7 @@ function ShareNotificationList({ generation }: { generation: number }) {
             disabled={writing || (!cursor && !page)}
             onClick={() => (cursor ? setCursors(cursors.slice(0, -1)) : setLegacyPage(page - 1))}
           >
-            {uiText("上一页通知")}
+            <span className="truncate">{uiText("上一页通知")}</span>
           </Button>
           <Button
             type="button"
@@ -166,7 +165,7 @@ function ShareNotificationList({ generation }: { generation: number }) {
               legacy ? setLegacyPage(page + 1) : next && setCursors([...cursors, next])
             }
           >
-            {uiText("下一页通知")}
+            <span className="truncate">{uiText("下一页通知")}</span>
           </Button>
         </div>
       )}

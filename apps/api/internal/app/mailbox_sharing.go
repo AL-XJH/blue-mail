@@ -776,6 +776,7 @@ func (a *App) handleMailboxShareAudit(w http.ResponseWriter, r *http.Request) {
 		var item MailboxShareAuditEvent
 		var eventID, kind, details, created sql.NullString
 		if err := rows.Scan(&item.ShareID, &eventID, &item.ActorEmail, &kind, &details, &created); err != nil {
+			rows.Close()
 			fail()
 			return
 		}
@@ -788,7 +789,7 @@ func (a *App) handleMailboxShareAudit(w http.ResponseWriter, r *http.Request) {
 		_ = json.Unmarshal([]byte(details.String), &item.Details)
 		items = append(items, item)
 	}
-	if rows.Err() != nil {
+	if err := errors.Join(rows.Err(), rows.Close()); err != nil {
 		fail()
 		return
 	}
@@ -878,6 +879,7 @@ func (a *App) handleListNotifications(w http.ResponseWriter, r *http.Request) {
 		var item UserNotification
 		var id, kind, title, body, data, created, readAt sql.NullString
 		if err := rows.Scan(&unreadCount, &id, &kind, &title, &body, &data, &readAt, &created); err != nil {
+			rows.Close()
 			respondError(w, http.StatusInternalServerError, "failed to scan notifications")
 			return
 		}
@@ -895,7 +897,7 @@ func (a *App) handleListNotifications(w http.ResponseWriter, r *http.Request) {
 		}
 		items = append(items, item)
 	}
-	if err := rows.Err(); err != nil {
+	if err := errors.Join(rows.Err(), rows.Close()); err != nil {
 		respondError(w, http.StatusInternalServerError, "failed to scan notifications")
 		return
 	}

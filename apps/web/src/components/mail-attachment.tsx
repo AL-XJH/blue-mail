@@ -42,10 +42,10 @@ function AttachmentDownloadButton({
   icon?: boolean
 }) {
   return (
-    <Button variant="outline" size="sm" className="gap-1.5 px-2.5" asChild>
+    <Button variant="outline" size="sm" className="max-w-full" asChild>
       <a href={href} download={filename}>
-        {icon && <Download className="h-4 w-4" />}
-        {label}
+        {icon && <Download />}
+        <span className="truncate">{label}</span>
       </a>
     </Button>
   )
@@ -139,14 +139,14 @@ function MessageAttachmentList({
     <div className="@container flex min-w-0 flex-col gap-2">
       {canFilter && total > 0 && (
         <div className="flex flex-wrap items-center gap-x-2 gap-y-1.5">
-          <div className="relative min-w-0 flex-1 basis-64">
+          <div className="relative min-w-0 flex-1 basis-full @md:basis-64">
             <Search
               aria-hidden="true"
-              className="pointer-events-none absolute top-1/2 left-2.5 size-4 -translate-y-1/2 text-muted-foreground"
+              className="pointer-events-none absolute top-1/2 left-2.5 size-4 -translate-y-1/2 text-icon-muted"
             />
             <Input
               ref={inputRef}
-              className="h-9 bg-card pl-8 shadow-none placeholder:text-sm"
+              className="bg-card pl-8 shadow-none placeholder:text-sm"
               role="searchbox"
               aria-label={uiText("按文件名筛选附件")}
               placeholder={uiText("筛选附件，多个关键词用空格分隔")}
@@ -173,19 +173,18 @@ function MessageAttachmentList({
           {query && (
             <Button
               type="button"
-              variant="ghost"
-              size="sm"
+              variant="outline"
               aria-label={uiText("清除附件筛选")}
-              className="ml-auto h-7 px-2 text-brand-strong"
+              className="ml-auto max-w-full"
               onClick={clearQuery}
             >
-              {uiText("清除")}
+              <span className="truncate">{uiText("清除")}</span>
             </Button>
           )}
         </div>
       )}
       {invalidCount > 0 && (
-        <p className="flex items-center gap-2 rounded-lg border border-destructive/20 bg-destructive/5 px-3 py-2 text-sm text-destructive dark:text-rose-300">
+        <p className="flex items-center gap-2 rounded-lg border border-destructive/20 bg-destructive/5 px-3 py-2 text-sm text-destructive">
           <CircleAlert aria-hidden="true" className="size-4 shrink-0" />
           {uiText("{0} 个附件信息异常，无法加载。", [invalidCount])}
         </p>
@@ -232,14 +231,14 @@ export function ComposeAttachmentName({ file }: { file: File }) {
         type="button"
         size="sm"
         variant="link"
-        className="h-8 min-w-0 shrink gap-1.5 px-0 text-xs font-medium text-brand-strong"
+        className="min-w-0 shrink px-0"
         aria-haspopup="dialog"
         aria-label={uiText("预览附件 {0}", [file.name])}
         aria-expanded={open}
         aria-controls={open ? dialogId : undefined}
         onClick={() => setSelected(file)}
       >
-        <Eye className="size-3.5" />
+        <Eye />
         {name}
       </Button>
       {open && (
@@ -318,7 +317,7 @@ export const MailAttachment = React.memo(function MailAttachment({
           </div>
         </div>
         {allowed && (
-          <div className="flex w-full shrink-0 gap-2 @md:w-auto [&>*]:flex-1 @md:[&>*]:flex-none">
+          <div className="flex w-full max-w-full flex-wrap gap-2 @md:w-auto @max-md:[&>*]:flex-[1_1_7rem]">
             {previewable && !tooLarge && (
               <Button
                 ref={trigger}
@@ -326,13 +325,13 @@ export const MailAttachment = React.memo(function MailAttachment({
                 variant="outline"
                 size="sm"
                 aria-haspopup="dialog"
-                className="gap-1.5 border-brand/20 bg-brand-soft px-2.5 text-brand-strong hover:bg-brand-soft hover:text-brand-strong"
+                className="max-w-full"
                 aria-expanded={!!open}
                 aria-controls={open ? dialogId : undefined}
                 onClick={() => setOpen(true)}
               >
-                <Eye className="h-4 w-4" />
-                {t("预览")}
+                <Eye />
+                <span className="truncate">{t("预览")}</span>
               </Button>
             )}
             <AttachmentDownloadButton href={href} filename={filename} label={t("下载")} icon />
@@ -496,7 +495,7 @@ function AttachmentPreview({
       data-blue-mail-i18n-ignore
       aria-describedby={undefined}
       closeLabel={t("关闭")}
-      className="flex h-[85dvh] w-[95vw] max-w-5xl flex-col gap-3 rounded-2xl bg-card p-3 text-card-foreground sm:p-5 motion-reduce:animate-none [&>div.absolute>button]:grid [&>div.absolute>button]:size-8 [&>div.absolute>button]:place-items-center"
+      className="flex h-[85dvh] w-[95vw] max-w-5xl flex-col gap-3 rounded-2xl bg-card p-3 text-card-foreground sm:p-5 motion-reduce:animate-none"
       onKeyDown={(event) => {
         const input = searchRef.current
         if (
@@ -547,7 +546,7 @@ function AttachmentPreview({
           >
             <span
               aria-hidden="true"
-              className="grid size-11 place-items-center rounded-xl border border-destructive/25 bg-destructive/10 text-destructive dark:text-rose-300"
+              className="grid size-11 place-items-center rounded-xl border border-destructive/25 bg-destructive/10 text-destructive"
             >
               <CircleAlert className="size-5" />
             </span>

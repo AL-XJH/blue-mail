@@ -10,7 +10,12 @@ import { NativeSelect } from "@/components/ui/native-select"
 import { Input } from "@/components/ui/input"
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
 import { ConfirmDialog } from "@/components/confirm-dialog"
-import { EmptyState } from "@/components/profile-fields"
+import {
+  EmptyState,
+  ProfilePageControls,
+  ProfileRetryAlert,
+  ProfileClearFiltersButton,
+} from "@/components/profile-fields"
 
 type ListStatus = {
   isPending: boolean
@@ -240,21 +245,14 @@ function SenderRulesList({
           </div>
         )}
         {status.isError && (
-          <div
-            role="alert"
-            className="flex items-center justify-between gap-2 text-sm text-destructive"
+          <ProfileRetryAlert
+            className="text-destructive"
+            retryLabel={uiText(status.isFetching ? "重试中…" : "重试")}
+            disabled={status.isFetching}
+            onRetry={() => void status.refetch()}
           >
             {uiText(items.length ? "{0}刷新失败，当前显示上次结果" : "{0}加载失败", [title])}
-            <Button
-              type="button"
-              size="sm"
-              variant="outline"
-              disabled={status.isFetching}
-              onClick={() => void status.refetch()}
-            >
-              {uiText(status.isFetching ? "重试中…" : "重试")}
-            </Button>
-          </div>
+          </ProfileRetryAlert>
         )}
         {(items.length > 0 || query || scope !== "all") && (
           <>
@@ -275,8 +273,9 @@ function SenderRulesList({
                 }
               }}
             />
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center gap-2">
               <NativeSelect
+                className="flex-1 basis-32"
                 aria-label={uiText("筛选{0}适用范围", [title])}
                 value={scope}
                 onChange={(event) => {
@@ -292,10 +291,8 @@ function SenderRulesList({
                   </option>
                 ))}
               </NativeSelect>
-              <Button
-                type="button"
-                size="sm"
-                variant="outline"
+              <ProfileClearFiltersButton
+                size="default"
                 disabled={!query && scope === "all"}
                 onClick={() => {
                   setQuery("")
@@ -304,7 +301,7 @@ function SenderRulesList({
                 }}
               >
                 {uiText("重置筛选")}
-              </Button>
+              </ProfileClearFiltersButton>
             </div>
             <div role="status" className="text-xs tabular-nums text-muted-foreground">
               {uiText("{0}匹配 {1} 条，共 {2} 条", [title, filtered.length, items.length])}
@@ -312,28 +309,8 @@ function SenderRulesList({
           </>
         )}
         {pages > 1 && (
-          <nav aria-label={uiText(title)} className="flex items-center justify-between gap-2 pb-2">
-            <Button
-              type="button"
-              size="sm"
-              variant="outline"
-              disabled={currentPage === 1}
-              onClick={() => setPage(currentPage - 1)}
-            >
-              {uiText("上一页")}
-            </Button>
-            <span role="status" className="text-xs tabular-nums text-muted-foreground">
-              {uiText("第 {0}/{1} 页", [currentPage, pages])}
-            </span>
-            <Button
-              type="button"
-              size="sm"
-              variant="outline"
-              disabled={currentPage === pages}
-              onClick={() => setPage(currentPage + 1)}
-            >
-              {uiText("下一页")}
-            </Button>
+          <nav aria-label={uiText(title)} className="@container pb-2">
+            <ProfilePageControls page={currentPage} pages={pages} onPageChange={setPage} />
           </nav>
         )}
         {filtered.length === 0 ? (
@@ -357,9 +334,9 @@ function SenderRulesList({
                 </div>
                 <Button
                   type="button"
-                  variant="ghost"
+                  variant="destructive"
                   size="icon"
-                  className="size-8 text-destructive"
+                  className="size-8"
                   aria-label={uiText("{0}：{1}（{2}）", [
                     removeLabel,
                     item.email,

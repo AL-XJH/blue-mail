@@ -1,9 +1,10 @@
 import * as React from "react"
-import { CircleAlert, MailCheck, MailX, RefreshCcw, Trash2 } from "lucide-react"
+import { CircleAlert, MailCheck, MailX, Trash2 } from "lucide-react"
 import { ConfirmDialog } from "@/components/confirm-dialog"
 import { MailStatistics } from "@/components/mail-statistics"
 import { EmptyState } from "@/components/profile-fields"
 import { StatsSummary } from "@/components/profile-stats-summary"
+import { RefreshIcon } from "@/components/refresh-icon"
 import { Button } from "@/components/ui/button"
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
 import { DirectorySelect } from "@/components/ui/directory-select"
@@ -70,7 +71,7 @@ export default function StatsSection({
   }
   return (
     <div className="@container space-y-4" data-blue-mail-i18n-ignore>
-      <div className="flex items-center gap-2">
+      <div className="flex flex-wrap items-center gap-2">
         <DirectorySelect
           value={mailbox?.id || ""}
           onValueChange={onMailboxChange}
@@ -78,17 +79,17 @@ export default function StatsSection({
           itemLabel={(item) => item.address}
           placeholder={uiText("未选择邮箱")}
           disabled={mailboxes.length === 0}
-          triggerClassName="min-w-0 flex-1 gap-2 @lg:max-w-md [&>span]:truncate [&>svg]:shrink-0"
+          triggerClassName="min-w-0 grow basis-32 gap-2 @lg:max-w-md [&>span]:truncate [&>svg]:shrink-0"
           aria-label={uiText("选择邮箱")}
         />
         <Button
           variant="outline"
-          className="ml-auto shrink-0"
+          className="ml-auto min-w-0 max-w-full"
           onClick={() => void refresh()}
           disabled={refreshing || !canRefresh}
         >
-          <RefreshCcw className={cn("h-4 w-4", refreshing && "motion-safe:animate-spin")} />
-          {refreshing ? uiText("刷新中...") : uiText("刷新")}
+          <RefreshIcon active={refreshing} />
+          <span className="truncate">{refreshing ? uiText("刷新中...") : uiText("刷新")}</span>
         </Button>
       </div>
       {(directoryFailure || statsFailure) && (

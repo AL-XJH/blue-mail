@@ -1,5 +1,7 @@
 import { adminApi } from "@/lib/admin-api"
 import * as React from "react"
+import { RefreshCcw, RotateCcw, Save } from "lucide-react"
+import { ActionLabel } from "@/components/action-label"
 import { Button } from "@/components/ui/button"
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
 import { uiMessage, uiText, useLanguage as useUiLanguage } from "@/lib/language"
@@ -9,7 +11,7 @@ import type { MailTemplate } from "@/lib/api-types"
 import { authSessionGeneration, credentialMutationOptions } from "@/lib/auth-session"
 import { refreshAfterWrite } from "@/lib/query-cache"
 import { ApiError, errorMessage } from "@/lib/ui-errors"
-import { Empty } from "@/components/admin-fields"
+import { adminActionAlertClass, AdminRetryAlert, Empty } from "@/components/admin-fields"
 import { SelectField } from "@/components/admin-form-fields"
 import { ConfirmDialog } from "@/components/confirm-dialog"
 import { Input } from "@/components/ui/input"
@@ -156,6 +158,7 @@ const MailTemplatesPanel = React.memo(function MailTemplatesPanel({
   const unavailable = error || !selected.revision
   const conflict = editor.revision !== selected.revision
   const locked = busy || unavailable || conflict
+  const pendingAction = write.isPending ? write.variables.kind : undefined
   return (
     <Card>
       <CardHeader>
@@ -181,23 +184,22 @@ const MailTemplatesPanel = React.memo(function MailTemplatesPanel({
           items={templates.map((template) => [template.key, template.name])}
         />
         {unavailable ? (
-          <div role="alert" className="flex items-center gap-2 text-sm text-destructive">
+          <AdminRetryAlert disabled={busy} onClick={reload}>
             {uiText("无法加载模板，请刷新重试")}
-            <Button type="button" variant="outline" disabled={busy} onClick={reload}>
-              {uiText("重试")}
-            </Button>
-          </div>
+          </AdminRetryAlert>
         ) : (
           conflict && (
-            <div role="alert" className="flex items-center gap-2 text-sm text-destructive">
+            <div role="alert" className={adminActionAlertClass}>
               {uiText("邮件模板已更改。请先复制要保留的草稿，再载入最新模板。")}
               <Button
                 type="button"
                 variant="outline"
+                size="sm"
+                className="min-w-0 max-w-full"
                 disabled={busy}
                 onClick={() => setPendingTemplateKey(selected.key)}
               >
-                {uiText("载入最新模板")}
+                <ActionLabel icon={RefreshCcw}>{uiText("载入最新模板")}</ActionLabel>
               </Button>
             </div>
           )
@@ -256,24 +258,36 @@ const MailTemplatesPanel = React.memo(function MailTemplatesPanel({
           </div>
         </div>
         {(canUpdate || canReset) && (
-          <div className="flex justify-end gap-2">
+          <div className="flex flex-wrap justify-end gap-2">
             {canReset && (
               <Button
                 type="button"
                 variant="outline"
+                className="min-w-0 max-w-full"
                 disabled={locked}
                 onClick={() => setConfirmReset(selected)}
               >
-                {write.isPending && write.variables.kind === "reset"
-                  ? uiText("恢复中...")
-                  : uiText("恢复默认")}
+                <ActionLabel
+                  icon={RotateCcw}
+                  pendingText={pendingAction === "reset" ? uiText("恢复中...") : undefined}
+                >
+                  {uiText("恢复默认")}
+                </ActionLabel>
               </Button>
             )}
             {canUpdate && (
-              <Button type="button" disabled={locked} onClick={() => submit("save", editor)}>
-                {write.isPending && write.variables.kind === "save"
-                  ? uiText("保存中...")
-                  : uiText("保存模板")}
+              <Button
+                type="button"
+                className="min-w-0 max-w-full"
+                disabled={locked}
+                onClick={() => submit("save", editor)}
+              >
+                <ActionLabel
+                  icon={Save}
+                  pendingText={pendingAction === "save" ? uiText("保存中...") : undefined}
+                >
+                  {uiText("保存模板")}
+                </ActionLabel>
               </Button>
             )}
           </div>

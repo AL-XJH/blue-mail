@@ -245,7 +245,7 @@ func compareNativeSnapshotSchema(target, archive nativedb.Header) (matches, back
 		"messages":        {"reply_to", "in_reply_to", "msg_references", "draft_token", "draft_token_key"},
 		"mail_labels":     {"sort_order"},
 		"attachments":     {"content_id"},
-		"scheduled_sends": {"batch_id"},
+		"scheduled_sends": {"batch_id", "batch_revoked", "mailbox_retries"},
 		"send_queue":      {"marker_valid_after"},
 	}
 	for i, table := range target.Tables {

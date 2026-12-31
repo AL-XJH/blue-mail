@@ -120,7 +120,7 @@ func renderMailText(doc *html.Node, includeLinks, numberLists bool) string {
 				// 单元格糊成 "Price$10"，这里补一个分隔空格。
 				b.WriteByte(' ')
 			case "p", "div", "center", "tr", "blockquote", "section", "article", "table", "ul",
-				"h1", "h2", "h3", "h4", "h5", "h6":
+				"dl", "dt", "dd", "h1", "h2", "h3", "h4", "h5", "h6":
 				if markerEnd != b.Len() {
 					b.WriteByte('\n')
 				}
@@ -177,7 +177,7 @@ func renderMailText(doc *html.Node, includeLinks, numberLists bool) string {
 					b.WriteByte('\n')
 				}
 			case "p", "div", "center", "tr", "blockquote", "section", "article", "table",
-				"h1", "h2", "h3", "h4", "h5", "h6":
+				"dl", "dt", "dd", "h1", "h2", "h3", "h4", "h5", "h6":
 				b.WriteByte('\n')
 			}
 		}

@@ -16,7 +16,7 @@ import {
   TextStyle,
 } from "@tiptap/extension-text-style"
 import {
-  Calendar,
+  CalendarDays,
   ChevronDown,
   CircleAlert,
   Eye,
@@ -69,6 +69,7 @@ import {
   type InsertDialogState,
   type InsertDialogValue,
   activeToolClass,
+  toolbarTextClass,
   ComposerDialogHeading,
   ComposerSkeleton,
   InsertContentDialog,
@@ -230,14 +231,14 @@ function HistoryButtons({ editor }: { editor: Editor }) {
         disabled={!canUndo}
         onClick={() => editor.chain().focus().undo().run()}
       >
-        <Undo2 className="h-4 w-4" />
+        <Undo2 />
       </ToolbarButton>
       <ToolbarButton
         label={uiText("重做")}
         disabled={!canRedo}
         onClick={() => editor.chain().focus().redo().run()}
       >
-        <Redo2 className="h-4 w-4" />
+        <Redo2 />
       </ToolbarButton>
     </>
   )
@@ -563,7 +564,7 @@ export const MailBodyComposer = React.memo(function MailBodyComposer({
   )
 
   return (
-    <div className="flex min-h-[330px] min-w-0 flex-auto shrink-0 flex-col bg-background sm:min-h-[420px]">
+    <div className="@container/composer flex min-h-[330px] min-w-0 flex-auto shrink-0 flex-col bg-background sm:min-h-[420px]">
       <Input
         ref={fileInputRef}
         type="file"
@@ -571,23 +572,27 @@ export const MailBodyComposer = React.memo(function MailBodyComposer({
         className="hidden"
         onChange={handlePickedFiles}
       />
-      <div className="flex min-h-12 shrink-0 items-center gap-0.5 overflow-x-auto border-b bg-background px-2 py-2 sm:gap-1 sm:px-5 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
+      {/* 先收紧间距，再按编辑区可用宽度显示文字，保留 32px 的图标按钮。 */}
+      <div className="flex min-h-12 shrink-0 items-center overflow-x-auto border-b bg-background px-1 py-2 @[22rem]/composer:gap-0.5 @[22rem]/composer:px-2 @2xl/composer:gap-1 @2xl/composer:px-5 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
         <HistoryButtons editor={editor} />
-        <Separator orientation="vertical" className="mx-0.5 h-5 shrink-0 sm:mx-2" />
+        <Separator
+          orientation="vertical"
+          className="h-5 @[22rem]/composer:mx-0.5 @2xl/composer:mx-2"
+        />
         <DropdownMenu>
           <DropdownMenuTrigger asChild>
             <Button
               type="button"
               variant="ghost"
               size="sm"
-              className="h-8 shrink-0 gap-1 px-1.5 text-brand-strong hover:bg-brand-soft hover:text-brand-strong data-[state=open]:bg-brand-soft sm:px-2"
+              className="shrink-0 gap-1 px-1.5 text-brand-strong hover:bg-brand-soft hover:text-brand-strong data-[state=open]:bg-brand-soft @xl/composer:px-2"
               onMouseDown={(event) => event.preventDefault()}
               title={uiText("插入")}
               aria-label={uiText("插入")}
             >
-              <Plus className="h-4 w-4" />
-              <span className="hidden sm:inline">{uiText("插入")}</span>
-              <ChevronDown className="h-3.5 w-3.5" />
+              <Plus />
+              <span className="hidden @xl/composer:inline">{uiText("插入")}</span>
+              <ChevronDown />
             </Button>
           </DropdownMenuTrigger>
           <DropdownMenuContent align="start">
@@ -619,7 +624,7 @@ export const MailBodyComposer = React.memo(function MailBodyComposer({
         </DropdownMenu>
         <ToolbarTextButton
           label={uiText("模板")}
-          icon={<FileText className="h-4 w-4" />}
+          icon={<FileText />}
           active={!!templateTarget}
           onClick={() => {
             setFailedTool(undefined)
@@ -629,7 +634,7 @@ export const MailBodyComposer = React.memo(function MailBodyComposer({
         />
         <ToolbarTextButton
           label={uiText("日程")}
-          icon={<Calendar className="h-4 w-4" />}
+          icon={<CalendarDays />}
           onClick={() => {
             setFailedTool(undefined)
             setScheduleOpen(true)
@@ -641,16 +646,13 @@ export const MailBodyComposer = React.memo(function MailBodyComposer({
               type="button"
               variant="ghost"
               size="sm"
-              className={cn(
-                "h-8 shrink-0 gap-1.5 px-1.5 sm:px-2",
-                emojiOpen ? activeToolClass : "text-muted-foreground hover:text-foreground"
-              )}
+              className={cn(toolbarTextClass, emojiOpen && activeToolClass)}
               onMouseDown={(event) => event.preventDefault()}
               title={uiText("表情")}
               aria-label={uiText("表情")}
             >
-              <Smile className="h-4 w-4" />
-              <span className="hidden sm:inline">{uiText("表情")}</span>
+              <Smile />
+              <span className="hidden @xl/composer:inline">{uiText("表情")}</span>
             </Button>
           </DropdownMenuTrigger>
           <DropdownMenuContent align="start" className="w-[min(94vw,19rem)] p-2">
@@ -661,7 +663,7 @@ export const MailBodyComposer = React.memo(function MailBodyComposer({
                   type="button"
                   variant="ghost"
                   size="icon"
-                  className="h-8 w-full min-w-0 p-0 text-lg hover:bg-brand-soft motion-safe:hover:scale-110"
+                  className="h-8 w-full min-w-0 p-0 text-lg"
                   onClick={() => insertEmoji(emoji)}
                 >
                   {emoji}
@@ -672,18 +674,21 @@ export const MailBodyComposer = React.memo(function MailBodyComposer({
         </DropdownMenu>
         <ToolbarTextButton
           label={uiText("格式")}
-          icon={<Type className="h-4 w-4" />}
+          icon={<Type />}
           active={formatOpen}
           onClick={() => {
             setFailedTool(undefined)
             setFormatOpen((value) => !value)
           }}
         />
-        <Separator orientation="vertical" className="mx-0.5 h-5 shrink-0 sm:mx-2" />
-        <div className="ml-auto flex shrink-0 items-center gap-0.5 sm:gap-1">
+        <Separator
+          orientation="vertical"
+          className="h-5 @[22rem]/composer:mx-0.5 @2xl/composer:mx-2"
+        />
+        <div className="ml-auto flex shrink-0 items-center gap-[inherit]">
           <ToolbarTextButton
             label={uiText("预览")}
-            icon={<Eye className="h-4 w-4" />}
+            icon={<Eye />}
             active={previewOpen}
             onClick={() => {
               setFrameFailed(false)
@@ -693,7 +698,7 @@ export const MailBodyComposer = React.memo(function MailBodyComposer({
           />
           <ToolbarTextButton
             label={uiText("签名")}
-            icon={<Signature className="h-4 w-4" />}
+            icon={<Signature />}
             onClick={insertSignature}
             disabled={!signatureText.trim()}
           />
@@ -744,9 +749,10 @@ export const MailBodyComposer = React.memo(function MailBodyComposer({
             <span>{uiText("以下是原邮件，发送时原样附带（只读）")}</span>
             {onRemoveQuote && (
               <Button
+                size="sm"
                 type="button"
-                variant="ghost"
-                className="h-8 shrink-0 px-2 text-xs hover:bg-destructive/10 hover:text-destructive dark:hover:text-rose-300"
+                variant="destructive"
+                className="shrink-0 px-2"
                 onClick={onRemoveQuote}
               >
                 {uiText("删除")}
@@ -849,7 +855,7 @@ function ComposerAlert({ children }: { children: React.ReactNode }) {
   return (
     <div
       role="alert"
-      className="flex gap-2 border-b border-destructive/20 bg-destructive/5 px-3 py-2.5 text-sm leading-6 text-destructive sm:px-6 dark:text-rose-300"
+      className="flex gap-2 border-b border-destructive/20 bg-destructive/5 px-3 py-2.5 text-sm leading-6 text-destructive sm:px-6"
     >
       <CircleAlert aria-hidden="true" className="mt-1 size-4 shrink-0" />
       <p className="min-w-0 [overflow-wrap:anywhere]">{children}</p>
@@ -940,9 +946,9 @@ const ComposeAttachments = React.memo(function ComposeAttachments({
       <div className="mb-2 flex flex-wrap items-center justify-between gap-x-2 gap-y-1 text-xs">
         <p
           role="status"
-          className="flex items-center gap-1.5 font-medium tabular-nums text-muted-foreground"
+          className="flex min-w-0 items-center gap-1.5 font-medium wrap-anywhere tabular-nums text-muted-foreground"
         >
-          <Paperclip aria-hidden="true" className="size-3.5 text-brand-strong" />
+          <Paperclip aria-hidden="true" className="size-3.5 shrink-0 text-icon-muted" />
           {uiText("附件 {0}/{1} · 合计 {2}/{3}", [
             files.length,
             MAX_ATTACHMENT_COUNT,
@@ -954,11 +960,11 @@ const ComposeAttachments = React.memo(function ComposeAttachments({
           <Button
             type="button"
             size="sm"
-            variant="ghost"
-            className="h-7 px-1.5 text-xs text-muted-foreground hover:bg-destructive/10 hover:text-destructive dark:hover:text-rose-300"
+            variant="destructive"
+            className="ml-auto max-w-full px-2"
             onClick={() => removeFiles("all")}
           >
-            {uiText("移除全部附件")}
+            <span className="truncate">{uiText("移除全部附件")}</span>
           </Button>
         )}
       </div>
@@ -968,8 +974,8 @@ const ComposeAttachments = React.memo(function ComposeAttachments({
         </p>
       )}
       {removedFiles && (
-        <div className="mb-2 flex items-center justify-between gap-2 rounded-md border border-brand/15 bg-brand-soft px-2 py-1 text-xs">
-          <span className="min-w-0 truncate text-muted-foreground" role="status">
+        <div className="mb-2 flex flex-wrap items-center gap-x-2 gap-y-1 rounded-md border border-brand/15 bg-brand-soft px-2 py-1 text-xs">
+          <span className="min-w-0 flex-1 basis-40 truncate text-muted-foreground" role="status">
             {removedFiles.length === 1 ? (
               <>
                 {uiText(replacement ? "已替换附件" : "已移除附件")}{" "}
@@ -990,36 +996,38 @@ const ComposeAttachments = React.memo(function ComposeAttachments({
             type="button"
             variant="link"
             size="sm"
-            className="h-8 shrink-0 gap-1 px-1 text-xs text-brand-strong"
+            className="ml-auto max-w-full px-1"
             onClick={() => {
               restoreFocus.current = true
               onUndoFileRemoval()
             }}
           >
-            <Undo2 />
-            {uiText(replacement ? "撤销替换" : "撤销移除")}
+            <Undo2 aria-hidden="true" />
+            <span className="truncate">{uiText(replacement ? "撤销替换" : "撤销移除")}</span>
           </Button>
         </div>
       )}
-      <div className="flex flex-wrap gap-2">
+      <div className="@container flex flex-wrap gap-2">
         {files.map((file, index) => (
           <Badge
             key={`${file.name}-${file.size}-${index}`}
             variant="outline"
-            className="h-10 min-w-0 max-w-full gap-2 rounded-lg bg-card pr-1 pl-2.5 font-normal shadow-[var(--control-shadow)] focus-within:border-brand/50 hover:border-brand/30"
+            className="min-h-10 min-w-0 max-w-full gap-1 bg-card pr-1 pl-2.5 font-normal shadow-[var(--control-shadow)] focus-within:border-brand/50 hover:border-brand/30 @max-3xs:flex-wrap"
           >
-            <React.Suspense fallback={<AttachmentFilename file={file} />}>
-              <ComposeAttachmentName file={file} />
-            </React.Suspense>
-            {maxAttachmentBytes > 0 && file.size > maxAttachmentBytes ? (
-              <span className="shrink-0 tabular-nums text-destructive">
-                {uiText("{0} · 超限", [formatBytes(file.size)])}
-              </span>
-            ) : (
-              <span className="shrink-0 tabular-nums text-muted-foreground">
-                {formatBytes(file.size)}
-              </span>
-            )}
+            <div className="flex min-w-0 items-center gap-2 @max-3xs:basis-full">
+              <React.Suspense fallback={<AttachmentFilename file={file} />}>
+                <ComposeAttachmentName file={file} />
+              </React.Suspense>
+              {maxAttachmentBytes > 0 && file.size > maxAttachmentBytes ? (
+                <span className="shrink-0 tabular-nums text-destructive">
+                  {uiText("{0} · 超限", [formatBytes(file.size)])}
+                </span>
+              ) : (
+                <span className="shrink-0 tabular-nums text-muted-foreground">
+                  {formatBytes(file.size)}
+                </span>
+              )}
+            </div>
             <RenameAttachmentDialog
               file={file}
               onRename={(name) => onRenameFile(index, file, name)}
@@ -1029,7 +1037,7 @@ const ComposeAttachments = React.memo(function ComposeAttachments({
                 type="button"
                 variant="ghost"
                 size="icon"
-                className="size-8 shrink-0 text-muted-foreground hover:bg-brand-soft hover:text-brand-strong"
+                className="size-8"
                 aria-label={uiText("替换附件 {0}", [file.name])}
                 title={uiText("替换附件")}
                 onClick={() => {
@@ -1037,18 +1045,18 @@ const ComposeAttachments = React.memo(function ComposeAttachments({
                   picker.current?.click()
                 }}
               >
-                <Replace className="size-3.5" />
+                <Replace />
               </Button>
             )}
             <Button
               type="button"
-              variant="ghost"
+              variant="destructive"
               size="icon"
-              className="size-8 shrink-0 text-muted-foreground hover:bg-destructive/10 hover:text-destructive dark:hover:text-rose-300"
+              className="size-8"
               aria-label={uiText("移除附件 {0}", [file.name])}
               onClick={() => removeFiles(index)}
             >
-              <X className="h-3.5 w-3.5" />
+              <X />
             </Button>
           </Badge>
         ))}

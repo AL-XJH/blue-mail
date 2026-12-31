@@ -1,4 +1,5 @@
 import { adminApi } from "@/lib/admin-api"
+import { domainListState } from "@/lib/admin-cache"
 import { setSiteIcon } from "@/lib/site-icon"
 import { useCredentialMutation } from "@/hooks/use-credential-mutation"
 import { uiText, useLanguage as useUiLanguage } from "@/lib/language"
@@ -8,8 +9,9 @@ import { refreshAfterWrite } from "@/lib/query-cache"
 import { displaySiteTitle } from "@/lib/constants"
 import * as React from "react"
 import { useIsMutating, useQuery, useQueryClient } from "@tanstack/react-query"
-import { Download, Trash2, Upload } from "lucide-react"
+import { Download, Languages, Save, Send, Trash2, Upload } from "lucide-react"
 import type {
+  Domain,
   MailTemplate,
   SmtpTestOverrides,
   TranslateTestOverrides,
@@ -17,6 +19,7 @@ import type {
   SystemSettingsPayload,
 } from "@/lib/api-types"
 import { cn, formatBytes, formatDateTime } from "@/lib/utils"
+import { ActionLabel } from "@/components/action-label"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
@@ -41,12 +44,11 @@ import {
 import { Switch } from "@/components/ui/switch"
 import { Textarea } from "@/components/ui/textarea"
 import { ConfirmDialog } from "@/components/confirm-dialog"
-import { destructiveOutlineClass } from "@/components/admin-config"
 import { useMe } from "@/hooks/use-me"
 import { toast } from "@/hooks/use-toast"
 import { hasPermission } from "@/lib/permissions"
 import { Field, SelectField } from "@/components/admin-form-fields"
-import { Empty } from "@/components/admin-fields"
+import { AdminRetryAlert, Empty } from "@/components/admin-fields"
 import { usePageVisible } from "@/hooks/use-page-visible"
 
 const RegistrationInvitesPanel = React.lazy(() => import("@/components/admin-registration-invites"))
@@ -56,10 +58,22 @@ const MaildirSyncHealthCard = React.lazy(() => import("@/components/admin-maildi
 const faviconKey = ["admin", "favicon"]
 const logoPackKey = ["admin", "sender-logo-pack"]
 const EMPTY_MAIL_TEMPLATES: MailTemplate[] = []
+const mailDraftFields = [
+  "mailRefreshSeconds",
+  "translateAiBaseUrl",
+  "translateAiModel",
+  "translateAiPrompt",
+] as const
+type MailDraft = Partial<Record<(typeof mailDraftFields)[number], string>>
 
-export default function SystemSettingsSection({ settings }: { settings?: SystemSettings }) {
+export default function SystemSettingsSection({
+  settings: latestSettings,
+}: {
+  settings?: SystemSettings
+}) {
   useUiLanguage()
 
+  const [settings, setSettings] = React.useState<SystemSettings>()
   const me = useMe()
   const user = me.data?.user
   const qc = useQueryClient()
@@ -86,10 +100,6 @@ export default function SystemSettingsSection({ settings }: { settings?: SystemS
     | "about"
   >("base")
   const [templatesVisited, setTemplatesVisited] = React.useState(false)
-  const selectTab = React.useCallback((tab: typeof settingsTab) => {
-    if (tab === "templates") setTemplatesVisited(true)
-    setSettingsTab(tab)
-  }, [])
   // 模板查询只在「模板」标签激活时启用；切走后 TanStack 缓存仍保留数据，
   // 隐藏挂载的 MailTemplatesPanel 继续拿到原 props，不会丢未保存编辑。
   const templates = useQuery({
@@ -200,7 +210,10 @@ export default function SystemSettingsSection({ settings }: { settings?: SystemS
       toast({ title: uiText("图标库更新失败"), description: errorMessage(error) })
     },
   })
-  const applySettingsState = React.useCallback((value?: SystemSettings) => {
+  const [mailDraft, setMailDraft] = React.useState<MailDraft>()
+  const applySettingsState = React.useCallback((value?: SystemSettings, draft?: MailDraft) => {
+    setMailDraft(draft)
+    setSettings(value)
     if (!value) return
     setSmtpRequireTls(value.smtpRequireTls)
     setAllowInsecureHttp(value.allowInsecureHttp)
@@ -226,11 +239,29 @@ export default function SystemSettingsSection({ settings }: { settings?: SystemS
     setTelegramSummaryEnabled(value.telegramSummaryEnabled ?? false)
     setSummaryAiThinking(value.summaryAiThinking || "off")
   }, [])
-  React.useLayoutEffect(() => {
-    applySettingsState(settings)
-  }, [applySettingsState, settings])
+  const selectTab = React.useCallback(
+    (tab: typeof settingsTab) => {
+      if (tab === "templates") setTemplatesVisited(true)
+      applySettingsState(latestSettings)
+      setSettingsTab(tab)
+    },
+    [applySettingsState, latestSettings]
+  )
   // 测试发送要读「屏幕上这份未保存的 SMTP 配置」，字段是非受控的，只能从表单里取。
   const settingsFormRef = React.useRef<HTMLFormElement>(null)
+  // 仅在切换选项或保存失败时读取普通字段。保存中 fieldset 已禁用，FormData 读不到这些值。
+  function readMailDraft() {
+    const form = settingsFormRef.current
+    if (!form || settingsTab !== "mail") return
+    const draft = { ...mailDraft }
+    for (const name of mailDraftFields) {
+      const field = form.elements.namedItem(name)
+      if (field instanceof HTMLInputElement || field instanceof HTMLTextAreaElement) {
+        draft[name] = field.value
+      }
+    }
+    return draft
+  }
   // 服务端在锁内合并部分 POST。只传实际改动，避免读后再写覆盖并发修改，
   // 也避免保存前刷新共享查询导致输入框提前重挂载。
   function settingsChanges(form: FormData, base: SystemSettings) {
@@ -317,6 +348,14 @@ export default function SystemSettingsSection({ settings }: { settings?: SystemS
     if (clearSecrets.length) changes.clearSecrets = clearSecrets
     return changes
   }
+  function hasSettingsChanges(form: HTMLFormElement) {
+    const data = new FormData(form)
+    // 隐藏的草稿只参与未保存判断，不进入实际提交或数值校验。
+    for (const [name, value] of Object.entries(mailDraft ?? {})) {
+      if (!data.has(name)) data.set(name, value)
+    }
+    return settings && Object.keys(settingsChanges(data, settings)).length > 0
+  }
   const saving = React.useRef(false)
   const [savedRevision, setSavedRevision] = React.useState(0)
   const save = useCredentialMutation({
@@ -328,6 +367,7 @@ export default function SystemSettingsSection({ settings }: { settings?: SystemS
       const key = ["admin", "settings"]
       void qc.cancelQueries({ queryKey: key, exact: true })
       qc.setQueryData(key, updated)
+      applySettingsState(updated)
       setSavedRevision((value) => value + 1)
       void refreshAfterWrite(qc, ["admin", "maildir-sync", "health"])
       void refreshAfterWrite(qc, ["dns-records"])
@@ -347,10 +387,25 @@ export default function SystemSettingsSection({ settings }: { settings?: SystemS
     onError: (e) => {
       // 保存失败时开关停留在未持久化的位置会被当成「已生效」。回滚到当前
       // 服务端快照（不用 invalidate：那会重挂表单、丢掉其它标签的未保存编辑）。
-      applySettingsState(settings)
+      applySettingsState(settings, readMailDraft())
       toast({ title: uiText("保存失败"), description: errorMessage(e) })
     },
   })
+  // 后台回读时保持正在编辑的表单及其差异基准，避免重挂载丢失输入，
+  // 也避免把其他标签的新值当成本地修改。保存期间禁用的字段不会进入 FormData。
+  const syncSettings = React.useEffectEvent(() => {
+    const form = settingsFormRef.current
+    if (
+      latestSettings &&
+      settings &&
+      (saving.current || save.isPending || (form && hasSettingsChanges(form)))
+    )
+      return
+    applySettingsState(latestSettings)
+  })
+  React.useLayoutEffect(() => {
+    syncSettings()
+  }, [latestSettings])
   // 更换已有密钥时，服务端返回的设置状态与脱敏提示可能完全相同。
   // 每次保存成功都重建设置字段，防止明文仍留在输入框并在下次保存时重发。
   const formKey = React.useMemo(
@@ -402,6 +457,22 @@ export default function SystemSettingsSection({ settings }: { settings?: SystemS
           return
         }
         const changes = settingsChanges(form, settings)
+        // 关闭开关只会卸载目录，已编辑的选择仍可能随表单提交。
+        if (
+          changes.userMailboxDomainIds !== undefined ||
+          (changes.userMailboxApplyEnabled && userMailboxDomainIds.length > 0)
+        ) {
+          const issue = applicationDomainProblem(domainListState(qc), userMailboxDomainIds)
+          if (issue) {
+            toast({
+              title: uiText("设置未保存"),
+              description: userMailboxApplyEnabled
+                ? issue
+                : uiText("请重新打开自助申请，核对开放域名后再保存"),
+            })
+            return
+          }
+        }
         saving.current = true
         save.mutate(changes)
       }}
@@ -424,11 +495,7 @@ export default function SystemSettingsSection({ settings }: { settings?: SystemS
               if (settingsTab === tab.key || saving.current) return
               // 与保存使用同一份差异，包含受控开关、下拉框和显式清除密钥。
               const form = event.currentTarget.form
-              if (
-                form &&
-                settings &&
-                Object.keys(settingsChanges(new FormData(form), settings)).length
-              ) {
+              if (form && hasSettingsChanges(form)) {
                 setPendingSettingsTab(tab.key)
                 return
               }
@@ -447,10 +514,7 @@ export default function SystemSettingsSection({ settings }: { settings?: SystemS
             if (!nextOpen) setPendingSettingsTab(null)
           }}
           onConfirm={() => {
-            if (pendingSettingsTab) {
-              applySettingsState(settings)
-              selectTab(pendingSettingsTab)
-            }
+            if (pendingSettingsTab) selectTab(pendingSettingsTab)
             setPendingSettingsTab(null)
           }}
         />
@@ -543,11 +607,16 @@ export default function SystemSettingsSection({ settings }: { settings?: SystemS
                     <Button
                       type="button"
                       variant="outline"
+                      className="min-w-0 max-w-full"
                       disabled={logoPackBusy}
                       onClick={() => setLogoPackConfirmOpen(true)}
                     >
-                      <Download className={cn("h-4 w-4", logoPackBusy && "animate-pulse")} />
-                      {logoPackBusy ? uiText("正在下载并解压...") : uiText("从 GitHub 下载并应用")}
+                      <ActionLabel
+                        icon={Download}
+                        pendingText={logoPackBusy ? uiText("正在下载并解压...") : undefined}
+                      >
+                        {uiText("从 GitHub 下载并应用")}
+                      </ActionLabel>
                     </Button>
                     <ConfirmDialog
                       open={logoPackConfirmOpen}
@@ -592,23 +661,27 @@ export default function SystemSettingsSection({ settings }: { settings?: SystemS
                     <Button
                       type="button"
                       variant="outline"
+                      className="min-w-0 max-w-full"
                       disabled={faviconBusy}
                       onClick={() => faviconInput.current?.click()}
                     >
-                      <Upload className="h-4 w-4" />
-                      {uiText(faviconBusy ? "处理中..." : "上传 ICO")}
+                      <ActionLabel
+                        icon={Upload}
+                        pendingText={faviconBusy ? uiText("处理中...") : undefined}
+                      >
+                        {uiText("上传 ICO")}
+                      </ActionLabel>
                     </Button>
                     <Button
                       type="button"
-                      variant="outline"
+                      variant="destructive"
                       size="icon"
-                      className={cn("h-9 w-9", destructiveOutlineClass)}
                       aria-label={uiText("移除网站图标")}
                       title={uiText("移除网站图标")}
                       disabled={faviconBusy}
                       onClick={() => setFaviconDeleteConfirmOpen(true)}
                     >
-                      <Trash2 className="h-4 w-4" />
+                      <Trash2 aria-hidden="true" />
                     </Button>
                     <ConfirmDialog
                       open={faviconDeleteConfirmOpen}
@@ -634,7 +707,7 @@ export default function SystemSettingsSection({ settings }: { settings?: SystemS
           <div className="space-y-6">
             <Card>
               <CardHeader>
-                <div className="flex items-center justify-between gap-3">
+                <div className="flex flex-wrap items-center justify-between gap-3 wrap-anywhere">
                   <CardTitle>{uiText("发信服务器")}</CardTitle>
                   {canTestSMTP && (
                     <TestSMTPDialog
@@ -785,7 +858,10 @@ export default function SystemSettingsSection({ settings }: { settings?: SystemS
                   label={uiText("自动刷新")}
                   description={uiText("邮件列表按设定间隔自动刷新。")}
                   checked={mailAutoRefresh}
-                  onCheckedChange={setMailAutoRefresh}
+                  onCheckedChange={(enabled) => {
+                    setMailDraft(readMailDraft())
+                    setMailAutoRefresh(enabled)
+                  }}
                 />
                 {mailAutoRefresh && (
                   <div className="rounded-lg bg-muted/30 p-4">
@@ -795,7 +871,9 @@ export default function SystemSettingsSection({ settings }: { settings?: SystemS
                       type="number"
                       min={5}
                       max={3600}
-                      defaultValue={String(settings?.mailRefreshSeconds || 30)}
+                      defaultValue={
+                        mailDraft?.mailRefreshSeconds ?? String(settings?.mailRefreshSeconds || 30)
+                      }
                     />
                   </div>
                 )}
@@ -810,7 +888,10 @@ export default function SystemSettingsSection({ settings }: { settings?: SystemS
                   label={uiText("启用邮件翻译")}
                   description={uiText("在邮件详情中提供翻译入口。")}
                   checked={mailTranslateEnabled}
-                  onCheckedChange={setMailTranslateEnabled}
+                  onCheckedChange={(enabled) => {
+                    setMailDraft(readMailDraft())
+                    setMailTranslateEnabled(enabled)
+                  }}
                 />
                 {mailTranslateEnabled && (
                   <div className="space-y-5 rounded-lg bg-muted/30 p-4">
@@ -824,7 +905,10 @@ export default function SystemSettingsSection({ settings }: { settings?: SystemS
                     <SelectField
                       label="翻译引擎"
                       value={translateProvider}
-                      onValueChange={setTranslateProvider}
+                      onValueChange={(provider) => {
+                        setMailDraft(readMailDraft())
+                        setTranslateProvider(provider)
+                      }}
                       items={[
                         ["builtin", "内置免费接口（无需配置）"],
                         ["ai", "AI 翻译（OpenAI 兼容接口）"],
@@ -836,7 +920,9 @@ export default function SystemSettingsSection({ settings }: { settings?: SystemS
                           name="translateAiBaseUrl"
                           label="AI 接口地址"
                           placeholder="https://api.openai.com/v1"
-                          defaultValue={settings?.translateAiBaseUrl || ""}
+                          defaultValue={
+                            mailDraft?.translateAiBaseUrl ?? settings?.translateAiBaseUrl ?? ""
+                          }
                           required={false}
                         />
                         <SecretField
@@ -850,7 +936,9 @@ export default function SystemSettingsSection({ settings }: { settings?: SystemS
                           name="translateAiModel"
                           label="模型名"
                           placeholder="gpt-4o-mini"
-                          defaultValue={settings?.translateAiModel || ""}
+                          defaultValue={
+                            mailDraft?.translateAiModel ?? settings?.translateAiModel ?? ""
+                          }
                           required={false}
                         />
                         <SelectField
@@ -869,14 +957,16 @@ export default function SystemSettingsSection({ settings }: { settings?: SystemS
                           <Label>{uiText("翻译提示词")}</Label>
                           <Textarea
                             name="translateAiPrompt"
-                            defaultValue={settings?.translateAiPrompt || ""}
+                            defaultValue={
+                              mailDraft?.translateAiPrompt ?? settings?.translateAiPrompt ?? ""
+                            }
                             placeholder={uiText("留空使用默认提示词")}
                             className="min-h-28 font-mono text-sm"
                           />
                         </div>
                       </div>
                     )}
-                    <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex flex-wrap items-center justify-between gap-2 wrap-anywhere">
                       <p className="text-sm text-muted-foreground">
                         {uiText(
                           "内置引擎走公共免费接口，可能限流；AI 引擎用自己的模型，质量与速度更稳。AI 未配置好时会自动退回内置引擎。"
@@ -1299,8 +1389,14 @@ export default function SystemSettingsSection({ settings }: { settings?: SystemS
 
       {settingsTab !== "about" && settingsTab !== "templates" && canUpdateSettings && (
         <div className="flex justify-end">
-          <Button type="submit" disabled={save.isPending || !settings}>
-            {save.isPending ? uiText("保存中...") : uiText("保存设置")}
+          <Button
+            type="submit"
+            className="min-w-0 max-w-full"
+            disabled={save.isPending || !settings}
+          >
+            <ActionLabel icon={Save} pendingText={save.isPending ? uiText("保存中...") : undefined}>
+              {uiText("保存设置")}
+            </ActionLabel>
           </Button>
         </div>
       )}
@@ -1336,6 +1432,22 @@ function MaildirHealthSection({ fallbackRoot }: { fallbackRoot: string }) {
   )
 }
 
+function applicationDomainProblem(state: ReturnType<typeof domainListState>, selected: string[]) {
+  if (
+    state?.status !== "success" ||
+    state.fetchStatus !== "idle" ||
+    state.isInvalidated ||
+    !Array.isArray(state.data?.items)
+  )
+    return uiText("请等待开放域名列表加载成功后再保存")
+  const active = new Set<string>()
+  for (const domain of state.data.items) {
+    if (domain.status === "active") active.add(domain.id)
+  }
+  if (selected.some((id) => !active.has(id)))
+    return uiText("请取消勾选已移除或停用的开放域名后再保存")
+}
+
 function ApplicationDomains({
   selected,
   onChange,
@@ -1346,19 +1458,31 @@ function ApplicationDomains({
   const query = useQuery({
     queryKey: ["admin", "domains"],
     queryFn: ({ signal }) => adminApi.domains(signal),
+    staleTime: 0,
+    refetchOnWindowFocus: true,
   })
-  const domains = query.data?.items || []
   const selectedIds = new Set(selected)
+  const domains = Array.isArray(query.data?.items) ? query.data.items : undefined
+  const ready = query.isSuccess && query.fetchStatus === "idle" && !!domains
+  const rows = new Map<string, Domain | undefined>()
+  for (const domain of domains ?? []) rows.set(domain.id, domain)
+  // 只用成功读完的目录判定缺失，不自动删除草稿或已保存的选择。
+  if (ready) {
+    for (const id of selectedIds) {
+      if (!rows.has(id)) rows.set(id, undefined)
+    }
+  }
   return (
     <div className="space-y-3">
       <Label>{uiText("开放域名")}</Label>
       <div className="grid gap-2 md:grid-cols-2">
-        {domains.map((domain) => {
-          const checked = selectedIds.has(domain.id)
-          const disabled = domain.status !== "active"
+        {Array.from(rows, ([id, domain]) => {
+          const checked = selectedIds.has(id)
+          const unavailable = domain?.status !== "active"
+          const disabled = !ready || (unavailable && !checked)
           return (
             <label
-              key={domain.id}
+              key={id}
               className={cn(
                 "flex min-h-11 items-center gap-3 rounded-lg border border-border/70 bg-muted/20 px-3 py-2 transition-colors",
                 disabled ? "cursor-not-allowed opacity-50" : "hover:bg-muted/40"
@@ -1370,33 +1494,32 @@ function ApplicationDomains({
                 onCheckedChange={(value) =>
                   onChange((items) =>
                     value === true
-                      ? Array.from(new Set([...items, domain.id]))
-                      : items.filter((id) => id !== domain.id)
+                      ? Array.from(new Set([...items, id]))
+                      : items.filter((item) => item !== id)
                   )
                 }
               />
-              <span className="text-sm font-medium">{domain.name}</span>
+              <span
+                className={cn(
+                  "min-w-0 text-sm font-medium wrap-anywhere",
+                  checked && unavailable && "text-destructive"
+                )}
+              >
+                {domain?.name ?? id}
+                {unavailable && uiText(domain ? "（已停用）" : "（已移除）")}
+              </span>
             </label>
           )
         })}
       </div>
-      {query.isError ? (
-        <div role="alert" className="flex items-center gap-2 text-sm text-destructive">
+      {query.isError || (query.isSuccess && !domains) ? (
+        <AdminRetryAlert disabled={query.isFetching} onClick={() => void query.refetch()}>
           {uiText("域名列表加载失败")}
-          <Button
-            type="button"
-            variant="outline"
-            size="sm"
-            disabled={query.isFetching}
-            onClick={() => void query.refetch()}
-          >
-            {uiText("重试")}
-          </Button>
-        </div>
-      ) : query.isPending ? (
+        </AdminRetryAlert>
+      ) : !ready ? (
         <p role="status">{uiText("加载中...")}</p>
       ) : (
-        domains.length === 0 && <Empty text={uiText("暂无域名")} />
+        rows.size === 0 && <Empty text={uiText("暂无域名")} />
       )}
     </div>
   )
@@ -1435,10 +1558,12 @@ function translateTestOverrides(
   thinking: SystemSettings["translateAiThinking"]
 ): TranslateTestOverrides {
   if (!form || !settings) return {}
-  const data = new FormData(form)
-  const read = (name: string) => String(data.get(name) ?? "").trim()
   const overrides: TranslateTestOverrides = {}
   if (provider !== (settings.translateProvider || "builtin")) overrides.provider = provider
+  if (provider !== "ai") return overrides
+
+  const data = new FormData(form)
+  const read = (name: string) => String(data.get(name) ?? "").trim()
   const baseUrl = read("translateAiBaseUrl")
   if (baseUrl !== (settings.translateAiBaseUrl || "")) overrides.translateAiBaseUrl = baseUrl
   const key = String(data.get("translateAiKey") ?? "")
@@ -1476,10 +1601,13 @@ function TestTranslateButton({
       type="button"
       variant="outline"
       size="sm"
+      className="min-w-0 max-w-full"
       disabled={disabled || test.isPending}
       onClick={() => test.mutate()}
     >
-      {test.isPending ? uiText("测试中...") : uiText("测试翻译")}
+      <ActionLabel icon={Languages} pendingText={test.isPending ? uiText("测试中...") : undefined}>
+        {uiText("测试翻译")}
+      </ActionLabel>
     </Button>
   )
 }
@@ -1516,8 +1644,14 @@ function TestSMTPDialog({
       }}
     >
       <DialogTrigger asChild>
-        <Button type="button" variant="outline" size="sm" disabled={disabled}>
-          {uiText("测试发送")}
+        <Button
+          type="button"
+          variant="outline"
+          size="sm"
+          className="min-w-0 max-w-full"
+          disabled={disabled}
+        >
+          <ActionLabel icon={Send}>{uiText("测试发送")}</ActionLabel>
         </Button>
       </DialogTrigger>
       <DialogContent closeDisabled={test.isPending} aria-busy={test.isPending}>
@@ -1542,8 +1676,13 @@ function TestSMTPDialog({
             disabled={test.isPending}
           />
           <DialogFooter>
-            <Button disabled={test.isPending}>
-              {test.isPending ? uiText("发送中...") : uiText("发送")}
+            <Button className="min-w-0 max-w-full" disabled={test.isPending}>
+              <ActionLabel
+                icon={Send}
+                pendingText={test.isPending ? uiText("发送中...") : undefined}
+              >
+                {uiText("发送")}
+              </ActionLabel>
             </Button>
           </DialogFooter>
         </form>
@@ -1631,7 +1770,7 @@ function SecretField({
             type="button"
             variant="ghost"
             size="sm"
-            className="h-6 px-2 text-xs text-muted-foreground"
+            className="px-2 text-muted-foreground"
             onClick={() => setPendingClear(true)}
           >
             {uiText("清除")}
@@ -1645,7 +1784,7 @@ function SecretField({
             type="button"
             variant="ghost"
             size="sm"
-            className="h-6 px-2 text-xs"
+            className="px-2"
             onClick={() => setPendingClear(false)}
           >
             {uiText("撤销")}

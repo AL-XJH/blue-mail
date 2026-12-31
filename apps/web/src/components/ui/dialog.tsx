@@ -3,6 +3,7 @@ import * as React from "react"
 import * as DialogPrimitive from "@radix-ui/react-dialog"
 import { X } from "lucide-react"
 
+import { Button } from "@/components/ui/button"
 import { cn } from "@/lib/utils"
 
 const Dialog = DialogPrimitive.Root
@@ -61,14 +62,13 @@ const DialogContent = React.forwardRef<
         >
           {children}
           <div ref={closeAnchorRef} className="absolute right-3 top-4 z-10 sm:right-4">
-            <DialogPrimitive.Close
-              disabled={closeDisabled}
-              className="grid size-8 place-items-center rounded-lg bg-background/90 text-muted-foreground ring-offset-background transition-colors hover:bg-accent hover:text-accent-foreground focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 disabled:pointer-events-none disabled:opacity-50"
-            >
-              <X className="h-4 w-4" />
-              <span className="sr-only">
-                <UiLabel text={closeLabel} />
-              </span>
+            <DialogPrimitive.Close asChild disabled={closeDisabled}>
+              <Button variant="ghost" size="icon" className="size-8 bg-background/90">
+                <X />
+                <span className="sr-only">
+                  <UiLabel text={closeLabel} />
+                </span>
+              </Button>
             </DialogPrimitive.Close>
           </div>
         </DialogPrimitive.Content>
@@ -88,7 +88,10 @@ DialogHeader.displayName = "DialogHeader"
 
 const DialogFooter = ({ className, ...props }: React.HTMLAttributes<HTMLDivElement>) => (
   <div
-    className={cn("flex flex-col-reverse gap-2 sm:flex-row sm:justify-end", className)}
+    className={cn(
+      "flex min-w-0 flex-col-reverse gap-2 sm:flex-row sm:flex-wrap sm:justify-end [&>button]:max-w-full",
+      className
+    )}
     {...props}
   />
 )

@@ -310,7 +310,7 @@ export function DomainCertificateSection() {
               title={renewViaHttp ? portHint : undefined}
               onClick={onRenew}
             >
-              <RefreshCcw className={cn(renew.isPending && "animate-spin")} />
+              <RefreshCcw className={cn(renew.isPending && "motion-safe:animate-spin")} />
               {renew.isPending ? "续期中..." : "手动续期"}
             </Button>
           )}

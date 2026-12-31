@@ -1,10 +1,9 @@
 import { uiText, useLanguage as useUiLanguage } from "@/lib/language"
 import { useDebouncedValue } from "@/lib/use-debounced-value"
 import * as React from "react"
-import { RefreshCcw, Search } from "lucide-react"
+import { RotateCcw, Search } from "lucide-react"
 import type { Domain } from "@/lib/api"
-import { cn } from "@/lib/utils"
-import { useMinSpin } from "@/lib/use-min-spin"
+import { RefreshIcon } from "@/components/refresh-icon"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
@@ -33,7 +32,6 @@ export function AddressListFilters({
   const [query, setQuery] = React.useState("")
   const keyword = useDebouncedValue(query.trim().toLowerCase(), 200)
   React.useEffect(() => onSearch(keyword), [keyword, onSearch])
-  const spinning = useMinSpin(request.isFetching)
   return (
     <div className="@container space-y-2">
       <div className="flex flex-wrap items-center gap-2">
@@ -68,20 +66,19 @@ export function AddressListFilters({
         )}
         <Button
           type="button"
-          className="ml-auto h-9 gap-1.5 px-2 @sm:px-3"
+          className="ml-auto min-w-0 max-w-full px-2 @sm:px-3"
           variant="outline"
-          size="sm"
           disabled={request.isFetching}
           onClick={() => request.refetch()}
         >
-          <RefreshCcw className={cn("h-4 w-4", spinning && "motion-safe:animate-spin")} />
-          {request.isError ? uiText("重试") : uiText("刷新")}
+          <RefreshIcon active={request.isFetching} icon={request.isError ? RotateCcw : undefined} />
+          <span className="truncate">{request.isError ? uiText("重试") : uiText("刷新")}</span>
         </Button>
       </div>
       {request.isError && (
         <p
           role="alert"
-          className="rounded-lg border border-destructive/25 bg-destructive/5 px-3 py-2 text-sm leading-6 text-destructive dark:text-rose-300"
+          className="rounded-lg border border-destructive/25 bg-destructive/5 px-3 py-2 text-sm leading-6 text-destructive"
         >
           {uiText(total ? "刷新失败，当前显示上次加载的数据。" : "列表加载失败，请重试。")}
         </p>
@@ -100,12 +97,13 @@ export function DomainSelect({
   onChange: (value: string) => void
 }) {
   useUiLanguage()
+  const domainId = React.useId()
 
   return (
     <div className="space-y-2">
-      <Label>{uiText("域名")}</Label>
+      <Label htmlFor={domainId}>{uiText("域名")}</Label>
       <Select value={value} onValueChange={onChange}>
-        <SelectTrigger>
+        <SelectTrigger id={domainId}>
           <SelectValue placeholder={uiText("选择域名")} />
         </SelectTrigger>
         <SelectContent>

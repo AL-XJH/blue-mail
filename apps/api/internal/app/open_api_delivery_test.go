@@ -13,6 +13,84 @@ import (
 	"time"
 )
 
+func TestOpenAPISendWaitsForLocalRetry(t *testing.T) {
+	for _, scenario := range []string{"local", "alias", "mixed"} {
+		t.Run(scenario, func(t *testing.T) {
+			a, admin, sender := newAdminPaginationTest(t)
+			ready := createTestMailbox(t, admin, sender.DomainID, "ready", "Ready", "", map[string]any{"userId": sender.UserID})
+			full := createTestMailbox(t, admin, sender.DomainID, "full", "Full", "", map[string]any{"userId": sender.UserID, "quotaMb": 1})
+			a.updateConfig(func(c *Config) { c.SMTPHost = "relay.example.test" })
+			api := &testClient{t: t, server: admin.server, bearer: createTestAPIToken(t, admin, "delivery")}
+			folder, err := a.ensureFolder(t.Context(), full.ID, "Inbox")
+			if err != nil {
+				t.Fatal(err)
+			}
+			insertAdminPaginationMessages(t, a, full.ID, folder, a.now(), 1, "quota")
+			if _, err := a.db.Exec("UPDATE messages SET size_bytes=? WHERE mailbox_id=?", 1<<20, full.ID); err != nil {
+				t.Fatal(err)
+			}
+			const external = "remote@example.test"
+			to := []string{ready.Address, full.Address}
+			switch scenario {
+			case "alias":
+				stamp := queueTimestamp(a.now())
+				group := "group@" + deliveryDomainName(ready.Address)
+				if _, err := a.db.Exec("INSERT INTO aliases(id,domain_id,source,destination,enabled,created_at,updated_at) VALUES(?,?,?,?,1,?,?)", newID("als"), ready.DomainID, group, strings.Join(to, ","), stamp, stamp); err != nil {
+					t.Fatal(err)
+				}
+				to = []string{group}
+			case "mixed":
+				to = []string{external, full.Address}
+			}
+			body := mailComposeInput{MailboxID: sender.ID, To: to, Subject: "retry", Text: "body"}
+			headers := map[string]string{"Idempotency-Key": "local-retry"}
+			const path = "/api/open/v1/send"
+			var sent openAPISendStatus
+			if code := api.doWithHeaders("POST", path, body, headers, &sent); code != 201 {
+				t.Fatalf("send HTTP %d", code)
+			}
+			var job string
+			if err := a.db.QueryRow("SELECT id FROM local_delivery_jobs WHERE source_id=? AND target_mailbox_id=? AND status='queued' AND last_error='mailbox_quota_exceeded'", sent.ID, full.ID).Scan(&job); err != nil {
+				t.Fatal(err)
+			}
+			if scenario == "mixed" {
+				stamp := queueTimestamp(a.now())
+				if _, err := a.db.Exec(`INSERT INTO delivery_events(id,external_id,provider,queue_id,sent_message_id,recipient,status,occurred_at,created_at)
+					VALUES('receipt','receipt','relay',?,?,?,'delivered',?,?)`, sent.QueueID, sent.ID, external, stamp, stamp); err != nil {
+					t.Fatal(err)
+				}
+			} else if sent.Status != "partial" {
+				t.Errorf("send status=%s, want partial", sent.Status)
+			}
+			check := func(want string, receipts int) {
+				t.Helper()
+				var detail, replay openAPISendStatus
+				if api.do("GET", path+"/"+sent.ID, nil, &detail) != 200 || api.doWithHeaders("POST", path, body, headers, &replay) != 200 {
+					t.Fatal("failed to read send detail or replay")
+				}
+				if detail.Status != want || replay.Status != want || replay.ID != sent.ID || len(detail.RecipientStatuses) != receipts || !reflect.DeepEqual(detail.RecipientStatuses, replay.RecipientStatuses) {
+					t.Errorf("detail=%s replay=%s receipts=%d, want %s with %d receipts", detail.Status, replay.Status, len(detail.RecipientStatuses), want, receipts)
+				}
+				if scenario == "mixed" {
+					var page struct{ Items []openAPISendStatus }
+					if api.do("GET", path, nil, &page) != 200 || len(page.Items) != 1 || page.Items[0].Status != want || page.Items[0].QueueStatus != detail.QueueStatus {
+						t.Errorf("send list does not match expected %s status", want)
+					}
+				}
+			}
+			check("partial", 1)
+			if _, err := a.db.Exec("UPDATE mailboxes SET quota_mb=2 WHERE id=?", full.ID); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := a.db.Exec("UPDATE local_delivery_jobs SET next_attempt_at='' WHERE id=?", job); err != nil {
+				t.Fatal(err)
+			}
+			a.processLocalDelivery(t.Context(), job)
+			check("delivered", 2)
+		})
+	}
+}
+
 func TestOpenAPISendListMatchesMixedDeliveryDetail(t *testing.T) {
 	a, admin, box := newAdminPaginationTest(t)
 	a.updateConfig(func(cfg *Config) { cfg.SMTPHost = "127.0.0.1" })
@@ -57,6 +135,11 @@ func TestOpenAPISendListMatchesMixedDeliveryDetail(t *testing.T) {
 	check("partial", 2)
 	receipt("smtp", second, "delivered")
 	check("delivered", 3)
+	if _, err := a.db.Exec(`INSERT INTO local_delivery_jobs(id,source_id,target_mailbox_id,payload,status,next_attempt_at,created_at,updated_at)
+		VALUES('remaining',?,'another','','sending','','','')`, sentID); err != nil {
+		t.Fatal(err)
+	}
+	check("partial", 3)
 	receipt("local", box.Address, "failed")
 	check("failed", 3)
 	receipt("local", box.Address, "delivered")

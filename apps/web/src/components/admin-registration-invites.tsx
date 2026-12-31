@@ -14,10 +14,11 @@ import { refreshAfterWrite } from "@/lib/query-cache"
 import { copyToClipboard } from "@/lib/clipboard"
 import { formatDate } from "@/lib/utils"
 import { toast } from "@/hooks/use-toast"
-import { Empty } from "@/components/admin-fields"
+import { AdminRetryAlert, AdminRetryButton, Empty } from "@/components/admin-fields"
 import { clientPageSize } from "@/components/admin-config"
 import { ConfirmDialog } from "@/components/confirm-dialog"
 import { Badge } from "@/components/ui/badge"
+import { ActionLabel } from "@/components/action-label"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
@@ -63,6 +64,9 @@ function InviteList({ generation }: { generation: number }) {
   const invites = useQuery({
     queryKey: pageKey,
     queryFn: ({ signal }) => adminApi.registrationInvites(cursor, clientPageSize, signal),
+    // 注册会在列表外消耗次数。切回标签页或返回已缓存的游标页时都要重新核对余量。
+    staleTime: 0,
+    refetchOnWindowFocus: true,
   })
   const nextCursor = invites.data?.nextCursor
   // 刷新被拒绝时 React Query 仍保留旧页数据，不能继续显示或复制邀请码。
@@ -190,7 +194,7 @@ function InviteList({ generation }: { generation: number }) {
                       type="button"
                       variant="ghost"
                       size="icon"
-                      className="h-8 w-8"
+                      className="size-8"
                       title={uiText("复制邀请码")}
                       aria-label={uiText("复制邀请码")}
                       disabled={busy || reading || !usableInvite(item)}
@@ -238,9 +242,9 @@ function InviteList({ generation }: { generation: number }) {
                 <TableCell>
                   <Button
                     type="button"
-                    variant="ghost"
+                    variant="destructive"
                     size="icon"
-                    className="text-destructive hover:bg-destructive/10 hover:text-destructive"
+                    className="size-8"
                     disabled={busy || reading}
                     title={uiText("删除邀请码")}
                     aria-label={uiText("删除邀请码")}
@@ -258,26 +262,20 @@ function InviteList({ generation }: { generation: number }) {
       {invites.isError && (
         <div
           role="alert"
-          className="flex flex-wrap items-center justify-center gap-3 rounded-lg border border-destructive/25 bg-destructive/5 p-3 text-sm text-destructive dark:text-rose-300"
+          className="flex flex-wrap items-center justify-center gap-3 rounded-lg border border-destructive/25 bg-destructive/5 p-3 text-sm wrap-anywhere text-destructive"
         >
           {uiText("无法加载邀请码")}
-          <Button
-            type="button"
-            variant="outline"
-            size="sm"
-            disabled={invites.isFetching}
-            onClick={() => void invites.refetch()}
-          >
-            {uiText("重试")}
-          </Button>
+          <AdminRetryButton disabled={invites.isFetching} onClick={() => void invites.refetch()} />
         </div>
       )}
       {invites.isSuccess && invitePage === 1 && items.length === 0 && (
         <Empty text={uiText("暂无邀请码")} />
       )}
       {(invitePage > 1 || nextCursor) && (
-        <div className="flex items-center justify-end gap-2 text-xs text-muted-foreground">
-          {uiText("第 {0} 页", [invitePage])}
+        <div className="@container flex flex-wrap items-center justify-end gap-2">
+          <span className="min-w-0 text-right text-xs wrap-anywhere tabular-nums text-muted-foreground @max-[14rem]:w-full">
+            {uiText("第 {0} 页", [invitePage])}
+          </span>
           <Button
             type="button"
             variant="outline"
@@ -483,9 +481,8 @@ function CreateInviteDialog({
       }}
     >
       <DialogTrigger asChild>
-        <Button type="button" size="sm" disabled={busy}>
-          <Plus className="h-4 w-4" />
-          {uiText("创建邀请码")}
+        <Button type="button" size="sm" className="min-w-0 max-w-full" disabled={busy}>
+          <ActionLabel icon={Plus}>{uiText("创建邀请码")}</ActionLabel>
         </Button>
       </DialogTrigger>
       <DialogContent closeDisabled={create.isPending} aria-busy={create.isPending}>
@@ -539,18 +536,12 @@ function CreateInviteDialog({
               itemLabel={(group) => group.name}
             />
             {groups.isError ? (
-              <div role="alert" className="flex items-center gap-2 text-sm text-destructive">
+              <AdminRetryAlert
+                disabled={groups.isFetching || busy}
+                onClick={() => void groups.refetch()}
+              >
                 {uiText("用户组加载失败")}
-                <Button
-                  type="button"
-                  variant="outline"
-                  size="sm"
-                  disabled={groups.isFetching || busy}
-                  onClick={() => void groups.refetch()}
-                >
-                  {uiText("重试")}
-                </Button>
-              </div>
+              </AdminRetryAlert>
             ) : staleGroup ? (
               <p role="alert" className="text-sm text-destructive">
                 {uiText("用户组已变化，请重新选择用户组。")}
@@ -564,10 +555,15 @@ function CreateInviteDialog({
               onClick={() => setCreateOpen(false)}
               disabled={create.isPending}
             >
-              {uiText("取消")}
+              <span className="truncate">{uiText("取消")}</span>
             </Button>
-            <Button type="submit" disabled={busy || unavailable}>
-              {create.isPending ? uiText("创建中...") : uiText("创建")}
+            <Button type="submit" className="min-w-0 max-w-full" disabled={busy || unavailable}>
+              <ActionLabel
+                icon={Plus}
+                pendingText={create.isPending ? uiText("创建中...") : undefined}
+              >
+                {uiText("创建")}
+              </ActionLabel>
             </Button>
           </DialogFooter>
         </form>

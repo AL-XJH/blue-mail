@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"errors"
+	"slices"
 	"strconv"
 	"time"
 	_ "time/tzdata" // Portable IANA zones, including minimal container images.
@@ -54,17 +55,28 @@ type backupScheduleView struct {
 	LastErrorCode string     `json:"lastErrorCode,omitempty"`
 }
 
-func parseBackupSchedule(clock, zone string) (int, *time.Location, error) {
+func parseBackupScheduleFields(clock, zone string) (int, error) {
 	if len(clock) != 5 || clock[2] != ':' || clock[0] < '0' || clock[0] > '9' || clock[1] < '0' || clock[1] > '9' || clock[3] < '0' || clock[3] > '9' || clock[4] < '0' || clock[4] > '9' || zone == "" || zone == "Local" || len(zone) > 128 {
-		return 0, nil, errBackupInvalid
+		return 0, errBackupInvalid
 	}
 	hour, e1 := strconv.Atoi(clock[:2])
 	minute, e2 := strconv.Atoi(clock[3:])
-	loc, e3 := time.LoadLocation(zone)
-	if e1 != nil || e2 != nil || e3 != nil || hour > 23 || minute > 59 {
+	if e1 != nil || e2 != nil || hour > 23 || minute > 59 {
+		return 0, errBackupInvalid
+	}
+	return hour*60 + minute, nil
+}
+
+func parseBackupSchedule(clock, zone string) (int, *time.Location, error) {
+	wall, err := parseBackupScheduleFields(clock, zone)
+	if err != nil {
+		return 0, nil, err
+	}
+	loc, err := time.LoadLocation(zone)
+	if err != nil {
 		return 0, nil, errBackupInvalid
 	}
-	return hour*60 + minute, loc, nil
+	return wall, loc, nil
 }
 
 // Both resolvers search the same 36 real hours around local noon. Direct
@@ -114,7 +126,12 @@ func (a *App) loadBackupSchedules(ctx context.Context) (backupSchedules, string,
 		if p.DestinationID == "" || seen[p.DestinationID] || p.Generation == "" {
 			return state, "", errBackupInvalid
 		}
-		if err := validateBackupSchedulePeriod(p); err != nil {
+		// A zone alias can disappear after a host migration. Resolve it only
+		// when validating a change or computing this plan's occurrences.
+		if _, err := parseBackupScheduleFields(p.Time, p.Timezone); err != nil {
+			return state, "", err
+		}
+		if err := validateBackupPeriodFields(p); err != nil {
 			return state, "", err
 		}
 		if p.Enabled && (p.NextRunAt == nil || p.Recipient == "" || p.Fingerprint == "") {
@@ -147,12 +164,29 @@ type backupScheduleChange struct {
 	plan          backupSchedule
 }
 
+// Weekdays are validated as unique and the scheduler ignores their order.
+func (p backupSchedule) sameActiveSchedule(other backupSchedule) bool {
+	if !p.Enabled || !other.Enabled || p.DestinationID != other.DestinationID ||
+		p.Fingerprint != other.Fingerprint || p.Recipient != other.Recipient ||
+		backupSchedulePeriod(p) != backupSchedulePeriod(other) || p.Time != other.Time || p.Timezone != other.Timezone ||
+		p.Minute != other.Minute || p.DayOfMonth != other.DayOfMonth || len(p.Weekdays) != len(other.Weekdays) ||
+		p.Interval != other.Interval || p.Unit != other.Unit {
+		return false
+	}
+	for _, day := range p.Weekdays {
+		if !slices.Contains(other.Weekdays, day) {
+			return false
+		}
+	}
+	return true
+}
+
 // Preview and save must resolve the same destination, configuration revision
 // and existing interval anchor. Only save commits the resulting change.
 func (a *App) prepareBackupSchedule(ctx context.Context, id string, req backupScheduleRequest) (*backupScheduleChange, error) {
 	plan := backupSchedule{DestinationID: id, Enabled: req.Enabled, Time: req.Time, Timezone: req.Timezone,
 		Period: req.Period, Minute: req.Minute, Weekdays: append([]int(nil), req.Weekdays...),
-		DayOfMonth: req.DayOfMonth, Interval: req.Interval, Unit: req.Unit, Generation: newID("bsg")}
+		DayOfMonth: req.DayOfMonth, Interval: req.Interval, Unit: req.Unit}
 	if plan.Period == "hourly" || plan.Period == "interval" {
 		if plan.Time == "" {
 			plan.Time = "00:00"
@@ -236,11 +270,22 @@ func (a *App) prepareBackupSchedule(ctx context.Context, id string, req backupSc
 		if req.ExpectedRecipient != recipient {
 			return nil, errBackupConflict
 		}
-		next, err := nextBackupSchedulePeriod(a.now(), plan)
-		if err != nil {
-			return nil, err
+		plan.Recipient, plan.Fingerprint = recipient, backupTargetFingerprint(*target)
+		if index >= 0 && plan.sameActiveSchedule(state.Items[index]) {
+			// A due run may still be waiting for queue capacity. Only admission
+			// should advance it, using the same generation for deduplication.
+			old := state.Items[index]
+			plan.NextRunAt, plan.Generation = old.NextRunAt, old.Generation
+		} else {
+			next, err := nextBackupSchedulePeriod(a.now(), plan)
+			if err != nil {
+				return nil, err
+			}
+			plan.NextRunAt = &next
 		}
-		plan.Recipient, plan.Fingerprint, plan.NextRunAt = recipient, backupTargetFingerprint(*target), &next
+	}
+	if plan.Generation == "" {
+		plan.Generation = newID("bsg")
 	}
 	if index < 0 {
 		state.Items = append(state.Items, plan)

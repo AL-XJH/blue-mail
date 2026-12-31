@@ -1,8 +1,38 @@
-import { CircleAlert, Inbox, LoaderCircle } from "lucide-react"
+import { CircleAlert, Inbox, LoaderCircle, RotateCcw } from "lucide-react"
 import { cn } from "@/lib/utils"
+import { ActionLabel } from "@/components/action-label"
+import { Button } from "@/components/ui/button"
 import { Skeleton } from "@/components/ui/skeleton"
 import { uiText, useLanguage as useUiLanguage } from "@/lib/language"
 import * as React from "react"
+
+export const adminDetailButtonClass =
+  "max-w-full justify-start px-0 align-middle underline hover:decoration-2 focus-visible:decoration-2"
+
+export const adminActionAlertClass =
+  "flex flex-wrap items-center gap-2 text-sm wrap-anywhere text-destructive"
+
+type RetryAction = {
+  disabled?: boolean
+  onClick: () => void
+}
+
+export function AdminRetryButton({ children, ...action }: RetryAction & { children?: string }) {
+  return (
+    <Button type="button" variant="outline" size="sm" className="min-w-0 max-w-full" {...action}>
+      <ActionLabel icon={RotateCcw}>{children ?? uiText("重试")}</ActionLabel>
+    </Button>
+  )
+}
+
+export function AdminRetryAlert({ children, ...action }: RetryAction & { children: string }) {
+  return (
+    <div role="alert" className={adminActionAlertClass}>
+      {children}
+      <AdminRetryButton {...action} />
+    </div>
+  )
+}
 
 export function InfoLine({ label, value }: { label: string; value: React.ReactNode }) {
   useUiLanguage()
@@ -40,7 +70,7 @@ export function Empty({
           ? "flex-col border-dashed bg-muted/20 py-7 text-muted-foreground"
           : "py-4",
         loading && "border-brand/15 bg-brand-soft/40 text-brand-strong",
-        failed && "border-destructive/25 bg-destructive/5 text-destructive dark:text-rose-300"
+        failed && "border-destructive/25 bg-destructive/5 text-destructive"
       )}
     >
       <span

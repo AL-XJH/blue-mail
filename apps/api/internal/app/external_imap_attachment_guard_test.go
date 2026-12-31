@@ -345,7 +345,7 @@ func TestExternalIMAPRemoteRawDownloadRequiresBody(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			conn, peer := net.Pipe()
 			trace := &remoteAttachmentTestTrace{}
-			client := imapclient.New(conn, &imapclient.Options{DebugWriter: trace})
+			client := imapclient.New(&imapCommandTraceConn{conn, trace}, nil)
 			defer client.Close()
 			defer peer.Close()
 			_ = peer.SetDeadline(time.Now().Add(5 * time.Second))
@@ -518,16 +518,23 @@ func TestExternalIMAPRemoteMessageKeepsAttachmentUIDValidity(t *testing.T) {
 	}
 }
 
-// DebugWriter receives traffic from both the test client and its reader goroutine.
+// DebugWriter mixes responses and commands. A response split mid-line can
+// hide the next command, so record only client writes before sending them.
+type imapCommandTraceConn struct {
+	net.Conn
+	trace *remoteAttachmentTestTrace
+}
+
+func (c *imapCommandTraceConn) Write(p []byte) (int, error) {
+	c.trace.mu.Lock()
+	c.trace.buf.Write(p)
+	c.trace.mu.Unlock()
+	return c.Conn.Write(p)
+}
+
 type remoteAttachmentTestTrace struct {
 	mu  sync.Mutex
 	buf bytes.Buffer
-}
-
-func (tr *remoteAttachmentTestTrace) Write(p []byte) (int, error) {
-	tr.mu.Lock()
-	defer tr.mu.Unlock()
-	return tr.buf.Write(p)
 }
 
 func (tr *remoteAttachmentTestTrace) takeCommands() []string {
@@ -555,7 +562,7 @@ func TestExternalIMAPRemoteAttachmentRange(t *testing.T) {
 		t.Fatal(err)
 	}
 	trace := &remoteAttachmentTestTrace{}
-	client := newDeliveryIMAPClientWithOptions(t, nil, &imapclient.Options{DebugWriter: trace})
+	client := newDeliveryIMAPClientWithTrace(t, nil, trace)
 	raw := "From: Alice <a@example.test>\r\nSubject: report\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=xyz\r\n\r\n" +
 		"--xyz\r\nContent-Type: text/plain\r\n\r\nnotes\r\n" +
 		"--xyz\r\nContent-Type: text/html\r\nContent-Disposition: attachment; filename=report.html\r\nContent-Transfer-Encoding: base64\r\n\r\naGVsbG8gd29ybGQ=\r\n--xyz--\r\n"

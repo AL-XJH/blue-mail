@@ -91,6 +91,17 @@ func (b *contactImportBatch) add(row int, entry contactImportEntry, problem stri
 	return nil
 }
 
+// Reject the whole record but count each address against the same limits
+// as individual field validation failures.
+func (b *contactImportBatch) rejectRecord(row, addresses int, problem string) error {
+	for range max(1, addresses) {
+		if err := b.add(row, contactImportEntry{}, problem); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 var contactCSVUnescape = strings.NewReplacer("\\\\", "\\", "\\;", ";")
 
 // Split before unescaping, so group names containing the delimiter survive
@@ -128,34 +139,33 @@ func contactCSVField(value string) string {
 }
 
 func parseContactUploadCSV(data string, b *contactImportBatch) error {
-	// Bound csv.Reader's per-column metadata even on a delimiter-only upload.
-	if strings.Count(data, ",") > 250000 {
+	// Within the original allocation budget, keep reporting mismatched rows
+	// individually. Above it, check actual record widths before allocating.
+	if strings.Count(data, ",") > 250000 && contactCSVTooWide(data, ',', false) {
 		return errContactImportLimit
 	}
 	reader := csv.NewReader(strings.NewReader(data))
 	header, err := reader.Read()
-	if err != nil || len(header) > 256 {
+	if err != nil || len(header) > maxContactCSVColumns {
 		return errors.New("invalid CSV header")
 	}
 	fields := make(map[string]int)
 	var emails []int
 	for i, col := range header {
-		key := strings.ToLower(strings.TrimSpace(col))
-		switch key {
-		case "email", "e-mail", "email address", "e-mail address", "邮箱", "电子邮件", "电子邮箱", "邮箱地址", "电子邮件地址", "e-mail 1 - value", "e-mail 2 - value", "e-mail 3 - value", "email 1 - value", "email 2 - value", "email 3 - value":
+		key := contactCSVColumn(col)
+		if key == "" {
+			// File uploads also accept group columns and two legacy email aliases.
+			switch strings.ToLower(strings.TrimSpace(col)) {
+			case "电子邮件", "邮箱地址":
+				key = "email1"
+			case "groups", "group", "categories", "分组", "标签":
+				key = "groups"
+			default:
+				continue
+			}
+		}
+		if strings.HasPrefix(key, "email") {
 			emails = append(emails, i)
-			continue
-		case "name", "full name", "display name", "姓名", "名称":
-			key = "name"
-		case "note", "notes", "备注":
-			key = "note"
-		case "groups", "group", "categories", "分组", "标签":
-			key = "groups"
-		case "first name", "given name", "名":
-			key = "first"
-		case "last name", "family name", "姓":
-			key = "last"
-		default:
 			continue
 		}
 		if _, ok := fields[key]; ok {
@@ -176,7 +186,17 @@ func parseContactUploadCSV(data string, b *contactImportBatch) error {
 			if !errors.As(err, &parseErr) {
 				return errors.New("invalid CSV")
 			}
-			if err := b.add(parseErr.StartLine, contactImportEntry{}, "invalid CSV record"); err != nil {
+			// Only a field count mismatch returns a complete record. Other
+			// parse errors can leave a partial row with ambiguous columns.
+			addresses := 0
+			if parseErr.Err == csv.ErrFieldCount {
+				for _, i := range emails {
+					if i < len(record) && strings.TrimSpace(record[i]) != "" {
+						addresses++
+					}
+				}
+			}
+			if err := b.rejectRecord(parseErr.StartLine, addresses, "invalid CSV record"); err != nil {
 				return err
 			}
 			continue

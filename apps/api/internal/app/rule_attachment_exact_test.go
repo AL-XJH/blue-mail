@@ -31,6 +31,10 @@ func TestRuleAttachmentExactOperatorsUsePerAttachmentValues(t *testing.T) {
 		if got := ruleConditionMatches(condition, msg); got != want {
 			t.Errorf("%s: attachment %s %q = %v, want %v", label, operator, value, got, want)
 		}
+		batch, err := a.matchingRuleMessagesByIDs(ctx, []string{msg.ID}, MailRule{Conditions: []MailRuleCondition{condition}})
+		if err != nil || (len(batch) == 1) != want {
+			t.Errorf("batch: attachment %s %q matches=%d want=%v err=%v", operator, value, len(batch), want, err)
+		}
 	}
 	check := func(label string, msg ruleMessage) {
 		t.Helper()
@@ -48,16 +52,7 @@ func TestRuleAttachmentExactOperatorsUsePerAttachmentValues(t *testing.T) {
 	if !ok {
 		t.Fatal("ruleMessageByID failed")
 	}
-	// 批量路径是「应用到现有邮件」真正走的那条；两条路径必须都填 AttachmentValues。
-	batch, err := a.ruleMessagesByIDs(ctx, []string{withAttachment})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(batch) != 1 {
-		t.Fatalf("batch messages=%d", len(batch))
-	}
 	check("single", single)
-	check("batch", batch[0])
 
 	empty, ok := a.ruleMessageByID(ctx, withoutAttachment)
 	if !ok {

@@ -4,8 +4,93 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 )
+
+func TestApplyRuleToExistingUsesFullHTMLBody(t *testing.T) {
+	a, client, box := newAdminPaginationTest(t)
+	a.updateConfig(func(cfg *Config) { cfg.MaildirRoot = t.TempDir() })
+	ctx := t.Context()
+	const keyword = "已结清"
+	html := "<p>" + strings.Repeat("单", 199) + "已<b>结清</b></p>"
+	preview := snippetFrom("", html)
+	if strings.Contains(preview, keyword) || !strings.HasSuffix(preview, "…") {
+		t.Fatal("fixture needs the keyword beyond the preview")
+	}
+	seed := func(name, text, markup, snippet string) string {
+		t.Helper()
+		id, _, _ := insertInboxMessage(t, a, ctx, box.ID, "<"+name+"@example.test>", false)
+		if _, err := a.db.Exec(`UPDATE messages SET body_text=?,body_html=?,snippet=? WHERE id=?`, text, markup, snippet, id); err != nil {
+			t.Fatal(err)
+		}
+		return id
+	}
+	legacy := seed("legacy", "", html, "")
+	plain := seed("plain", "未付", html, "未付")
+	hidden := seed("hidden", "", `<p hidden>已结清</p><a href="/已结清">未付</a>`, "")
+	partial := seed("partial", "", "", preview)
+	if err := a.rebuildHTMLOnlyMessageSnippets(ctx); err != nil {
+		t.Fatal(err)
+	}
+	var got string
+	if err := a.db.QueryRow("SELECT snippet FROM messages WHERE id=?", legacy).Scan(&got); err != nil || got != preview {
+		t.Fatalf("rebuilt preview mismatch: %v", err)
+	}
+	cond := MailRuleCondition{Field: "body", Operator: "contains", Value: keyword}
+	msg, ok := a.ruleMessageByID(ctx, legacy, MailRule{Conditions: []MailRuleCondition{cond}})
+	wantText, _ := maildirMessageBodies("", html)
+	if !ok || msg.BodyText != wantText || !ruleConditionMatches(cond, msg) {
+		t.Error("single-message rule missed visible text beyond the preview")
+	}
+	apply := func(operator, action string, want int64) {
+		t.Helper()
+		cond.Operator = operator
+		var rule MailRule
+		code := client.do("POST", "/api/me/rules", map[string]any{
+			"mailboxId": box.ID, "name": action, "applyToExisting": true, "matchMode": "all",
+			"conditions": []MailRuleCondition{{Field: "subject", Operator: "equals", Value: "invariant"}, cond},
+			"actions":    []MailRuleAction{{Type: action}},
+		}, &rule)
+		if code != http.StatusCreated || rule.AppliedExistingCount != want || rule.AppliedExistingFailed != 0 {
+			t.Errorf("%s: status=%d applied=%d want=%d failed=%d", operator, code, rule.AppliedExistingCount, want, rule.AppliedExistingFailed)
+		}
+	}
+	apply("contains", "star", 1)
+	apply("not-contains", "trash", 2)
+	for _, tc := range []struct {
+		id, folder string
+		starred    int
+	}{{legacy, "Inbox", 1}, {plain, "Trash", 0}, {hidden, "Trash", 0}, {partial, "Inbox", 0}} {
+		var folder string
+		var starred int
+		err := a.db.QueryRow(`SELECT f.name,m.is_starred FROM messages m JOIN folders f ON f.id=m.folder_id WHERE m.id=?`, tc.id).Scan(&folder, &starred)
+		if err != nil || folder != tc.folder || starred != tc.starred {
+			t.Errorf("got (%s,%d), want (%s,%d): %v", folder, starred, tc.folder, tc.starred, err)
+		}
+	}
+}
+
+func TestRuleBodyWithOnlyTruncatedSnippet(t *testing.T) {
+	// Word boundaries can leave one unused character before the ellipsis.
+	for _, tail := range []string{" next", "扩展"} {
+		var msg ruleMessage
+		msg.Snippet = snippetFrom(strings.Repeat("单", messageSnippetLimit-1)+tail, "")
+		for _, tc := range []struct {
+			operator, value string
+			want            bool
+		}{
+			{"contains", "单", true}, {"starts-with", "单", true}, {"contains", "…", false},
+			{"not-contains", "next", false}, {"not-equals", "other", false},
+			{"equals", msg.Snippet, false}, {"ends-with", "…", false},
+		} {
+			cond := MailRuleCondition{Field: "body", Operator: tc.operator, Value: tc.value}
+			if got := ruleConditionMatches(cond, msg); got != tc.want {
+				t.Errorf("tail %q operator %s: got %v, want %v", tail, tc.operator, got, tc.want)
+			}
+		}
+	}
+}
 
 // 「应用到已有邮件」改成按批取详情之后，仍要匹配并作用于所有命中邮件。
 func TestApplyRuleToExistingMatchesWholeMailboxInBatches(t *testing.T) {

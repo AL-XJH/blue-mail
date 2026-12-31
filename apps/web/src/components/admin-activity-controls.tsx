@@ -1,11 +1,9 @@
 import { adminApi } from "@/lib/admin-api"
 import * as React from "react"
 import { useQuery, type UseInfiniteQueryResult } from "@tanstack/react-query"
-import { RefreshCcw } from "lucide-react"
 import { uiText } from "@/lib/language"
-import { useMinSpin } from "@/lib/use-min-spin"
-import { cn } from "@/lib/utils"
-import { Empty, ListSkeleton } from "@/components/admin-fields"
+import { AdminRetryButton, Empty, ListSkeleton } from "@/components/admin-fields"
+import { RefreshIcon } from "@/components/refresh-icon"
 import { Button } from "@/components/ui/button"
 import {
   Select,
@@ -29,7 +27,6 @@ type ActivityQuery = Pick<
 
 export function RefreshActivity({ query, pending }: { query: ActivityQuery; pending: boolean }) {
   const refreshing = query.isFetching && !query.isFetchingNextPage
-  const spinning = useMinSpin(refreshing)
   const label = refreshing ? uiText("刷新中...") : uiText("刷新")
   return (
     <Button
@@ -41,7 +38,7 @@ export function RefreshActivity({ query, pending }: { query: ActivityQuery; pend
       disabled={pending || query.isFetching}
       onClick={() => void query.refetch({ cancelRefetch: false })}
     >
-      <RefreshCcw className={cn("h-4 w-4", spinning && "animate-spin")} />
+      <RefreshIcon active={refreshing} />
     </Button>
   )
 }
@@ -63,16 +60,14 @@ export function ActivityFooter({
   if (query.isError) {
     return (
       <div className="flex flex-wrap items-center justify-center gap-3 rounded-lg border border-destructive/25 bg-destructive/5 p-3">
-        <span role="alert" className="text-sm text-destructive dark:text-rose-300">
+        <span role="alert" className="min-w-0 text-sm wrap-anywhere text-destructive">
           {nextFailed
             ? uiText("下一页加载失败")
             : hasRows
               ? uiText("刷新失败，当前显示上次加载的数据。")
               : uiText("无法加载{0}", [name])}
         </span>
-        <Button
-          variant="outline"
-          size="sm"
+        <AdminRetryButton
           disabled={pending || query.isFetching}
           onClick={() =>
             nextFailed
@@ -81,7 +76,7 @@ export function ActivityFooter({
           }
         >
           {nextFailed ? uiText("重试加载更多") : hasRows ? uiText("重试刷新") : uiText("重试")}
-        </Button>
+        </AdminRetryButton>
       </div>
     )
   }

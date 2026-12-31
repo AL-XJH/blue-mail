@@ -58,7 +58,7 @@ export function AccountHeader({
           type="button"
           variant="ghost"
           size="icon"
-          className="size-8 rounded-lg text-muted-foreground"
+          className="size-8"
           aria-label={uiText(action === "settings" ? "设置" : "返回邮箱")}
           onClick={onAction}
         >

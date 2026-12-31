@@ -12,6 +12,7 @@ import {
   Mailbox,
 } from "@/lib/api"
 import { Button } from "@/components/ui/button"
+import { ActionLabel } from "@/components/action-label"
 import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
 import { Checkbox } from "@/components/ui/checkbox"
@@ -404,7 +405,7 @@ export default function RuleForm({
       {(invalidSize >= 0 || incompleteConditions || incompleteActions) && (
         <div
           role="alert"
-          className="border-t border-destructive/20 bg-destructive/5 px-4 py-2 text-sm text-destructive sm:px-6 dark:text-rose-300"
+          className="border-t border-destructive/20 bg-destructive/5 px-4 py-2 text-sm text-destructive sm:px-6"
         >
           {invalidSize >= 0
             ? uiText("请检查第 {0} 个条件的邮件大小。", [invalidSize + 1])
@@ -413,16 +414,20 @@ export default function RuleForm({
               : uiText("存在未填完整的动作，请补全或删除该行后再创建。")}
         </div>
       )}
-      <DialogFooter className="grid shrink-0 grid-cols-2 gap-2 border-t px-4 py-3 sm:flex sm:px-6">
+      <DialogFooter className="grid shrink-0 grid-cols-2 gap-2 border-t px-4 py-3 sm:flex sm:px-6 [&>button]:min-w-0">
         <Button
           type="button"
           variant="outline"
           disabled={creating}
           onClick={() => onOpenChange(false)}
         >
-          {uiText("取消")}
+          <span className="truncate">{uiText("取消")}</span>
         </Button>
-        <Button disabled={!canCreate}>{pending ? uiText("创建中...") : uiText("创建")}</Button>
+        <Button type="submit" disabled={!canCreate}>
+          <ActionLabel icon={Plus} pendingText={creating ? uiText("创建中...") : undefined}>
+            {uiText("创建")}
+          </ActionLabel>
+        </Button>
       </DialogFooter>
     </form>
   )
@@ -445,9 +450,8 @@ function RuleRowControls({
     <div className="col-span-full flex justify-end gap-1 md:col-span-1">
       <Button
         type="button"
-        variant="ghost"
+        variant="destructive"
         size="icon"
-        className="text-muted-foreground hover:bg-destructive/10 hover:text-destructive dark:hover:text-rose-300"
         aria-label={removeLabel}
         title={removeLabel}
         onClick={onRemove}

@@ -110,8 +110,8 @@ func TestExternalScheduledSend(t *testing.T) {
 			ctx := t.Context()
 			now := time.Now().UTC()
 			for _, batch := range []string{"", strings.Repeat("批", 128)} {
-				item := ScheduledSend{ID: newID("sched"), MailboxID: "a", SendAt: now, Status: "pending"}
-				ok, _, err := a.insertScheduledSend(ctx, "u", item, batch, "{}", queueTimestamp(now), nil)
+				item := ScheduledSend{MailboxID: "a", SendAt: now, Status: "pending"}
+				ok, _, err := a.insertScheduledSend(ctx, "u", &item, scheduledSendPayload{BatchID: batch}, queueTimestamp(now), nil)
 				if !ok || err != nil {
 					t.Fatal("insert", err)
 				}
@@ -122,6 +122,88 @@ func TestExternalScheduledSend(t *testing.T) {
 				if again, err := a.claimScheduledSend(ctx, item.ID, queueTimestamp(now)); err != nil || again != nil {
 					t.Fatal("claimed twice", err)
 				}
+			}
+		})
+	}
+}
+
+func TestExternalSingleDraftScheduleRetry(t *testing.T) {
+	for _, driver := range []string{databaseDriverPostgres, databaseDriverMySQL} {
+		t.Run(driver, func(t *testing.T) {
+			a := externalDraftFixture(t, driver)
+			ctx := t.Context()
+			draft, err := a.messageByID(ctx, "m", false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			now := time.Now().UTC()
+			item := ScheduledSend{MailboxID: draft.MailboxID, DraftID: draft.ID, SendAt: now.Add(time.Hour), Status: "pending"}
+			p := scheduledSendPayload{MailboxID: item.MailboxID, DraftID: item.DraftID, To: []string{"one@example.test"}, Subject: "edit", Text: "before"}
+			if ok, _, err := a.insertScheduledSend(ctx, "u", &item, p, queueTimestamp(now), draft); !ok || err != nil {
+				t.Fatal("insert", err)
+			}
+			edit := mailComposeInput{To: p.To, Text: "after", HTML: plainMailHTML("after")}
+			if err := a.refreshPendingScheduledSendContent(ctx, "u", draft.ID, edit, p.Subject, nil); err != nil {
+				t.Fatal(err)
+			}
+			p.Text, p.HTML = edit.Text, edit.HTML
+			for _, status := range []string{"pending", "sending"} {
+				if status == "sending" {
+					if claim, err := a.claimScheduledSend(ctx, item.ID, queueTimestamp(item.SendAt)); err != nil || claim == nil {
+						t.Fatal("claim", err)
+					}
+				}
+				retry := item
+				if ok, _, err := a.insertScheduledSend(ctx, "u", &retry, p, queueTimestamp(now), draft); ok || err != nil || retry.ID != item.ID {
+					t.Fatalf("%s retry inserted=%t same ID=%t err=%v", status, ok, retry.ID == item.ID, err)
+				}
+			}
+		})
+	}
+}
+
+func TestExternalScheduledBatchDraftEdit(t *testing.T) {
+	for _, driver := range []string{databaseDriverPostgres, databaseDriverMySQL} {
+		t.Run(driver, func(t *testing.T) {
+			a := externalDraftFixture(t, driver)
+			ctx := t.Context()
+			draft, err := a.messageByID(ctx, "m", false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			now := time.Now().UTC()
+			insert := func(recipient, text, draftID string) (bool, error) {
+				t.Helper()
+				item := ScheduledSend{MailboxID: draft.MailboxID, DraftID: draftID, SendAt: now.Add(time.Hour), Status: "pending"}
+				payload := scheduledSendPayload{MailboxID: item.MailboxID, DraftID: draftID, BatchID: "edit", To: []string{recipient}, Subject: "batch edit", Text: text, HTML: plainMailHTML(text)}
+				ok, capped, err := a.insertScheduledSend(ctx, "u", &item, payload, queueTimestamp(now), draft)
+				if capped {
+					t.Fatal("unexpected batch limit")
+				}
+				return ok, err
+			}
+			if ok, err := insert("first@example.test", "before", draft.ID); !ok || err != nil {
+				t.Fatal("head", ok, err)
+			}
+			r := httptest.NewRequest(http.MethodPost, "/api/mail/drafts/"+draft.ID, strings.NewReader(
+				`{"mailboxId":"a","subject":"batch edit","text":"after"}`))
+			rc := chi.NewRouteContext()
+			rc.URLParams.Add("id", draft.ID)
+			ctx = context.WithValue(ctx, chi.RouteCtxKey, rc)
+			ctx = context.WithValue(ctx, userContextKey, &User{ID: "u"})
+			w := httptest.NewRecorder()
+			a.handleSaveDraft(w, r.WithContext(ctx))
+			if w.Code != http.StatusOK {
+				t.Fatalf("save draft HTTP=%d, want 200", w.Code)
+			}
+			if ok, err := insert("late@example.test", "before", ""); ok || err != errMessageSourceChanged {
+				t.Fatal("stale", ok, err)
+			}
+			if ok, err := insert("late@example.test", "after", ""); !ok || err != nil {
+				t.Fatal("updated", ok, err)
+			}
+			if ok, err := insert("late@example.test", "after", ""); ok || err != nil {
+				t.Fatal("replay", ok, err)
 			}
 		})
 	}

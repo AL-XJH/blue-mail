@@ -225,7 +225,7 @@ export default function ProfileOverview({
                   <>
                     <Button
                       type="button"
-                      variant="ghost"
+                      variant="destructive"
                       size="sm"
                       onClick={() => setConfirmRemoveAvatar(true)}
                       disabled={avatarPending}

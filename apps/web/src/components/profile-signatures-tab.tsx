@@ -4,7 +4,13 @@ import SignaturesSection from "@/components/profile-signatures"
 
 type Props = Omit<
   ComponentProps<typeof SignaturesSection>,
-  "pending" | "onCreate" | "onUpdate" | "onSetDefault" | "onDelete"
+  | "pending"
+  | "creating"
+  | "pendingDefaultId"
+  | "onCreate"
+  | "onUpdate"
+  | "onSetDefault"
+  | "onDelete"
 >
 
 export default function SignaturesTab(props: Props) {
@@ -13,6 +19,8 @@ export default function SignaturesTab(props: Props) {
     <SignaturesSection
       {...props}
       pending={signatureWrites.pending}
+      creating={signatureWrites.creating}
+      pendingDefaultId={signatureWrites.pendingDefaultId}
       onCreate={(form) => signatureWrites.submit({ action: "create", form })}
       onUpdate={(id, changes) => signatureWrites.submit({ action: "update", id, changes })}
       onSetDefault={(id) => void signatureWrites.submit({ action: "default", id })}

@@ -9,6 +9,7 @@ import { errorMessage } from "@/lib/ui-errors"
 import { MESSAGE_DETAIL_QUERY_KEY } from "@/lib/query-cache"
 import { decodeMimeHeader, formatBytes, formatDate } from "@/lib/utils"
 import { useIsMobile } from "@/hooks/use-mobile"
+import { AdminRetryButton } from "@/components/admin-fields"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { Badge } from "@/components/ui/badge"
@@ -302,11 +303,9 @@ function AdminMessageDialog({
           </DialogTitle>
         </DialogHeader>
         {error && (
-          <div role="alert" className="space-y-3 text-sm">
+          <div role="alert" className="min-w-0 space-y-3 text-sm wrap-anywhere">
             <p>{uiText(error)}</p>
-            <Button variant="outline" onClick={onRetry}>
-              {uiText("重试")}
-            </Button>
+            <AdminRetryButton onClick={onRetry} />
           </div>
         )}
         {message && (
@@ -337,8 +336,8 @@ function AdminMessageDialog({
                   {message.attachments.map((attachment) => (
                     <Button
                       asChild
-                      variant="ghost"
-                      className="h-auto w-full justify-between bg-card p-3 text-sm font-normal"
+                      variant="outline"
+                      className="h-auto min-w-0 w-full justify-between p-3"
                       key={attachment.id}
                     >
                       <a
@@ -346,7 +345,7 @@ function AdminMessageDialog({
                         download={attachment.filename}
                       >
                         <span className="truncate">{attachment.filename}</span>
-                        <span className="text-muted-foreground">
+                        <span className="shrink-0 text-muted-foreground">
                           {formatBytes(attachment.sizeBytes)}
                         </span>
                       </a>

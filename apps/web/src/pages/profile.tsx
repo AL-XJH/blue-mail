@@ -488,7 +488,13 @@ export function ProfilePage() {
         void refreshAfterWrite(qc, ["me"])
       }
       toast({
-        title: uiText(uncertain ? "无法确认申请结果，请核对邮箱列表" : "申请失败"),
+        title: uiText(
+          uncertain
+            ? canAccessMail
+              ? "无法确认申请结果，请核对邮箱列表"
+              : "无法确认申请结果，请联系管理员核对申请的邮箱地址"
+            : "申请失败"
+        ),
         description: errorMessage(error),
         variant: "destructive",
       })
@@ -715,8 +721,15 @@ export function ProfilePage() {
           onRetry={() => {
             if (canAccessMail) void mailboxes.refetch()
           }}
-          mailboxes={canAccessMail ? mailboxes.data?.items || [] : []}
+          mailboxes={canAccessMail ? mailboxes.data?.items || [] : null}
           applyOptions={canApplyMailbox ? mailboxApplyOptions.data : undefined}
+          applyOptionsLoading={
+            canApplyMailbox && (mailboxApplyOptions.isPending || mailboxApplyOptions.isFetching)
+          }
+          applyOptionsFailed={canApplyMailbox && mailboxApplyOptions.isError}
+          onRetryApplyOptions={() => {
+            if (canApplyMailbox) void mailboxApplyOptions.refetch({ cancelRefetch: false })
+          }}
           applyPending={applying}
           mailboxQuota={
             user
@@ -733,14 +746,22 @@ export function ProfilePage() {
           externalImapEnabled={externalImapEnabled}
           externalGmailOAuthConfigured={externalGmailOAuthConfigured}
           externalOutlookOAuthConfigured={externalOutlookOAuthConfigured}
-          externalAccounts={externalImapAccounts.data?.items || []}
+          externalAccounts={watchExternalAccounts ? externalImapAccounts.data?.items || [] : []}
+          externalLoading={
+            externalImapAccounts.isPending ||
+            (externalImapAccounts.isError && externalImapAccounts.isFetching)
+          }
+          externalPaused={externalImapAccounts.isPaused}
           externalFailed={externalImapAccounts.isError}
+          onRetryExternal={() => {
+            if (watchExternalAccounts) void externalImapAccounts.refetch({ cancelRefetch: false })
+          }}
           onSelect={selectMailbox}
           onCopy={copy}
           onOpen={(id) => {
             if (!canAccessMail) return
             selectMailbox(id)
-            navigate("/")
+            navigate("/", { state: { openMailboxId: id } })
           }}
           onApply={async (payload, domainName) => {
             if (qc.isMutating(applications)) throw new Error("申请中")

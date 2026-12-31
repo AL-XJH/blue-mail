@@ -48,7 +48,7 @@ export function NewPasswordInput({
         aria-live="polite"
         className={cn(
           "flex items-start gap-1.5 text-xs leading-5 transition-colors",
-          problem ? "text-destructive dark:text-rose-300" : "text-muted-foreground"
+          problem ? "text-destructive" : "text-muted-foreground"
         )}
       >
         <span

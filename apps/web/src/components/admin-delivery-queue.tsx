@@ -3,7 +3,7 @@ import { StartupReady } from "@/components/route-startup"
 import * as React from "react"
 import { useIsMutating, useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
 import { useSearchParams } from "react-router-dom"
-import { Copy, RefreshCcw } from "lucide-react"
+import { Copy } from "lucide-react"
 import type { AdminDeliveryQueueItem } from "@/lib/api-types"
 import { uiMessage, uiText, useLanguage as useUiLanguage } from "@/lib/language"
 import { authSessionGeneration, useAuthSession } from "@/lib/auth-session"
@@ -11,14 +11,14 @@ import { refreshAfterWrite } from "@/lib/query-cache"
 import { ApiError, deliveryErrorMessage, errorMessage } from "@/lib/ui-errors"
 import { copyToClipboard } from "@/lib/clipboard"
 import { cn, formatDate, formatDateTime } from "@/lib/utils"
-import { destructiveOutlineClass } from "@/components/admin-config"
 import { Input } from "@/components/ui/input"
-import { Empty, ListSkeleton } from "@/components/admin-fields"
+import { adminDetailButtonClass, Empty, ListSkeleton } from "@/components/admin-fields"
 import { PaginationBar } from "@/components/ui/pagination-bar"
 import { ConfirmDialog } from "@/components/confirm-dialog"
 import { StatusBadge, type StatusTone } from "@/components/status-badge"
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog"
 import { Switch } from "@/components/ui/switch"
+import { RefreshIcon } from "@/components/refresh-icon"
 import { Button } from "@/components/ui/button"
 import { Card, CardContent } from "@/components/ui/card"
 import {
@@ -405,7 +405,7 @@ function QueueView({ canUpdate, enabled, generation }: QueueProps & { generation
         type="button"
         variant="link"
         size="sm"
-        className="h-auto max-w-full justify-start p-0 text-left text-xs underline underline-offset-4 sm:text-sm"
+        className={adminDetailButtonClass}
         aria-haspopup="dialog"
         aria-label={uiText("查看任务详情：{0}", [item.id])}
         title={item.id}
@@ -414,8 +414,36 @@ function QueueView({ canUpdate, enabled, generation }: QueueProps & { generation
           setDetail(item)
         }}
       >
-        <span className="truncate">{item.id}</span>
+        <span className="truncate py-1">{item.id}</span>
       </Button>
+    )
+  }
+  function taskActions(item: AdminDeliveryQueueItem) {
+    return (
+      <div className={cn("flex flex-wrap", isMobile ? "mt-3 gap-2" : "justify-end gap-1")}>
+        {canUpdate && retryable(item) && (
+          <Button
+            size="sm"
+            variant="outline"
+            className="max-w-full"
+            onClick={() => submit(item, true)}
+            disabled={pending || unavailable}
+          >
+            <span className="truncate">{uiText("重试")}</span>
+          </Button>
+        )}
+        {canUpdate && cancellable(item) && (
+          <Button
+            size="sm"
+            variant="destructive"
+            className="max-w-full"
+            onClick={() => setConfirmCancel(item)}
+            disabled={pending || unavailable}
+          >
+            <span className="truncate">{uiText("取消")}</span>
+          </Button>
+        )}
+      </div>
     )
   }
   return (
@@ -423,7 +451,7 @@ function QueueView({ canUpdate, enabled, generation }: QueueProps & { generation
       <CardContent className="space-y-4 p-6">
         <StartupReady waiting={queue.isLoading} />
         <div className="flex flex-wrap items-center justify-between gap-3">
-          <div className="grid flex-1 grid-cols-2 gap-3 sm:flex sm:items-center">
+          <div className="grid w-full min-w-0 grid-cols-2 gap-3 sm:flex sm:w-auto sm:max-w-full sm:grow sm:items-center">
             <Select
               disabled={!!queueId}
               value={sendLookup ? "send" : queueId ? "all" : type}
@@ -493,11 +521,14 @@ function QueueView({ canUpdate, enabled, generation }: QueueProps & { generation
             type="button"
             variant="outline"
             size="sm"
+            className="min-w-0 max-w-full"
             onClick={() => void queue.refetch()}
             disabled={queue.isFetching}
           >
-            <RefreshCcw className={cn("h-4 w-4", queue.isFetching && "animate-spin")} />
-            {queue.isFetching ? uiText("刷新中...") : uiText("刷新")}
+            <RefreshIcon active={queue.isFetching} />
+            <span className="truncate">
+              {queue.isFetching ? uiText("刷新中...") : uiText("刷新")}
+            </span>
           </Button>
         </div>
         <QueueSearch
@@ -559,29 +590,7 @@ function QueueView({ canUpdate, enabled, generation }: QueueProps & { generation
                     <div className="line-clamp-2 text-destructive">{queueError(item)}</div>
                   )}
                 </div>
-                <div className="mt-3 flex gap-2">
-                  {canUpdate && retryable(item) && (
-                    <Button
-                      size="sm"
-                      variant="outline"
-                      onClick={() => submit(item, true)}
-                      disabled={pending || unavailable}
-                    >
-                      {uiText("重试")}
-                    </Button>
-                  )}
-                  {canUpdate && cancellable(item) && (
-                    <Button
-                      size="sm"
-                      variant="outline"
-                      className={destructiveOutlineClass}
-                      onClick={() => setConfirmCancel(item)}
-                      disabled={pending || unavailable}
-                    >
-                      {uiText("取消")}
-                    </Button>
-                  )}
-                </div>
+                {taskActions(item)}
               </div>
             ))}
           </div>
@@ -625,31 +634,7 @@ function QueueView({ canUpdate, enabled, generation }: QueueProps & { generation
                   <TableCell className="text-muted-foreground">
                     {formatDate(item.updatedAt)}
                   </TableCell>
-                  <TableCell>
-                    <div className="flex justify-end gap-1">
-                      {canUpdate && retryable(item) && (
-                        <Button
-                          size="sm"
-                          variant="outline"
-                          onClick={() => submit(item, true)}
-                          disabled={pending || unavailable}
-                        >
-                          {uiText("重试")}
-                        </Button>
-                      )}
-                      {canUpdate && cancellable(item) && (
-                        <Button
-                          size="sm"
-                          variant="outline"
-                          className={destructiveOutlineClass}
-                          onClick={() => setConfirmCancel(item)}
-                          disabled={pending || unavailable}
-                        >
-                          {uiText("取消")}
-                        </Button>
-                      )}
-                    </div>
-                  </TableCell>
+                  <TableCell>{taskActions(item)}</TableCell>
                 </TableRow>
               ))}
             </TableBody>
@@ -677,7 +662,7 @@ function QueueView({ canUpdate, enabled, generation }: QueueProps & { generation
             onPageChange={setPage}
           />
         ) : (
-          <div className="mt-4 flex flex-wrap items-center justify-center gap-2">
+          <div className="@container mt-4 flex flex-wrap items-center justify-center gap-2">
             <Button
               type="button"
               variant="outline"
@@ -687,7 +672,7 @@ function QueueView({ canUpdate, enabled, generation }: QueueProps & { generation
             >
               {uiText("上一页")}
             </Button>
-            <span className="text-center text-xs tabular-nums text-muted-foreground sm:min-w-28">
+            <span className="min-w-0 text-center text-xs wrap-anywhere tabular-nums text-muted-foreground @max-[14rem]:order-first @max-[14rem]:w-full @min-[16rem]:min-w-28">
               {lastPage === undefined
                 ? uiText("第 {0} 页", [page])
                 : uiText("共 {0} 条，第 {1}/{2} 页", [total, page, lastPage])}

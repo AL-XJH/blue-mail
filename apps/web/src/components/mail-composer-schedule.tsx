@@ -250,12 +250,7 @@ export default function ScheduleDialog({
             <Button type="button" variant="outline" onClick={() => onOpenChange(false)}>
               {uiText("取消")}
             </Button>
-            <Button
-              type="submit"
-              className="bg-brand-strong text-brand-foreground hover:bg-brand-strong/90 active:bg-brand-strong"
-            >
-              {uiText("确定")}
-            </Button>
+            <Button type="submit">{uiText("确定")}</Button>
           </DialogFooter>
         </form>
       </DialogContent>

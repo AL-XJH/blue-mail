@@ -6,7 +6,6 @@ import {
   Archive,
   ArchiveRestore,
   ChevronDown,
-  ChevronUp,
   Copy,
   Ellipsis,
   FolderInput,
@@ -21,6 +20,7 @@ import {
   Plus,
   Reply,
   ReplyAll,
+  RotateCcw,
   Search,
   Text,
   ShieldCheck,
@@ -36,6 +36,7 @@ import { searchableMailHtml } from "@/components/mail-frame-document"
 import { Dialog, DialogContent, DialogTitle, DialogTrigger } from "@/components/ui/dialog"
 import { Input } from "@/components/ui/input"
 import { MAX_SEARCH_QUERY_LENGTH } from "@/lib/mail-pagination"
+import { MailTextSearchActions } from "@/components/mail-text-search-actions"
 import { textPreviewMatches } from "@/lib/mail-text-preview"
 import { MailHtmlFrame } from "@/components/mail-html-frame"
 import {
@@ -44,6 +45,7 @@ import {
   MailReader,
   MailReaderNavigation,
   MailReaderScrollArea,
+  MailStateButton,
 } from "@/components/mail-list-parts"
 import { SenderAvatar } from "@/components/sender-avatar"
 import { Badge } from "@/components/ui/badge"
@@ -70,6 +72,7 @@ import {
 } from "@/lib/external-organize"
 import { toast } from "@/hooks/use-toast"
 import { errorMessage } from "@/lib/ui-errors"
+import { isMailOffline, useMailOffline } from "@/lib/use-online"
 import {
   distinctReplyTo,
   filterMailAttachments,
@@ -179,9 +182,9 @@ export function MessageDetailError({
           tone="danger"
           icon={<TriangleAlert className="size-6" />}
           action={
-            <Button variant="outline" size="sm" disabled={retrying} onClick={onRetry}>
+            <MailStateButton icon={RotateCcw} disabled={retrying} onClick={onRetry}>
               {uiText(retrying ? "正在重试…" : "重试")}
-            </Button>
+            </MailStateButton>
           }
         />
       </div>
@@ -286,6 +289,9 @@ export function CompactMessageDetail({
   }, [])
   const archiveAllowed =
     !selected?.externalAccountId || externalActionAllowed("archive", selected.folder, externalRoles)
+  const archived = selected && isArchiveFolder(selected.folder)
+  const ArchiveIcon = archived ? ArchiveRestore : Archive
+  const ReadIcon = selected?.isRead ? Mail : MailCheck
   const hasHeaderActions = Boolean(
     selected &&
     (canOrganize ||
@@ -363,8 +369,8 @@ export function CompactMessageDetail({
                     )}
                     {canOrganize && archiveAllowed && (
                       <DropdownMenuItem onSelect={() => onArchive(selected)}>
-                        <Archive className="h-4 w-4" />
-                        {isArchiveFolder(selected.folder) ? uiText("取消归档") : uiText("归档")}
+                        <ArchiveIcon />
+                        {archived ? uiText("取消归档") : uiText("归档")}
                       </DropdownMenuItem>
                     )}
                     {canOrganize && (
@@ -381,7 +387,7 @@ export function CompactMessageDetail({
                     )}
                     {canOrganize && (
                       <DropdownMenuItem onSelect={() => onToggleRead(selected)}>
-                        <MailCheck className="h-4 w-4" />
+                        <ReadIcon />
                         {selected.isRead ? uiText("标为未读") : uiText("标为已读")}
                       </DropdownMenuItem>
                     )}
@@ -394,10 +400,7 @@ export function CompactMessageDetail({
                   </>
                 )}
                 {canOrganize && (
-                  <DropdownMenuItem
-                    onSelect={() => onDelete(selected)}
-                    className="text-destructive dark:[--destructive:346_78%_76%]"
-                  >
+                  <DropdownMenuItem onSelect={() => onDelete(selected)} variant="destructive">
                     <Trash2 className="h-4 w-4" />
                     {uiText("删除")}
                   </DropdownMenuItem>
@@ -466,12 +469,8 @@ export function CompactMessageDetail({
               <>
                 {selected && canOrganize && archiveAllowed && (
                   <Button variant="outline" size="sm" onClick={() => onArchive(selected)}>
-                    {isArchiveFolder(selected.folder) ? (
-                      <ArchiveRestore className="h-4 w-4" />
-                    ) : (
-                      <Archive className="h-4 w-4" />
-                    )}
-                    {isArchiveFolder(selected.folder) ? uiText("取消归档") : uiText("归档")}
+                    <ArchiveIcon />
+                    {archived ? uiText("取消归档") : uiText("归档")}
                   </Button>
                 )}
                 {selected && canOrganize && (
@@ -480,7 +479,7 @@ export function CompactMessageDetail({
                       <Button
                         variant="outline"
                         size="icon"
-                        className="h-8 w-8"
+                        className="size-8"
                         aria-label={uiText("更多操作")}
                       >
                         <Ellipsis className="h-4 w-4" />
@@ -501,7 +500,7 @@ export function CompactMessageDetail({
                 )}
                 {selected && canOrganize && (
                   <Button variant="outline" size="sm" onClick={() => onToggleRead(selected)}>
-                    <MailCheck className="h-4 w-4" />
+                    <ReadIcon />
                     {selected.isRead ? uiText("标为未读") : uiText("标为已读")}
                   </Button>
                 )}
@@ -514,12 +513,7 @@ export function CompactMessageDetail({
               />
             )}
             {selected && canOrganize && (
-              <Button
-                variant="outline"
-                size="sm"
-                onClick={() => onDelete(selected)}
-                className="border-destructive/30 text-destructive dark:[--destructive:346_78%_76%] hover:bg-destructive/10 hover:text-destructive"
-              >
+              <Button variant="destructive" size="sm" onClick={() => onDelete(selected)}>
                 <Trash2 className="h-4 w-4" />
                 {uiText("删除")}
               </Button>
@@ -555,7 +549,7 @@ export function CompactMessageDetail({
                     variant="ghost"
                     size="icon"
                     aria-label={selected.isStarred ? uiText("取消星标") : uiText("添加星标")}
-                    className="shrink-0 text-muted-foreground mail-star-hover [&_svg]:size-5"
+                    className="mail-star-hover [&_svg]:size-5"
                     onClick={() => onStar(selected)}
                   >
                     <Star className={cn("h-5 w-5", selected.isStarred && "mail-star-active")} />
@@ -911,6 +905,7 @@ const MailTranslationView = React.memo(function MailTranslationView({
   const [translatedHtml, setTranslatedHtml] = React.useState("")
   const [translatedProvider, setTranslatedProvider] = React.useState<"ai" | "builtin" | "">("")
   const [showTranslated, setShowTranslated] = React.useState(false)
+  const viewRevision = React.useRef(0)
   // 本视图按账号、邮件、语言和正文版本隔离。切换译文会重建框架，原文的放行选择留在这里。
   const [originalImagesAllowed, setOriginalImagesAllowed] = React.useState(false)
   const [truncated, setTruncated] = React.useState(false)
@@ -928,12 +923,17 @@ const MailTranslationView = React.memo(function MailTranslationView({
     staleTime: 5 * 60_000,
   })
   const autoTranslateEnabled = publicSettings.data?.mailTranslateAuto === true
+  const offline = useMailOffline()
   const cidImages = React.useMemo(
     () => inlineImageSources({ id, externalAccountId, attachments }),
     [id, externalAccountId, attachments]
   )
   const { mutate: requestTranslation, isPending: translationPending } = useMutation({
+    // 阅读器卸载不会取消暂停的 mutation。离线直接反馈，避免重连后补交旧邮件的翻译。
+    networkMode: "always",
+    retry: false,
     mutationFn: async () => {
+      if (isMailOffline()) throw new Error("网络已断开，翻译请求未提交，请联网后重试。")
       const result = externalAccountId
         ? await api.translateExternalMessage(externalAccountId, id, targetLanguage)
         : await api.translateMessage(id, targetLanguage)
@@ -943,6 +943,7 @@ const MailTranslationView = React.memo(function MailTranslationView({
   const findingOriginal = React.useRef(false)
   const translate = React.useCallback(
     (mode: "auto" | "manual") => {
+      const viewAtRequest = viewRevision.current
       // 仅当前仍挂载的观察者消费结果，离开邮件后不弹旧请求的错误。
       requestTranslation(undefined, {
         onSuccess: (result) => {
@@ -950,6 +951,8 @@ const MailTranslationView = React.memo(function MailTranslationView({
           setTranslatedHtml(result.translatedHtml || "")
           setTranslatedProvider(result.provider || "builtin")
           setTruncated(result.truncated)
+          // 重新翻译期间切换过原文或译文时，只更新译文，保留最后一次选择。
+          if (viewRevision.current !== viewAtRequest) return
           // 自动翻译返回时保留正在查找的原文，避免重建正文框架并丢失当前命中。
           if (mode === "manual" || !findingOriginal.current) setShowTranslated(true)
         },
@@ -967,13 +970,14 @@ const MailTranslationView = React.memo(function MailTranslationView({
   // 邮件同一界面语言只自动尝试一次，失败后不自动重试（还可用按钮手动重试）。
   const autoTranslateAttemptRef = React.useRef("")
   React.useEffect(() => {
-    if (!autoTranslateEnabled || !shouldShow || !targetLanguage) return
+    if (offline || !autoTranslateEnabled || !shouldShow || !targetLanguage) return
     if (translatedText || translationPending) return
     const attemptKey = `${id}:${language}`
     if (autoTranslateAttemptRef.current === attemptKey) return
     autoTranslateAttemptRef.current = attemptKey
     translate("auto")
   }, [
+    offline,
     autoTranslateEnabled,
     shouldShow,
     targetLanguage,
@@ -1002,7 +1006,10 @@ const MailTranslationView = React.memo(function MailTranslationView({
           type="button"
           variant="outline"
           size="sm"
-          onClick={() => setShowTranslated((value) => !value)}
+          onClick={() => {
+            viewRevision.current += 1
+            setShowTranslated((value) => !value)
+          }}
         >
           <Text />
           {showTranslated ? uiText("显示原文") : uiText("显示译文")}
@@ -1082,10 +1089,7 @@ function ReaderAddress({
       type="button"
       variant="link"
       dir="ltr"
-      className={cn(
-        "inline h-auto rounded-sm p-0 text-left align-baseline text-xs font-normal text-brand-strong underline-offset-2",
-        className
-      )}
+      className={cn("inline h-auto p-0 text-left align-baseline text-xs font-normal", className)}
       title={label}
       aria-label={label}
       onClick={() => onComposeTo(to)}
@@ -1115,25 +1119,27 @@ const MessageRecipients = React.memo(function MessageRecipients({
   return (
     <>
       <div className="flex min-w-0 items-start gap-1.5">
-        <span className="shrink-0 leading-6 text-muted-foreground">{uiText("收件人")}</span>
+        <span className="shrink-0 py-1 leading-6 text-muted-foreground">{uiText("收件人")}</span>
         <AddressList values={to} label={uiText("收件人")} onComposeTo={onComposeTo} />
       </div>
       {cc.length > 0 && (
         <div className="flex min-w-0 items-start gap-1.5">
-          <span className="shrink-0 leading-6 text-muted-foreground">{uiText("抄送")}</span>
+          <span className="shrink-0 py-1 leading-6 text-muted-foreground">{uiText("抄送")}</span>
           <AddressList values={cc} label={uiText("抄送")} onComposeTo={onComposeTo} />
         </div>
       )}
       {bcc.length > 0 && (
         <div className="flex min-w-0 items-start gap-1.5">
-          <span className="shrink-0 leading-6 text-muted-foreground">{uiText("密送")}</span>
+          <span className="shrink-0 py-1 leading-6 text-muted-foreground">{uiText("密送")}</span>
           <AddressList values={bcc} label={uiText("密送")} onComposeTo={onComposeTo} />
         </div>
       )}
       {showDeliveredTo && (
         <div className="flex min-w-0 items-start gap-1.5">
-          <span className="shrink-0 leading-6 text-muted-foreground">{uiText("投递邮箱")}</span>
-          <span className="break-all text-foreground/80">{deliveredTo}</span>
+          <span className="shrink-0 py-1 leading-6 text-muted-foreground">
+            {uiText("投递邮箱")}
+          </span>
+          <span className="break-all py-1 leading-6 text-foreground/80">{deliveredTo}</span>
         </div>
       )}
     </>
@@ -1211,7 +1217,7 @@ const MessageMetaPanel = React.memo(function MessageMetaPanel({
               size="icon"
               title={uiText("搜索发件人地址")}
               aria-label={uiText("搜索发件人地址")}
-              className="size-6 shrink-0 rounded-md hover:bg-brand-soft hover:text-brand-strong [&_svg]:size-3.5"
+              className="size-8"
               onClick={() => onSearchSender(senderQuery)}
             >
               <Search />
@@ -1241,12 +1247,7 @@ const MessageMetaPanel = React.memo(function MessageMetaPanel({
           {(message.bodyText || message.bodyHtml) && (
             <Dialog>
               <DialogTrigger asChild>
-                <Button
-                  type="button"
-                  variant="ghost"
-                  size="sm"
-                  className="h-6 gap-1 px-1 text-xs text-muted-foreground [&_svg]:size-3.5"
-                >
+                <Button type="button" variant="ghost" size="sm" className="px-2">
                   <Search />
                   {uiText("查找原文")}
                 </Button>
@@ -1269,9 +1270,9 @@ const MessageMetaPanel = React.memo(function MessageMetaPanel({
           {attachmentTarget && attachmentCount > 0 && (
             <Button
               type="button"
-              variant="link"
+              variant="ghost"
               size="sm"
-              className="h-6 gap-1 rounded-md bg-brand-soft px-2 text-xs text-brand-strong hover:bg-brand/15 hover:no-underline [&_svg]:size-3.5"
+              className="px-2"
               aria-label={uiText("跳转到附件，共 {0} 个", [attachmentCount])}
               onClick={() => focusReaderSection(attachmentTarget.current)}
             >
@@ -1305,8 +1306,9 @@ const MessageMetaPanel = React.memo(function MessageMetaPanel({
                     {onRemoveLabel && (
                       <Button
                         type="button"
-                        variant="ghost"
-                        className="label-badge-delete -mr-1 flex size-4 shrink-0 items-center justify-center rounded-md p-0 text-muted-foreground hover:bg-destructive/10 hover:text-destructive dark:[--destructive:346_78%_76%] [&_svg]:size-3"
+                        variant="destructive"
+                        size="icon"
+                        className="label-badge-delete -mr-1 size-4 [&_svg]:size-3"
                         onClick={() => onRemoveLabel(message, label.id)}
                         disabled={labelPending}
                         aria-label={uiText("移除标签 {0}", [label.name])}
@@ -1323,7 +1325,8 @@ const MessageMetaPanel = React.memo(function MessageMetaPanel({
                     <Button
                       type="button"
                       variant="ghost"
-                      className="inline-flex size-6 shrink-0 items-center justify-center rounded-lg border border-border/70 p-0 text-xs text-muted-foreground hover:border-brand/30 hover:bg-brand-soft hover:text-brand-strong [&_svg]:size-3.5"
+                      size="icon"
+                      className="size-8"
                       aria-label={uiText("添加标签")}
                     >
                       <Plus className="h-3 w-3" />
@@ -1395,7 +1398,7 @@ function CopyAddress({ label, value }: { label: string; value: string | undefine
       variant="ghost"
       size="icon"
       type="button"
-      className="size-6 shrink-0 rounded-md text-muted-foreground hover:bg-brand-soft hover:text-brand-strong [&_svg]:size-3.5"
+      className="size-8"
       title={label}
       aria-label={label}
       onClick={async () => {
@@ -1426,7 +1429,7 @@ function AddressList({
   const visible = foldable && !expanded ? values.slice(0, 1) : values
   return (
     <div className="flex min-w-0 items-start gap-1">
-      <span id={listId} className="min-w-0 break-all text-foreground/80 leading-6">
+      <span id={listId} className="min-w-0 break-all py-1 text-foreground/80 leading-6">
         {visible.map((address, index) => (
           <React.Fragment key={index}>
             {index > 0 && ", "}
@@ -1446,7 +1449,7 @@ function AddressList({
           aria-controls={listId}
           aria-expanded={expanded}
           aria-label={uiText(expanded ? "收起{0}" : "展开全部{1}个{0}地址", [label, values.length])}
-          className="h-6 shrink-0 px-1 font-medium text-brand-strong"
+          className="shrink-0 px-1"
           onClick={() => setExpanded((value) => !value)}
         >
           {expanded ? uiText("收起") : uiText("等 {0} 人", [values.length])}
@@ -1484,15 +1487,17 @@ function BodySearch({
   )
   const current = index < matches.length ? index : 0
   const offset = matches[current]
-  React.useLayoutEffect(() => {
+  function scrollToMatch() {
     active.current?.scrollIntoView({ block: "center", inline: "nearest" })
-  }, [offset, text, query])
+  }
+  React.useLayoutEffect(scrollToMatch, [offset, text, query])
   function advance(step: number) {
+    if (matches.length === 1) return scrollToMatch()
     if (matches.length) setIndex((current + step + matches.length) % matches.length)
   }
   return (
     <>
-      <div className="flex flex-wrap items-center gap-1">
+      <div className="@container/find flex flex-wrap items-center gap-2">
         <Input
           ref={input}
           type="search"
@@ -1518,52 +1523,18 @@ function BodySearch({
             advance(event.shiftKey ? -1 : 1)
           }}
         />
-        <Button
-          type="button"
-          size="sm"
-          variant={caseSensitive ? "secondary" : "outline"}
-          className="h-8 px-2"
-          aria-pressed={caseSensitive}
-          aria-label={uiText("区分大小写")}
-          title={uiText("区分大小写")}
-          onClick={() => {
+        <MailTextSearchActions
+          caseSensitive={caseSensitive}
+          hasQuery={!!query}
+          index={current}
+          count={matches.length}
+          onAdvance={advance}
+          onToggleCase={() => {
             setCaseSensitive(!caseSensitive)
             setIndex(0)
             input.current?.focus()
           }}
-        >
-          Aa
-        </Button>
-        <span role="status" className="px-1 text-xs tabular-nums text-muted-foreground">
-          {query &&
-            (matches.length
-              ? uiText("{0} / {1}", [current + 1, matches.length])
-              : uiText("无匹配"))}
-        </span>
-        <Button
-          type="button"
-          size="icon"
-          variant="ghost"
-          className="size-8"
-          disabled={matches.length < 2}
-          aria-label={uiText("上一个匹配项")}
-          title={uiText("上一个匹配项 (Shift + Enter)")}
-          onClick={() => advance(-1)}
-        >
-          <ChevronUp />
-        </Button>
-        <Button
-          type="button"
-          size="icon"
-          variant="ghost"
-          className="size-8"
-          disabled={matches.length < 2}
-          aria-label={uiText("下一个匹配项")}
-          title={uiText("下一个匹配项 (Enter)")}
-          onClick={() => advance(1)}
-        >
-          <ChevronDown />
-        </Button>
+        />
       </div>
       <pre
         tabIndex={0}
@@ -1591,7 +1562,7 @@ function BodySearch({
             type="button"
             variant="link"
             size="sm"
-            className="h-7 px-1 text-xs"
+            className="px-1"
             onClick={() => {
               setIndex(0)
               setShowHtmlText(!showHtmlText)

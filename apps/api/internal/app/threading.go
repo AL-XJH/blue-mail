@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 	"database/sql"
+	"slices"
 	"strings"
 	"unicode"
 )
@@ -121,7 +122,12 @@ func (a *App) resolveThreadIDWithDB(ctx context.Context, db dbExecutor, mailboxI
 	}
 	refs := messageIDList(references)
 	parents := messageIDList(inReplyTo)
-	ids := capThreadReferenceIDs(threadLookupOrder(refs, parents), maxThreadReferenceIDs)
+	order := threadLookupOrder(refs, parents)
+	ids := capThreadReferenceIDs(order, maxThreadReferenceIDs)
+	// 首条引用本身也可能是回复。若被截断，在同一次查询中最后检查它所属的会话。
+	if len(order) > len(ids) && len(refs) > 0 && !slices.Contains(ids, refs[0]) {
+		ids = append(ids, refs[0])
+	}
 	if len(ids) > 0 {
 		if q, ok := db.(interface {
 			QueryContext(context.Context, string, ...any) (*sql.Rows, error)
@@ -185,9 +191,7 @@ func (a *App) resolveThreadIDWithDB(ctx context.Context, db dbExecutor, mailboxI
 const maxThreadReferenceIDs = 32
 
 // threadLookupOrder 决定引用查询的优先级：直接父邮件最可能已经有 thread_id，
-// 其次从最新的引用往回找。截断只能砍掉最老的祖先——References 按时间正序排列，
-// 从尾部截断会把父邮件和最近几层（长线程里恰恰是本地已有的那些）一起丢掉，
-// 让回复落成新线程。回退值仍用最老的引用当线程根，和旧行为一致。
+// 其次从最新的引用往回找。长引用链优先保留父邮件和最近的引用。
 func threadLookupOrder(refs, parents []string) []string {
 	lookup := make([]string, 0, len(refs)+len(parents))
 	seen := make(map[string]bool, len(refs)+len(parents))

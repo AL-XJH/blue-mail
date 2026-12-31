@@ -2,6 +2,8 @@ package app
 
 import (
 	"context"
+	"database/sql"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -30,6 +32,50 @@ func blockRuleMoveTarget(t *testing.T, a *App, mailboxID, folderName, messageID 
 		t.Fatal(err)
 	}
 	return target
+}
+
+func TestApplyRuleToExistingReportsIMAPMappingReadFailure(t *testing.T) {
+	a := newTestApp(t)
+	stopTestWorkers(a)
+	a.updateConfig(func(cfg *Config) { cfg.MaildirRoot = t.TempDir() })
+	mailboxID := adminMailboxIDForTest(t, a)
+	inbox, err := a.ensureFolder(t.Context(), mailboxID, "Inbox")
+	if err != nil {
+		t.Fatal(err)
+	}
+	archive, err := a.ensureFolder(t.Context(), mailboxID, "Archive")
+	if err != nil {
+		t.Fatal(err)
+	}
+	const sender = "mapping-read@example.test"
+	failed := seedRuleMessage(t, a, mailboxID, inbox, sender, "First")
+	good := seedRuleMessage(t, a, mailboxID, inbox, sender, "Second")
+
+	// The detail query reads both IDs together. Only the single-message lookup fails.
+	instance := cloneTestApp(a)
+	fault := errors.New("mapping read failed")
+	instance.db = sql.OpenDB(backupReadFaultConnector{
+		adminCountingConnector{a.db.Driver(), sqliteDSN(a.config().DBPath), &adminSQLCounts{}}, failed, fault,
+	})
+	defer instance.db.Close()
+	instance.db.SetMaxOpenConns(1)
+	server, admin := loginTelegramTestAdmin(t, instance)
+	defer server.Close()
+	var rule MailRule
+	code := admin.do("POST", "/api/me/rules", map[string]any{
+		"mailboxId": mailboxID, "name": "archive existing", "applyToExisting": true,
+		"conditions": []MailRuleCondition{{Field: "from", Operator: "ends-with", Value: sender}},
+		"actions":    []MailRuleAction{{Type: "archive"}},
+	}, &rule)
+	if code != http.StatusCreated || rule.AppliedExistingCount != 1 || rule.AppliedExistingFailed != 1 {
+		t.Errorf("status=%d applied=%d failed=%d, want 201/1/1", code, rule.AppliedExistingCount, rule.AppliedExistingFailed)
+	}
+	if folderIDOfMessage(t, a, failed) != inbox || folderIDOfMessage(t, a, good) != archive {
+		t.Error("only the message with a successful mapping lookup should move")
+	}
+	if err := instance.applyRuleFolderMove(t.Context(), mailboxID, failed, "Archive", nil); !errors.Is(err, fault) {
+		t.Errorf("archive error=%v, want mapping read failure", err)
+	}
 }
 
 func seedRuleMessage(t *testing.T, a *App, mailboxID, inboxID, from, name string) string {

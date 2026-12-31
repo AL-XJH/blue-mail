@@ -7,6 +7,7 @@ import * as ToastPrimitives from "@radix-ui/react-toast"
 import { cva, type VariantProps } from "class-variance-authority"
 import { X } from "lucide-react"
 
+import { Button } from "@/components/ui/button"
 import { cn } from "@/lib/utils"
 
 const ToastProvider = ToastPrimitives.Provider
@@ -63,14 +64,9 @@ const ToastAction = React.forwardRef<
   React.ElementRef<typeof ToastPrimitives.Action>,
   React.ComponentPropsWithoutRef<typeof ToastPrimitives.Action>
 >(({ className, ...props }, ref) => (
-  <ToastPrimitives.Action
-    ref={ref}
-    className={cn(
-      "inline-flex h-8 shrink-0 items-center justify-center rounded-lg border border-input bg-card px-3 text-sm font-medium transition-colors hover:bg-accent hover:text-accent-foreground focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-ring disabled:pointer-events-none disabled:opacity-50",
-      className
-    )}
-    {...props}
-  />
+  <Button asChild variant="outline" size="sm" className={cn("shrink-0", className)}>
+    <ToastPrimitives.Action ref={ref} {...props} />
+  </Button>
 ))
 ToastAction.displayName = ToastPrimitives.Action.displayName
 
@@ -90,16 +86,19 @@ const ToastClose = React.forwardRef<
       event.stopPropagation()
       props.onClick?.(event)
     }}
-    className={cn(
-      "absolute right-1.5 top-1.5 grid size-8 place-items-center rounded-lg text-muted-foreground transition-colors hover:bg-accent hover:text-accent-foreground focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-ring",
-      className
-    )}
+    asChild
     toast-close=""
   >
-    <X className="h-4 w-4" />
-    <span className="sr-only">
-      <UiLabel text="关闭" />
-    </span>
+    <Button
+      variant="ghost"
+      size="icon"
+      className={cn("absolute right-1.5 top-1.5 size-8", className)}
+    >
+      <X />
+      <span className="sr-only">
+        <UiLabel text="关闭" />
+      </span>
+    </Button>
   </ToastPrimitives.Close>
 ))
 ToastClose.displayName = ToastPrimitives.Close.displayName

@@ -125,15 +125,18 @@ type App struct {
 	backupMaintenanceCached        backupMaintenanceClient
 }
 
-// maildirMessageLock 是按邮件 ID 的可重入引用计数锁的节点：几处 maildir 改动
-// 都是「读库状态 → 改文件名 → 回写 raw_path」的读改写，串行化同一封邮件即可，
-// 不同邮件之间不该互相等。
+// refs 包括持锁者和等待者。只有发生竞争时才分配交接锁的通道。
 type maildirMessageLock struct {
-	mu   sync.Mutex
-	refs int
+	ready chan struct{}
+	refs  int
 }
 
 func (a *App) lockMaildirMessage(messageID string) func() {
+	unlock, _ := a.lockMaildirMessageContext(context.Background(), messageID)
+	return unlock
+}
+
+func (a *App) lockMaildirMessageContext(ctx context.Context, messageID string) (func(), error) {
 	a.maildirMessageLocksMu.Lock()
 	if a.maildirMessageLocks == nil {
 		a.maildirMessageLocks = map[string]*maildirMessageLock{}
@@ -142,19 +145,37 @@ func (a *App) lockMaildirMessage(messageID string) func() {
 	if entry == nil {
 		entry = &maildirMessageLock{}
 		a.maildirMessageLocks[messageID] = entry
+	} else if entry.ready == nil {
+		entry.ready = make(chan struct{}, 1)
 	}
 	entry.refs++
+	wait := entry.ready
 	a.maildirMessageLocksMu.Unlock()
-	entry.mu.Lock()
-	return func() {
-		entry.mu.Unlock()
-		a.maildirMessageLocksMu.Lock()
-		entry.refs--
-		if entry.refs <= 0 {
-			delete(a.maildirMessageLocks, messageID)
+	if wait != nil {
+		select {
+		case <-wait:
+		case <-ctx.Done():
+			a.releaseMaildirMessage(messageID, entry, false)
+			return nil, context.Cause(ctx)
 		}
-		a.maildirMessageLocksMu.Unlock()
 	}
+	if ctx.Err() != nil {
+		a.releaseMaildirMessage(messageID, entry, true)
+		return nil, context.Cause(ctx)
+	}
+	return func() { a.releaseMaildirMessage(messageID, entry, true) }, nil
+}
+
+func (a *App) releaseMaildirMessage(messageID string, entry *maildirMessageLock, held bool) {
+	a.maildirMessageLocksMu.Lock()
+	entry.refs--
+	if entry.refs == 0 {
+		delete(a.maildirMessageLocks, messageID)
+	} else if held {
+		// 取消等待只移除自己的引用，不能替持锁者唤醒下一位。
+		entry.ready <- struct{}{}
+	}
+	a.maildirMessageLocksMu.Unlock()
 }
 
 func New(cfg Config, logger *slog.Logger) (*App, error) {
@@ -850,6 +871,8 @@ func (a *App) migrate(ctx context.Context) error {
 			mailbox_id TEXT NOT NULL REFERENCES mailboxes(id) ON DELETE CASCADE,
 			draft_id TEXT REFERENCES messages(id) ON DELETE SET NULL,
 			batch_id TEXT NOT NULL DEFAULT '',
+			` + scheduledBatchRevokedColumn + `,
+			` + scheduledMailboxRetriesColumn + `,
 			payload_json TEXT NOT NULL,
 			send_at TEXT NOT NULL,
 			status TEXT NOT NULL DEFAULT 'pending',
@@ -1086,6 +1109,12 @@ func (a *App) migrate(ctx context.Context) error {
 	// 分别定时发送的批次号：只有第一条排期挂 draft_id，其余靠 batch_id 关联，
 	// 删草稿时才能把同一批的收件人一起取消。旧库先补列再建索引。
 	if err := a.ensureTableColumn(ctx, "scheduled_sends", "batch_id", `ALTER TABLE scheduled_sends ADD COLUMN batch_id TEXT NOT NULL DEFAULT ''`); err != nil {
+		return err
+	}
+	if err := a.ensureTableColumn(ctx, "scheduled_sends", "batch_revoked", "ALTER TABLE scheduled_sends ADD COLUMN "+scheduledBatchRevokedColumn); err != nil {
+		return err
+	}
+	if err := a.ensureTableColumn(ctx, "scheduled_sends", "mailbox_retries", "ALTER TABLE scheduled_sends ADD COLUMN "+scheduledMailboxRetriesColumn); err != nil {
 		return err
 	}
 	if _, err := a.db.ExecContext(ctx, `CREATE INDEX IF NOT EXISTS idx_scheduled_sends_batch ON scheduled_sends(batch_id)`); err != nil {

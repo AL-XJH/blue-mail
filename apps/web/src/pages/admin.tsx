@@ -5,7 +5,6 @@ import { uiText, useLanguage as useUiLanguage } from "@/lib/language"
 import * as React from "react"
 import { useSearchParams } from "react-router-dom"
 import { useSectionQuery } from "@/hooks/use-section-query"
-import { Button } from "@/components/ui/button"
 import { ScrollArea } from "@/components/ui/scroll-area"
 import {
   adminSectionKeys as sectionKeys,
@@ -16,7 +15,7 @@ import {
 import { useMe } from "@/hooks/use-me"
 import { hasAnyPermission, hasPermission } from "@/lib/permissions"
 import { ApiError } from "@/lib/ui-errors"
-import { Empty, ListSkeleton } from "@/components/admin-fields"
+import { AdminRetryButton, Empty, ListSkeleton } from "@/components/admin-fields"
 
 // 列表查询仍在路由层启动，与当前分区的代码并行加载。
 const OverviewSection = React.lazy(() => import("@/components/admin-overview"))
@@ -154,18 +153,13 @@ export function AdminPage() {
           {failed.length > 0 && (
             <div
               role="alert"
-              className="mb-4 flex flex-wrap items-center justify-between gap-3 rounded-lg border border-destructive/25 bg-destructive/5 px-4 py-3 text-sm text-destructive dark:text-rose-300"
+              className="mb-4 flex flex-wrap items-center justify-between gap-3 rounded-lg border border-destructive/25 bg-destructive/5 px-4 py-3 text-sm wrap-anywhere text-destructive"
             >
               {uiText(section === "overview" ? "部分概览数据加载失败" : "系统设置加载失败")}
-              <Button
-                type="button"
-                variant="outline"
-                size="sm"
+              <AdminRetryButton
                 disabled={failed.some((query) => query.isFetching)}
                 onClick={() => failed.forEach((query) => void query.refetch())}
-              >
-                {uiText("重试")}
-              </Button>
+              />
             </div>
           )}
           {section === "overview" && !canOverview && <Empty text="暂无可查看的管理分区" />}

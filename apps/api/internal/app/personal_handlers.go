@@ -16,6 +16,7 @@ import (
 	"sync/atomic"
 	"time"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/go-chi/chi/v5"
 )
@@ -1493,18 +1494,22 @@ func (a *App) archiveReadInbox(ctx context.Context, mailboxID string) (int64, er
 		return 0, err
 	}
 	where, eligible, args := clearFolderSelection(mailboxID, inboxID, "", "")
-	rows, err := a.db.QueryContext(ctx, "SELECT m.id FROM messages m WHERE "+where+" AND m.is_read=1 AND "+eligible+" ORDER BY m.id", args...)
+	rows, err := a.db.QueryContext(ctx, "SELECT m.id,m.imap_uid FROM messages m WHERE "+where+" AND m.is_read=1 AND "+eligible+" ORDER BY m.id", args...)
 	if err != nil {
 		return 0, err
 	}
 	defer rows.Close()
-	var ids []string
+	type candidate struct {
+		id  string
+		uid int64
+	}
+	var selected []candidate
 	for rows.Next() {
-		var id string
-		if err := rows.Scan(&id); err != nil {
+		var msg candidate
+		if err := rows.Scan(&msg.id, &msg.uid); err != nil {
 			return 0, err
 		}
-		ids = append(ids, id)
+		selected = append(selected, msg)
 	}
 	if err := rows.Err(); err != nil {
 		return 0, err
@@ -1515,12 +1520,13 @@ func (a *App) archiveReadInbox(ctx context.Context, mailboxID string) (int64, er
 	var moved int64
 	var firstErr error
 	scope := maildirMoveScope{localMessage: true, localTarget: true, requireRead: true}
-	for _, id := range ids {
+	for _, msg := range selected {
 		if err := ctx.Err(); err != nil {
 			return moved, err
 		}
-		selected := MailMessage{ID: id, MailboxID: mailboxID, FolderID: inboxID}
-		err := a.moveMessageMaildirChecked(ctx, id, archiveID, &selected, scope)
+		// Moving out and back changes the inbox UID. Flag changes keep it.
+		scope.location = &maildirLocation{MailboxID: mailboxID, FolderID: inboxID, IMAPUID: msg.uid}
+		err := a.moveMessageMaildirChecked(ctx, msg.id, archiveID, nil, scope)
 		if errors.Is(err, errMessageSourceChanged) || errors.Is(err, sql.ErrNoRows) {
 			continue
 		}
@@ -1537,7 +1543,7 @@ func (a *App) archiveReadInbox(ctx context.Context, mailboxID string) (int64, er
 		return 0, firstErr
 	}
 	if firstErr != nil && a.log != nil {
-		a.log.Warn("archive read inbox partially failed", "moved", moved, "total", len(ids), "error", firstErr)
+		a.log.Warn("archive read inbox partially failed", "moved", moved, "total", len(selected), "error", firstErr)
 	}
 	return moved, nil
 }
@@ -1858,7 +1864,13 @@ func (a *App) senderAllowed(ctx context.Context, userID, mailboxID, from string)
 // 白名单/黑名单在入站时也会搬邮件。外部导入件必须落到该账号的镜像收件箱/垃圾邮件，
 // 否则搬进普通 Inbox/Spam 后外部视图就看不到这封信了。
 func (a *App) moveAllowedMessageToInbox(ctx context.Context, messageID, mailboxID string) {
-	target, ok := a.externalIMAPMoveTargetForMessage(ctx, mailboxID, messageID, "Inbox")
+	target, ok, err := a.externalIMAPMoveTargetForMessage(ctx, mailboxID, messageID, "Inbox")
+	if err != nil {
+		if a.log != nil {
+			a.log.Warn("failed to resolve inbox for allowlisted message", "message", messageID, "mailbox", mailboxID, "error", err)
+		}
+		return
+	}
 	if !ok {
 		return
 	}
@@ -1875,7 +1887,13 @@ func (a *App) moveAllowedMessageToInbox(ctx context.Context, messageID, mailboxI
 }
 
 func (a *App) moveBlockedMessageToSpam(ctx context.Context, messageID, mailboxID string) {
-	target, ok := a.externalIMAPMoveTargetForMessage(ctx, mailboxID, messageID, "Spam")
+	target, ok, err := a.externalIMAPMoveTargetForMessage(ctx, mailboxID, messageID, "Spam")
+	if err != nil {
+		if a.log != nil {
+			a.log.Warn("failed to resolve spam folder for blocked message", "message", messageID, "mailbox", mailboxID, "error", err)
+		}
+		return
+	}
 	if !ok {
 		// 外部账号的远端没有 Spam/Junk 角色（自建 IMAP、部分企业邮）：只能
 		// 本地标记。界面按这条日志给提示，不能静默当作已经拦下。
@@ -1932,11 +1950,15 @@ func (a *App) recordSpamInterception(ctx context.Context, messageID, mailboxID, 
 	return nil
 }
 
-type ruleMessage struct {
+type ruleMessageLocation struct {
 	maildirLocation
 	ID              string
 	FolderName      string
 	MirrorAccountID string
+}
+
+type ruleMessage struct {
+	ruleMessageLocation
 	From            string
 	FromAddress     string
 	FromName        string
@@ -1959,7 +1981,10 @@ type ruleMessage struct {
 // Collect fields across all rules and nested groups. Legacy conditions use
 // only sender and subject. Without a filter, return the full message.
 func ruleMessageColumns(rules []MailRule) (columns string, attachments bool) {
-	to, cc, body := "''", "''", "'',''"
+	// Match the startup repair's definition of HTML-only mail. Avoid loading
+	// a second full body when the stored plain text is already available.
+	const bodyColumns = "m.snippet,m.body_text,CASE WHEN TRIM(m.body_text)='' THEN m.body_html ELSE '' END"
+	to, cc, body := "''", "''", "'','',''"
 	var include func([]MailRuleCondition)
 	include = func(conditions []MailRuleCondition) {
 		for _, c := range conditions {
@@ -1973,7 +1998,7 @@ func ruleMessageColumns(rules []MailRule) (columns string, attachments bool) {
 			case "cc":
 				cc = "m.cc_addrs"
 			case "body":
-				body = "m.snippet,m.body_text"
+				body = bodyColumns
 			case "attachment":
 				attachments = true
 			}
@@ -1983,17 +2008,21 @@ func ruleMessageColumns(rules []MailRule) (columns string, attachments bool) {
 		include(rule.Conditions)
 	}
 	if len(rules) == 0 {
-		to, cc, body, attachments = "m.to_addrs", "m.cc_addrs", "m.snippet,m.body_text", true
+		to, cc, body, attachments = "m.to_addrs", "m.cc_addrs", bodyColumns, true
 	}
 	return `m.id,COALESCE(m.mailbox_id,''),COALESCE(m.folder_id,''),m.imap_uid,COALESCE(m.from_addr,''),COALESCE(m.from_name,''),` + to + "," + cc + ",m.subject," + body + ",m.size_bytes,m.received_at", attachments
 }
 
 func scanRuleMessage(row messageSummaryScanner) (ruleMessage, error) {
 	var msg ruleMessage
-	var fromAddr, fromName, toAddrs, ccAddrs, receivedAt string
+	var fromAddr, fromName, toAddrs, ccAddrs, bodyHTML, receivedAt string
 	if err := row.Scan(&msg.ID, &msg.MailboxID, &msg.FolderID, &msg.IMAPUID, &fromAddr, &fromName,
-		&toAddrs, &ccAddrs, &msg.Subject, &msg.Snippet, &msg.BodyText, &msg.SizeBytes, &receivedAt, &msg.FolderName, &msg.MirrorAccountID); err != nil {
+		&toAddrs, &ccAddrs, &msg.Subject, &msg.Snippet, &msg.BodyText, &bodyHTML, &msg.SizeBytes, &receivedAt, &msg.FolderName, &msg.MirrorAccountID); err != nil {
 		return ruleMessage{}, err
+	}
+	if bodyHTML != "" {
+		msg.BodyText = mailHTMLText(bodyHTML, false)
+		msg.Snippet = ""
 	}
 	msg.ReceivedAt = parseTime(receivedAt)
 	// Build sender text in Go. MySQL interprets SQL || as logical OR.
@@ -2189,7 +2218,7 @@ func validateRuleConditionInputs(items []MailRuleCondition) error {
 				return errors.New("invalid size operator")
 			}
 		case "date":
-			if _, ok := parseRuleDateValue(value); !ok {
+			if _, _, err := parseRuleDateValue(value); err != nil {
 				return errors.New("invalid rule date")
 			}
 			switch op {
@@ -2370,6 +2399,7 @@ func ruleConditionMatches(condition MailRuleCondition, msg ruleMessage) bool {
 			return ruleAddressMatches(msg.AttachmentValues, operator, condition.Value)
 		}
 	}
+	operator := strings.ToLower(strings.TrimSpace(condition.Operator))
 	switch field {
 	case "all":
 		return true
@@ -2385,6 +2415,13 @@ func ruleConditionMatches(condition MailRuleCondition, msg ruleMessage) bool {
 		source = msg.BodyText
 		if source == "" {
 			source = msg.Snippet
+			// A truncated preview only establishes a prefix or a positive hit.
+			if prefix, cut := strings.CutSuffix(source, "…"); cut && utf8.RuneCountInString(source) >= messageSnippetLimit {
+				if operator != "" && operator != "contains" && operator != "starts-with" {
+					return false
+				}
+				source = prefix
+			}
 		}
 	case "attachment":
 		source = msg.AttachmentNames
@@ -2397,7 +2434,7 @@ func ruleConditionMatches(condition MailRuleCondition, msg ruleMessage) bool {
 	}
 	source = strings.ToLower(source)
 	value := strings.ToLower(condition.Value)
-	switch strings.ToLower(strings.TrimSpace(condition.Operator)) {
+	switch operator {
 	case "", "contains":
 		return strings.Contains(source, value)
 	case "not-contains":
@@ -2527,51 +2564,73 @@ func ruleDateConditionMatches(condition MailRuleCondition, source time.Time) boo
 	if source.IsZero() {
 		return false
 	}
-	target, ok := parseRuleDateValue(condition.Value)
-	if !ok {
+	target, dateOnly, err := parseRuleDateValue(condition.Value)
+	if err != nil {
 		return false
 	}
-	source = source.In(ruleDateLocation())
-	switch strings.ToLower(strings.TrimSpace(condition.Operator)) {
-	case "before", "lt":
-		return source.Before(target)
-	case "after", "gt":
+	loc := ruleDateLocation()
+	op := strings.ToLower(strings.TrimSpace(condition.Operator))
+	switch op {
+	case "before", "lt", "after", "gt":
+		if dateOnly {
+			target = ruleDayStart(target, loc)
+		}
+		if op == "before" || op == "lt" {
+			return source.Before(target)
+		}
 		return source.After(target)
-	case "on", "equals":
-		y1, m1, d1 := source.Date()
+	case "on", "equals", "not-equals":
+		// 纯日期保留输入的年月日。当地零点可能不存在，不能用它推算日期。
+		if !dateOnly {
+			target = target.In(loc)
+		}
+		y1, m1, d1 := source.In(loc).Date()
 		y2, m2, d2 := target.Date()
-		return y1 == y2 && m1 == m2 && d1 == d2
-	case "not-equals":
-		y1, m1, d1 := source.Date()
-		y2, m2, d2 := target.Date()
-		return y1 != y2 || m1 != m2 || d1 != d2
+		sameDay := y1 == y2 && m1 == m2 && d1 == d2
+		if op == "not-equals" {
+			return !sameDay
+		}
+		return sameDay
 	default:
 		return false
 	}
 }
 
-func parseRuleDateValue(raw string) (time.Time, bool) {
+func parseRuleDateValue(raw string) (target time.Time, dateOnly bool, err error) {
 	value := strings.TrimSpace(raw)
-	for _, layout := range []string{time.RFC3339Nano, time.RFC3339} {
-		if t, err := time.Parse(layout, value); err == nil {
-			return t.In(ruleDateLocation()), true
+	if len(value) == len(time.DateOnly) {
+		target, err = time.Parse(time.DateOnly, value)
+		return target, true, err
+	}
+	target, err = time.Parse(time.RFC3339Nano, value)
+	return target, false, err
+}
+
+// day 是用 UTC 零点表示的日历日。从最早可能的时区偏移开始，按时间顺序
+// 找到第一个达到该日期的时刻。重复零点取第一次，跳过零点取切换时刻。
+func ruleDayStart(day time.Time, loc *time.Location) time.Time {
+	start := day.Add(-24 * time.Hour).In(loc)
+	for {
+		_, offset := start.Zone()
+		midnight := day.Add(-time.Duration(offset) * time.Second)
+		if midnight.Before(start) {
+			return start
 		}
+		_, end := start.ZoneBounds()
+		if end.IsZero() || !end.After(start) || midnight.Before(end) {
+			return midnight
+		}
+		start = end
 	}
-	// 只有日期没有时间时按规则时区的日历日解释；以前 Parse 成 UTC 零点，
-	// Asia/Shanghai 的 00:00–08:00 邮件会被算到前一天。
-	if t, err := time.ParseInLocation("2006-01-02", value, ruleDateLocation()); err == nil {
-		return t, true
-	}
-	return time.Time{}, false
 }
 
 // applyRuleFolderMove 按规则把邮件挪到目标文件夹。外部导入件只允许留在该账号的
 // 镜像文件夹：规则以前直接建普通 Archive/自定义文件夹并搬过去，邮件随即从外部
 // 视图消失（列表按 folder_id 过滤），映射还在、同步也不会重导。不允许时保留原位。
 func (a *App) applyRuleFolderMove(ctx context.Context, mailboxID, messageID, desired string, location *maildirLocation) error {
-	target, ok := a.externalIMAPMoveTargetForMessage(ctx, mailboxID, messageID, desired)
-	if !ok {
-		return nil
+	target, ok, err := a.externalIMAPMoveTargetForMessage(ctx, mailboxID, messageID, desired)
+	if err != nil || !ok {
+		return err
 	}
 	folderID, err := a.ensureFolder(ctx, mailboxID, target)
 	if err != nil {
@@ -2810,9 +2869,6 @@ func (a *App) applyRuleToExistingMessages(ctx context.Context, userID, mailboxID
 
 	// 单封失败不中止整批：以前第一封 rename 失败就把后面的邮件全跳过，
 	// 接口仍返回 201，用户只看到「已应用 N 封」而不知道有一批没动。
-	//
-	// 命中就立刻应用，不要把匹配到的邮件攒起来：ruleMessage 带整段 body_text，
-	// 十万封的邮箱攒满就是几百 MB，而且是「等全部扫完才开始动第一封」。
 	var applied, failed int64
 	var applyErrs []error
 	record := func(id string, err error) {
@@ -2830,7 +2886,7 @@ func (a *App) applyRuleToExistingMessages(ctx context.Context, userID, mailboxID
 	var matches []string
 	for start := 0; start < len(ids); start += ruleApplyScanBatch {
 		end := min(start+ruleApplyScanBatch, len(ids))
-		batch, err := a.ruleMessagesByIDs(ctx, ids[start:end], rule)
+		batch, err := a.matchingRuleMessagesByIDs(ctx, ids[start:end], rule)
 		if err != nil {
 			return applied, failed, err
 		}
@@ -2850,9 +2906,6 @@ func (a *App) applyRuleToExistingMessages(ctx context.Context, userID, mailboxID
 			}
 			skip, mapped := mirrorExclusions[account][msg.FolderID]
 			if skip || !mapped && (isTrashFolderName(msg.FolderName) || isSpamFolderName(msg.FolderName)) {
-				continue
-			}
-			if !ruleMatches(rule, msg) {
 				continue
 			}
 			if batchLabel {
@@ -2893,17 +2946,26 @@ func (a *App) applyRuleToExistingMessages(ctx context.Context, userID, mailboxID
 // 10 万封的邮箱就是 10 万次往返；这里按批取，把往返压到百分之一。
 const ruleApplyScanBatch = 200
 
-// ruleMessagesByIDs 批量取规则匹配需要的列，附件名单独一次查询再按 message_id 归组。
-func (a *App) ruleMessagesByIDs(ctx context.Context, ids []string, rules ...MailRule) ([]ruleMessage, error) {
+// 先批量取附件，再逐行匹配。只保留命中邮件的位置，避免整批正文驻留；
+// 游标关闭后调用方才能用 SQLite 的同一条连接检查镜像和执行动作。
+func (a *App) matchingRuleMessagesByIDs(ctx context.Context, ids []string, rule MailRule) ([]ruleMessageLocation, error) {
 	if len(ids) == 0 {
 		return nil, nil
+	}
+	columns, attachments := ruleMessageColumns([]MailRule{rule})
+	var values map[string][]string
+	if attachments {
+		var err error
+		values, err = a.ruleAttachmentValuesByMessages(ctx, ids)
+		if err != nil {
+			return nil, err
+		}
 	}
 	placeholders := strings.TrimSuffix(strings.Repeat("?,", len(ids)), ",")
 	args := make([]any, 0, len(ids))
 	for _, id := range ids {
 		args = append(args, id)
 	}
-	columns, attachments := ruleMessageColumns(rules)
 	// 只取当前目录所属的外部账号。一个本地副本可能有多条远端映射，直接
 	// JOIN 会让同一封信重复执行规则。移动后映射的远端名也可能仍是原目录。
 	rows, err := a.db.QueryContext(ctx, `SELECT `+columns+`,COALESCE(f.name,''),
@@ -2914,33 +2976,25 @@ func (a *App) ruleMessagesByIDs(ctx context.Context, ids []string, rules ...Mail
 	if err != nil {
 		return nil, err
 	}
-	messages := make([]ruleMessage, 0, len(ids))
+	defer rows.Close()
+	var matches []ruleMessageLocation
 	for rows.Next() {
 		msg, err := scanRuleMessage(rows)
 		if err != nil {
-			rows.Close()
 			return nil, err
 		}
-		messages = append(messages, msg)
+		if attachments {
+			msg.AttachmentValues = values[msg.ID]
+			msg.AttachmentNames = strings.Join(msg.AttachmentValues, " ")
+		}
+		if ruleMatches(rule, msg) {
+			matches = append(matches, msg.ruleMessageLocation)
+		}
 	}
 	if err := rows.Err(); err != nil {
-		rows.Close()
 		return nil, err
 	}
-	rows.Close()
-
-	if !attachments {
-		return messages, nil
-	}
-	values, err := a.ruleAttachmentValuesByMessages(ctx, ids)
-	if err != nil {
-		return nil, err
-	}
-	for i := range messages {
-		messages[i].AttachmentValues = values[messages[i].ID]
-		messages[i].AttachmentNames = strings.Join(messages[i].AttachmentValues, " ")
-	}
-	return messages, nil
+	return matches, nil
 }
 
 func (a *App) ruleAttachmentValuesByMessages(ctx context.Context, ids []string) (map[string][]string, error) {
@@ -2976,15 +3030,16 @@ func (a *App) ruleAttachmentValuesByMessages(ctx context.Context, ids []string) 
 	return result, nil
 }
 
-// ruleFolderReferences 返回把邮件搬进指定文件夹的收件规则名。
+// ruleFolderReferences 返回账号级和本邮箱的规则中引用该文件夹的规则名。
 // 文件夹删掉后规则仍会在新邮件到达时把文件夹重新建出来，所以要提前告知用户。
-func (a *App) ruleFolderReferences(ctx context.Context, userID, folderName string) []string {
+func (a *App) ruleFolderReferences(ctx context.Context, userID, mailboxID, folderName string) []string {
 	target := strings.TrimSpace(folderName)
 	if target == "" {
 		return []string{}
 	}
 	names := []string{}
-	rows, err := a.db.QueryContext(ctx, `SELECT name,actions_json,action FROM mail_rules WHERE user_id=? ORDER BY created_at,id`, userID)
+	rows, err := a.db.QueryContext(ctx, `SELECT name,actions_json,action FROM mail_rules
+ WHERE user_id=? AND (mailbox_id='' OR mailbox_id=?) ORDER BY created_at,id`, userID, mailboxID)
 	if err != nil {
 		a.log.Warn("failed to load rules for folder references", "user", userID, "error", err)
 		return names

@@ -3,6 +3,7 @@ import {
   buildMailFrameSrcDoc,
   constrainMailStyleSheets,
   createMailBannerFitter,
+  revealMailTarget,
 } from "@/components/mail-frame-document"
 import { openReaderMailto, type ComposeToAddress } from "@/lib/mail-mailto"
 
@@ -227,11 +228,8 @@ export function MailHtmlFrame({
   const findTrigger = React.useRef<HTMLButtonElement>(null)
   const findBar = React.useRef<HTMLDivElement>(null)
   const pendingFragment = React.useRef<Element | null>(null)
-  const [finding, setFinding] = React.useState(false)
-  function toggleFind(open: boolean) {
-    setFinding(open)
-    onFindOpenChange?.(open)
-  }
+  // 查找栏打开时跟随正文切换。等待新文档期间保留输入框，暂停使用旧命中。
+  const [finding, setFinding] = React.useState<{ doc: Document | null }>()
   const [height, setHeight] = React.useState(260)
   const defaultShowRemote = me.data?.preferences?.showRemoteImages === true
   // 译文与独立预览只在当前框架内放行。复用框架时必须在新正文首次渲染前重置。
@@ -251,6 +249,15 @@ export function MailHtmlFrame({
     () => buildMailFrameSrcDoc(activeHtml, bodyText || "", language, cidImages, showRemote),
     [activeHtml, bodyText, language, showRemote, cidImages]
   )
+  const currentDocument = React.useCallback(() => {
+    const doc = iframeRef.current?.contentDocument ?? null
+    const last = lastContent.current
+    return doc === last?.doc && last.srcDoc !== srcDoc ? null : doc
+  }, [srcDoc])
+  function toggleFind(open: boolean) {
+    setFinding(open ? { doc: currentDocument() } : undefined)
+    onFindOpenChange?.(open)
+  }
 
   const plainReader = !activeHtml.trim()
   React.useEffect(() => {
@@ -298,7 +305,7 @@ export function MailHtmlFrame({
     const frame = iframeRef.current
     if (!frame) return
     let observer: ResizeObserver | undefined
-    let observedDocument: Document | null = null
+    let boundDocument: Document | null = null
     let fitBanners: (() => void) | undefined
     let raf: number | undefined
     // 合并图片加载和 ResizeObserver 通知，每帧只校正和测量一次。
@@ -306,7 +313,7 @@ export function MailHtmlFrame({
       if (raf !== undefined) return
       raf = window.requestAnimationFrame(() => {
         raf = undefined
-        if (observedDocument === frame.contentDocument) fitBanners?.()
+        if (boundDocument === frame.contentDocument) fitBanners?.()
         measureFrame()
         const destination = pendingFragment.current
         pendingFragment.current = null
@@ -365,7 +372,7 @@ export function MailHtmlFrame({
         return
       const offset =
         frame.getBoundingClientRect().top +
-        destination.getBoundingClientRect().top -
+        revealMailTarget(destination) -
         (findBar.current?.offsetHeight ?? 0)
       let scroller: HTMLElement | null = frame.parentElement
       while (scroller) {
@@ -388,62 +395,68 @@ export function MailHtmlFrame({
         window.scrollBy({ top: offset - 80, behavior })
       }
     }
-    // 慢图片会推迟 load。只等浏览器用新正文替换初始空页或上一份 srcDoc。
-    let pendingClickFrame: number | undefined
-    let clickDocument: Document | null = null
-    const listenForClicks = (doc: Document | null) => {
-      if (pendingClickFrame !== undefined) window.cancelAnimationFrame(pendingClickFrame)
-      if (doc === clickDocument) return
-      clickDocument?.removeEventListener("click", handleFrameClick, true)
-      clickDocument = doc
-      if (!doc) return
-      lastContent.current = { doc, srcDoc }
-      doc.addEventListener("click", handleFrameClick, true)
-    }
-    const waitForContent = () => {
-      const doc = frame.contentDocument
-      const last = lastContent.current
-      if (!doc || doc.URL === "about:blank" || (doc === last?.doc && last.srcDoc !== srcDoc)) {
-        pendingClickFrame = window.requestAnimationFrame(waitForContent)
-        return
-      }
-      listenForClicks(doc)
-    }
-    const detach = () => {
-      observer?.disconnect()
-      observedDocument?.removeEventListener("toggle", resize, true)
-      observedDocument?.removeEventListener("load", resize, true)
-    }
-    const attach = () => {
-      const doc = frame.contentDocument
-      listenForClicks(doc)
-      detach()
-      observedDocument = doc
-      if (!doc) return
+    // open 变更比 toggle 事件更早。与查找栏在同一批变更中排入测量，
+    // 让下一帧先更新可滚动范围，再定位到展开后的命中。
+    const detailsObserver = new MutationObserver(resize)
+    const observeContent = () => {
+      const doc = boundDocument
+      if (!doc || doc !== frame.contentDocument) return
       constrainMailStyleSheets(doc)
       fitBanners = createMailBannerFitter(doc)
-      doc.addEventListener("toggle", resize, true)
+      detailsObserver.observe(doc, { subtree: true, attributes: true, attributeFilter: ["open"] })
       doc.addEventListener("load", resize, true)
-
-      resize()
       if ("ResizeObserver" in window) {
         observer = new ResizeObserver(resize)
         observer.observe(doc.documentElement)
         if (doc.body) observer.observe(doc.body)
       }
+      resize()
+    }
+    // 慢图片会推迟 load。正文解析完即可监听尺寸变化和引用折叠。
+    let pendingContentFrame: number | undefined
+    const bindDocument = (doc: Document | null) => {
+      if (pendingContentFrame !== undefined) window.cancelAnimationFrame(pendingContentFrame)
+      if (doc === boundDocument) return
+      boundDocument?.removeEventListener("click", handleFrameClick, true)
+      boundDocument?.removeEventListener("DOMContentLoaded", observeContent)
+      boundDocument?.removeEventListener("load", resize, true)
+      detailsObserver.disconnect()
+      observer?.disconnect()
+      fitBanners = undefined
+      boundDocument = doc
+      setFinding((current) => (current && current.doc !== doc ? { doc } : current))
+      if (!doc) return
+      lastContent.current = { doc, srcDoc }
+      doc.addEventListener("click", handleFrameClick, true)
+      if (doc.readyState === "loading")
+        doc.addEventListener("DOMContentLoaded", observeContent, { once: true })
+      else observeContent()
+    }
+    const waitForContent = () => {
+      const doc = currentDocument()
+      if (!doc || doc.URL === "about:blank") {
+        pendingContentFrame = window.requestAnimationFrame(waitForContent)
+        return
+      }
+      bindDocument(doc)
+    }
+    const attach = () => {
+      const doc = currentDocument()
+      if (!doc) return
+      bindDocument(doc)
+      resize()
     }
     frame.addEventListener("load", attach)
     waitForContent()
     return () => {
       frame.removeEventListener("load", attach)
-      listenForClicks(null)
-      detach()
+      bindDocument(null)
       pendingFragment.current = null
 
       timers.forEach((timer) => window.clearTimeout(timer))
       if (raf !== undefined) window.cancelAnimationFrame(raf)
     }
-  }, [measureFrame, srcDoc])
+  }, [currentDocument, measureFrame, srcDoc])
 
   const showFindButton = findQuery !== undefined && !finding
   const showImagesButton = blocked.count > 0 && !showRemote
@@ -484,6 +497,7 @@ export function MailHtmlFrame({
       {finding && findQuery !== undefined && (
         <DeferredBodyFind
           frameRef={iframeRef}
+          doc={finding.doc}
           barRef={findBar}
           pendingFragment={pendingFragment}
           initial={findQuery}

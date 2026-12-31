@@ -1404,6 +1404,61 @@ func TestMaildirRawReadSizeChangesAfterStat(t *testing.T) {
 	}
 }
 
+func TestMaildirPlaceholderRequiresUniqueContentMatch(t *testing.T) {
+	for _, scenario := range []string{"second placeholder", "renamed file", "ambiguous"} {
+		t.Run(scenario, func(t *testing.T) {
+			a, box, inbox, base, mb := maildirCrashFixture(t)
+			stopTestWorkers(a)
+			ctx := t.Context()
+			dir := filepath.Join(base, "new")
+			if err := os.MkdirAll(dir, 0700); err != nil {
+				t.Fatal(err)
+			}
+			path := writeIncrementalMaildirMessage(t, dir, "incoming", "<duplicate@example.test>")
+			raw, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			msg, _, err := a.parseMaildirMessage(raw, mb.Address)
+			if err != nil {
+				t.Fatal(err)
+			}
+			msg.MailboxID, msg.FolderID = box, inbox
+			first := msg
+			ambiguous := scenario == "ambiguous"
+			if !ambiguous {
+				first.BodyText = "another message"
+			}
+			firstID, err := a.insertMessage(ctx, first, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := a.db.Exec("UPDATE messages SET created_at='2000-01-01' WHERE id=?", firstID); err != nil {
+				t.Fatal(err)
+			}
+			msg.MessageUID = newID("uid")
+			if scenario == "renamed file" {
+				msg.RawPath = filepath.Join(dir, "old")
+			}
+			secondID, err := a.insertMessage(ctx, msg, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			added, changed, err := a.syncMaildirFile(ctx, mb, maildirFolder{ID: inbox, Name: "Inbox"}, path)
+			if err != nil || added != ambiguous || changed == ambiguous {
+				t.Fatalf("added=%t changed=%t err=%v", added, changed, err)
+			}
+			wantPath := path
+			if ambiguous {
+				wantPath = ""
+			}
+			if trackedRawPath(t, a, firstID) != "" || trackedRawPath(t, a, secondID) != wantPath {
+				t.Error("wrong candidate claimed the incoming file")
+			}
+		})
+	}
+}
+
 func TestMaildirImportDoesNotClaimUnrelatedFilelessMessages(t *testing.T) {
 	a, box, inbox, base, mb := maildirCrashFixture(t)
 	stopTestWorkers(a)

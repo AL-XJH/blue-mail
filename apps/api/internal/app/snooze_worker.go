@@ -58,8 +58,10 @@ func (s *snoozeService) ensureSchema(ctx context.Context) error {
 	return nil
 }
 
+const snoozeScanInterval = 5 * workerWakeInterval
+
 func (s *snoozeService) run(ctx context.Context) {
-	ticker := time.NewTicker(5 * workerWakeInterval)
+	ticker := time.NewTicker(snoozeScanInterval)
 	defer ticker.Stop()
 	for ctx.Err() == nil {
 		err := s.ensureSchema(ctx)

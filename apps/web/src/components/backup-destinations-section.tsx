@@ -13,11 +13,10 @@ import {
   Info,
   Link2,
   MapPin,
-  MoreHorizontal,
+  Ellipsis,
   Network,
   PencilLine,
   Plus,
-  RefreshCcw,
   ShieldCheck,
   Trash2,
   type LucideIcon,
@@ -27,7 +26,6 @@ import type { BackupDestination, BackupDestinationPayload, BackupUploadJob } fro
 import { uiMessage, uiText, useLanguage } from "@/lib/language"
 import { errorMessage } from "@/lib/ui-errors"
 import { cn, formatDateTime } from "@/lib/utils"
-import { useMinSpin } from "@/lib/use-min-spin"
 import { BackupUploadPanel } from "@/components/backup-upload-panel"
 import { BackupDiscoveryPanel } from "@/components/backup-discovery-panel"
 import { BackupSchedulePanel } from "@/components/backup-schedule-panel"
@@ -36,6 +34,7 @@ import { BackupRunNowButton } from "@/components/backup-run-now-button"
 import { BackupEncryptionSettings } from "@/components/backup-encryption-settings"
 import { useMe } from "@/hooks/use-me"
 import { Badge } from "@/components/ui/badge"
+import { RefreshIcon } from "@/components/refresh-icon"
 import { Button } from "@/components/ui/button"
 import {
   DropdownMenu,
@@ -105,7 +104,6 @@ export function BackupDestinationsSection() {
     enabled: allowed,
     retry: false,
   })
-  const destinationsSpin = useMinSpin(destinations.isFetching)
   const [editor, setEditor] = React.useState<{ item?: BackupDestination; revision: string } | null>(
     null
   )
@@ -116,7 +114,10 @@ export function BackupDestinationsSection() {
   const [pending, setPending] = React.useState(false)
   const [error, setError] = React.useState("")
   const [selectedId, setSelectedId] = React.useState("")
-  const [inspectedJob, setInspectedJob] = React.useState<BackupUploadJob | null>(null)
+  const [jobToOpen, setJobToOpen] = React.useState<BackupUploadJob | null>(null)
+  const handleJobOpened = React.useCallback((job: BackupUploadJob) => {
+    setJobToOpen((current) => (current === job ? null : current))
+  }, [])
   const busy = React.useRef(false)
   const [searchParams, setSearchParams] = useSearchParams()
   const oauthResult = searchParams.get("driveOAuth")
@@ -272,8 +273,9 @@ export function BackupDestinationsSection() {
               {data?.items.length || 0}
             </Badge>
           </div>
-          <div className="flex items-center gap-2">
+          <div className="flex min-w-0 max-w-full flex-wrap items-center gap-2">
             <Button
+              className="size-8"
               variant="ghost"
               size="icon"
               aria-label={uiText("刷新")}
@@ -284,11 +286,16 @@ export function BackupDestinationsSection() {
                 void destinations.refetch()
               }}
             >
-              <RefreshCcw className={cn("h-4 w-4", destinationsSpin && "animate-spin")} />
+              <RefreshIcon active={destinations.isFetching} />
             </Button>
-            <Button size="sm" disabled={!editable} onClick={() => openEditor()}>
-              <Plus className="h-4 w-4" />
-              {uiText("新增地点")}
+            <Button
+              size="sm"
+              className="min-w-0 max-w-full"
+              disabled={!editable}
+              onClick={() => openEditor()}
+            >
+              <Plus aria-hidden="true" />
+              <span className="truncate">{uiText("新增地点")}</span>
             </Button>
           </div>
         </header>
@@ -446,17 +453,18 @@ export function BackupDestinationsSection() {
                       <DropdownMenu>
                         <DropdownMenuTrigger asChild>
                           <Button
+                            className="size-8"
                             variant="ghost"
                             size="icon"
                             disabled={!editable}
                             aria-label={uiText("备份地点 {0} 的操作", [selected.name])}
                           >
-                            <MoreHorizontal />
+                            <Ellipsis />
                           </Button>
                         </DropdownMenuTrigger>
                         <DropdownMenuContent align="end" data-blue-mail-i18n-ignore>
                           <DropdownMenuItem
-                            className="text-destructive focus:text-destructive"
+                            variant="destructive"
                             onSelect={() => {
                               setDeletion({ item: selected, revision: data.revision })
                               setError("")
@@ -487,7 +495,7 @@ export function BackupDestinationsSection() {
                       destination={selected}
                       revision={data.revision}
                       editable={editable}
-                      onCreated={setInspectedJob}
+                      onCreated={setJobToOpen}
                     />
                     <p className="flex items-start gap-1.5 text-xs leading-5 text-muted-foreground">
                       <Info className="mt-0.5 h-3.5 w-3.5 shrink-0" aria-hidden="true" />
@@ -576,6 +584,7 @@ export function BackupDestinationsSection() {
                     revision={data.revision}
                     maxKeepLast={data.maxKeepLast}
                     editable={editable}
+                    refreshPaused={destinations.isPaused}
                     onSaved={() => destinations.refetch()}
                   />
                 </div>
@@ -599,7 +608,7 @@ export function BackupDestinationsSection() {
             revision={data.revision}
             preferredId={selected?.id}
             canDiscover={editable}
-            onCreated={setInspectedJob}
+            onCreated={setJobToOpen}
           />
           <BackupUploadPanel
             key={`upload-${me.data?.user.id || ""}`}
@@ -608,7 +617,8 @@ export function BackupDestinationsSection() {
             revision={data.revision}
             preferredId={selected?.id}
             canUpload={editable}
-            inspectedJob={inspectedJob}
+            jobToOpen={jobToOpen}
+            onJobOpened={handleJobOpened}
           />
         </>
       )}

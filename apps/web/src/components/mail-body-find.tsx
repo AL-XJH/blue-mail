@@ -1,6 +1,6 @@
 import * as React from "react"
 import { ChevronDown, ChevronUp, X } from "lucide-react"
-import { mailQuoteSelector } from "@/components/mail-frame-document"
+import { mailQuoteSelector, revealMailTarget } from "@/components/mail-frame-document"
 import { Button } from "@/components/ui/button"
 import { uiText } from "@/lib/language"
 import { cn } from "@/lib/utils"
@@ -12,6 +12,7 @@ import { MAX_SEARCH_QUERY_LENGTH } from "@/lib/mail-pagination"
 // 查找栏在沙箱外。只在用户打开它时读取当前 iframe，不把关键词拼进 srcDoc。
 export default function MailBodyFind({
   frameRef,
+  doc,
   barRef,
   pendingFragment,
   initial,
@@ -19,6 +20,7 @@ export default function MailBodyFind({
   onClose,
 }: {
   frameRef: React.RefObject<HTMLIFrameElement | null>
+  doc: Document | null
   barRef: React.RefObject<HTMLDivElement | null>
   pendingFragment: React.RefObject<Element | null>
   initial: string
@@ -76,7 +78,10 @@ export default function MailBodyFind({
   }, [frameRef])
   React.useEffect(() => {
     const frame = frameRef.current
-    if (!frame) return
+    if (!frame || !doc) {
+      setQuotes(undefined)
+      return
+    }
     // 多段引用一次展开时会逐个派发 toggle。按同一批 open 属性变更重建一次索引。
     const observer = new MutationObserver(() => {
       // 目录链接展开正文时仍更新匹配数和高亮，等用户换词或翻到别处再滚动。
@@ -85,7 +90,6 @@ export default function MailBodyFind({
       changed(destination?.ownerDocument)
     })
     function updateQuotes() {
-      const doc = frame?.contentDocument
       const history = doc?.querySelectorAll<HTMLDetailsElement>(mailQuoteSelector)
       setQuotes(
         !history?.length
@@ -103,37 +107,38 @@ export default function MailBodyFind({
       else finder.current = undefined
       refresh()
     }
-    const observe = () => {
-      observer.disconnect()
-      if (frame.contentDocument)
-        observer.observe(frame.contentDocument, {
-          subtree: true,
-          attributes: true,
-          attributeFilter: ["open"],
-        })
-    }
     const loaded = () => {
-      observe()
-      changed(frame.contentDocument)
+      if (frame.contentDocument === doc) changed(doc)
     }
-    observe()
-    updateQuotes()
+    observer.observe(doc, { subtree: true, attributes: true, attributeFilter: ["open"] })
+    // srcDoc 的新文档可能还在解析。正文就绪即可查找，不等待慢图片触发 load。
+    if (doc.readyState === "loading") doc.addEventListener("DOMContentLoaded", loaded)
+    else updateQuotes()
     frame.addEventListener("load", loaded)
     return () => {
       observer.disconnect()
+      doc.removeEventListener("DOMContentLoaded", loaded)
       frame.removeEventListener("load", loaded)
     }
-  }, [frameRef, pendingFragment])
+  }, [doc, frameRef, pendingFragment])
   React.useEffect(() => {
     const frame = frameRef.current
-    const doc = frame?.contentDocument
-    if (!term || !frame || !doc?.body) {
+    if (finder.current?.doc !== doc) finder.current = undefined
+    if (
+      !term ||
+      !frame ||
+      !doc?.body ||
+      doc.readyState === "loading" ||
+      frame.contentDocument !== doc
+    ) {
+      // 清空后在防抖结束前重新输入原词，term 只会短暂变为 undefined。
+      if (!term) setFollowingFragment(false)
       setIndex(0)
       setResult(undefined)
       return
     }
     const width = frame.clientWidth
-    const cached = finder.current?.doc === doc ? finder.current : undefined
+    const cached = finder.current
     if (cached?.term !== term) setFollowingFragment(false)
     const find = cached?.width === width && cached.find ? cached.find : createMailBodyFinder(doc)
     finder.current = { doc, width, term, find }
@@ -147,7 +152,17 @@ export default function MailBodyFind({
     return () => {
       registry.delete("mail-find")
     }
-  }, [term, frameRef, revision])
+  }, [term, doc, frameRef, revision])
+  const scrollToActive = React.useCallback(() => {
+    const frame = frameRef.current
+    if (!frame || !active || active.startContainer.ownerDocument !== frame.contentDocument) return
+    const viewport = frame.closest("[data-radix-scroll-area-viewport], [data-mail-reader-viewport]")
+    if (!viewport) return
+    const top = frame.getBoundingClientRect().top + revealMailTarget(active)
+    // 窄屏换行或展开搜索词后，命中仍应位于查找栏下方的可读区域中央。
+    const center = (viewport.clientHeight + (barRef.current?.offsetHeight ?? 0)) / 2
+    viewport.scrollBy({ top: top - viewport.getBoundingClientRect().top - center })
+  }, [active, frameRef, barRef])
   React.useEffect(() => {
     const frame = frameRef.current
     const doc = frame?.contentDocument
@@ -164,20 +179,7 @@ export default function MailBodyFind({
       selection.removeAllRanges()
       selection.addRange(active)
     }
-    const raf = window.requestAnimationFrame(() => {
-      const viewport = frame.closest(
-        "[data-radix-scroll-area-viewport], [data-mail-reader-viewport]"
-      )
-      if (!viewport || frame.contentDocument !== doc || followingFragment) return
-      const top = frame.getBoundingClientRect().top + active.getBoundingClientRect().top
-      // 窄屏换行或展开搜索词后，命中仍应位于查找栏下方的可读区域中央。
-      const center = (viewport.clientHeight + (barRef.current?.offsetHeight ?? 0)) / 2
-      viewport.scrollBy({
-        top: top - viewport.getBoundingClientRect().top - center,
-      })
-    })
     return () => {
-      window.cancelAnimationFrame(raf)
       registry?.delete("mail-current")
       if (
         frame.isConnected &&
@@ -187,11 +189,18 @@ export default function MailBodyFind({
       )
         selection.removeAllRanges()
     }
-  }, [active, frameRef, barRef, followingFragment])
+  }, [active, frameRef])
+  React.useEffect(() => {
+    if (!active || followingFragment) return
+    const raf = window.requestAnimationFrame(scrollToActive)
+    return () => window.cancelAnimationFrame(raf)
+  }, [active, followingFragment, scrollToActive])
   const count = result?.ranges.length ?? 0
   const move = (delta: number) => {
     setFollowingFragment(false)
-    if (count) setIndex((previous) => (previous + delta + count) % count)
+    // 唯一命中的索引不会变。退出目录跳转时由上面的 effect 定位一次即可。
+    if (count === 1 && !followingFragment) scrollToActive()
+    if (count > 1) setIndex((previous) => (previous + delta + count) % count)
   }
   return (
     <div
@@ -268,7 +277,7 @@ export default function MailBodyFind({
           type="button"
           variant="ghost"
           size="icon"
-          className="size-7 rounded-md hover:bg-brand-soft hover:text-brand-strong disabled:opacity-35"
+          className="size-8"
           aria-label={uiText("上一处")}
           title={uiText("上一处 (Shift+Enter)")}
           disabled={!count}
@@ -280,7 +289,7 @@ export default function MailBodyFind({
           type="button"
           variant="ghost"
           size="icon"
-          className="size-7 rounded-md hover:bg-brand-soft hover:text-brand-strong disabled:opacity-35"
+          className="size-8"
           aria-label={uiText("下一处")}
           title={uiText("下一处 (Enter)")}
           disabled={!count}
@@ -293,7 +302,7 @@ export default function MailBodyFind({
           type="button"
           variant="ghost"
           size="icon"
-          className="size-7 rounded-md hover:bg-destructive/10 hover:text-destructive dark:[--destructive:346_78%_76%]"
+          className="size-8"
           aria-label={uiText("关闭查找")}
           onClick={onClose}
         >
@@ -303,12 +312,11 @@ export default function MailBodyFind({
       {quotes && (
         <Button
           type="button"
-          variant="ghost"
+          variant="outline"
           size="sm"
           aria-expanded={quotes === "expanded"}
-          className="h-7 min-w-29 gap-1 border-brand/20 bg-brand-soft/60 px-1.5 text-brand-strong hover:bg-brand-soft hover:text-brand-strong [&_svg]:size-3.5"
+          className="min-w-29 gap-1 px-1.5"
           onClick={() => {
-            const doc = frameRef.current?.contentDocument
             doc?.querySelectorAll<HTMLDetailsElement>(mailQuoteSelector).forEach((item) => {
               item.open = quotes === "collapsed"
             })
@@ -339,7 +347,7 @@ export default function MailBodyFind({
               size="sm"
               title={item}
               aria-current={item === term || undefined}
-              className="h-7 max-w-[75%] shrink-0 border-border/70 bg-muted/40 px-2 text-muted-foreground hover:border-brand/30 hover:text-brand-strong focus-visible:ring-inset aria-current:border-brand/35 aria-current:bg-brand-soft aria-current:text-brand-strong"
+              className="max-w-[75%] shrink-0 px-2 focus-visible:ring-inset aria-current:border-brand/35 aria-current:bg-brand-soft aria-current:text-brand-strong"
               onClick={() => {
                 setFollowingFragment(false)
                 search.setInput(item, true)

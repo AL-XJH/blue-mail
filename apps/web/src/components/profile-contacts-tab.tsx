@@ -8,7 +8,10 @@ import { authSessionGeneration } from "@/lib/auth-session"
 import { applyContactChange, type ContactChange } from "@/lib/profile-contact"
 import ContactsSection from "@/components/profile-contacts"
 
-type Props = Omit<ComponentProps<typeof ContactsSection>, "pending" | "onSave" | "onDelete">
+type Props = Omit<
+  ComponentProps<typeof ContactsSection>,
+  "pending" | "savingForm" | "onSave" | "onDelete"
+>
 
 export default function ContactsTab(props: Props) {
   const qc = useQueryClient()
@@ -52,10 +55,13 @@ export default function ContactsTab(props: Props) {
       return false
     }
   }
+  // 导入和删除也会占用写入锁，只有本页发起的保存才显示表单进度。
+  const change = contactWrite.isPending ? contactWrite.variables.change : undefined
   return (
     <ContactsSection
       {...props}
       pending={contactPending}
+      savingForm={change?.action === "save" ? (change.previous ? "edit" : "create") : undefined}
       onSave={(form, previous) =>
         submitContactChange({
           action: "save",

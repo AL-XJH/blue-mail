@@ -1,6 +1,6 @@
 import { uiText, useLanguage as useUiLanguage } from "@/lib/language"
 import * as React from "react"
-import { Copy, PencilLine, Trash2 } from "lucide-react"
+import { Check, Copy, PencilLine, Plus, Save, Trash2 } from "lucide-react"
 import type { Mailbox, MailSignature, SignaturePayload } from "@/lib/api"
 import {
   signatureChanges,
@@ -8,6 +8,7 @@ import {
   signatureNameLimit,
   type SignatureEditor,
 } from "@/lib/signature-copy"
+import { ActionLabel } from "@/components/action-label"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { Textarea } from "@/components/ui/textarea"
@@ -22,7 +23,13 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog"
 import { ConfirmDialog } from "@/components/confirm-dialog"
-import { Field, EmptyState, MailboxSelect } from "@/components/profile-fields"
+import {
+  Field,
+  EmptyState,
+  ProfilePageControls,
+  MailboxSelect,
+  ProfileRetryAlert,
+} from "@/components/profile-fields"
 
 const pageSize = 20
 
@@ -64,6 +71,8 @@ export default function SignaturesSection({
   retrying,
   onRetry,
   pending,
+  creating,
+  pendingDefaultId,
   onCreate,
   onUpdate,
   onSetDefault,
@@ -76,6 +85,8 @@ export default function SignaturesSection({
   retrying: boolean
   onRetry: () => void
   pending: boolean
+  creating?: boolean
+  pendingDefaultId?: string
   onCreate: (form: SignaturePayload) => Promise<boolean>
   onUpdate: (id: string, changes: Partial<SignaturePayload>) => Promise<boolean>
   onSetDefault: (id: string) => void
@@ -238,8 +249,13 @@ export default function SignaturesSection({
               />
               <span>{uiText("设为当前范围默认签名")}</span>
             </label>
-            <Button disabled={pending || (isDefault && unavailable)}>
-              {pending ? uiText("保存中...") : uiText("创建签名")}
+            <Button className="max-w-full" disabled={pending || (isDefault && unavailable)}>
+              <ActionLabel
+                icon={Plus}
+                pendingText={creating && !copying ? uiText("保存中...") : undefined}
+              >
+                {uiText("创建签名")}
+              </ActionLabel>
             </Button>
           </form>
         </CardContent>
@@ -266,45 +282,22 @@ export default function SignaturesSection({
             }}
           />
           {pages > 1 && (
-            <div className="flex items-center justify-end gap-2">
-              <Button
-                variant="outline"
-                size="sm"
-                disabled={current === 1}
-                onClick={() => setPage(current - 1)}
-              >
-                {uiText("上一页")}
-              </Button>
-              <span className="text-xs tabular-nums">
-                {uiText("第 {0}/{1} 页", [current, pages])}
-              </span>
-              <Button
-                variant="outline"
-                size="sm"
-                disabled={current === pages}
-                onClick={() => setPage(current + 1)}
-              >
-                {uiText("下一页")}
-              </Button>
+            <div className="@container flex justify-end">
+              <ProfilePageControls page={current} pages={pages} onPageChange={setPage} />
             </div>
           )}
         </CardHeader>
         <CardContent className="space-y-3">
           {failed && (
-            <div role="alert" className="flex items-center gap-2 text-sm text-destructive">
+            <ProfileRetryAlert
+              className="justify-start text-destructive"
+              disabled={retrying}
+              onRetry={onRetry}
+            >
               {uiText(
                 items.length ? "刷新失败，当前显示上次加载的签名。" : "签名列表加载失败，请重试。"
               )}
-              <Button
-                type="button"
-                size="sm"
-                variant="outline"
-                disabled={retrying}
-                onClick={onRetry}
-              >
-                {uiText("重试")}
-              </Button>
-            </div>
+            </ProfileRetryAlert>
           )}
           {matches.slice((current - 1) * pageSize, current * pageSize).map(({ item, mailbox }) => {
             return (
@@ -322,49 +315,59 @@ export default function SignaturesSection({
                       {item.content}
                     </div>
                   </div>
-                  <div className="flex flex-wrap gap-1">
+                  <div className="flex min-w-0 max-w-full flex-wrap items-center gap-1">
                     {!item.isDefault && (
                       <Button
                         variant="outline"
                         size="sm"
+                        className="min-w-0 max-w-full"
                         disabled={pending || unavailable}
                         onClick={() => onSetDefault(item.id)}
                       >
-                        {uiText("设为默认")}
+                        <ActionLabel
+                          icon={Check}
+                          pendingText={
+                            pendingDefaultId === item.id ? uiText("处理中...") : undefined
+                          }
+                        >
+                          {uiText("设为默认")}
+                        </ActionLabel>
                       </Button>
                     )}
-                    <Button
-                      type="button"
-                      variant="ghost"
-                      size="icon"
-                      className="size-8"
-                      disabled={pending}
-                      aria-label={uiText("创建签名副本 {0}", [item.name])}
-                      title={uiText("创建副本")}
-                      onClick={() => openEditor(signatureCopy(item, items))}
-                    >
-                      <Copy className="h-4 w-4" />
-                    </Button>
-                    <Button
-                      variant="ghost"
-                      size="icon"
-                      className="size-8"
-                      disabled={pending}
-                      aria-label={uiText("编辑签名 {0}", [item.name])}
-                      onClick={() => openEditor(item)}
-                    >
-                      <PencilLine className="h-4 w-4" />
-                    </Button>
-                    <Button
-                      variant="ghost"
-                      size="icon"
-                      aria-label={uiText("删除签名 {0}", [item.name])}
-                      className="size-8 text-destructive"
-                      disabled={pending || unavailable}
-                      onClick={() => setRemoval(item)}
-                    >
-                      <Trash2 className="h-4 w-4" />
-                    </Button>
+                    <div className="flex min-w-0 flex-wrap gap-1">
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="icon"
+                        className="size-8"
+                        disabled={pending}
+                        aria-label={uiText("创建签名副本 {0}", [item.name])}
+                        title={uiText("创建副本")}
+                        onClick={() => openEditor(signatureCopy(item, items))}
+                      >
+                        <Copy aria-hidden="true" />
+                      </Button>
+                      <Button
+                        variant="ghost"
+                        size="icon"
+                        className="size-8"
+                        disabled={pending}
+                        aria-label={uiText("编辑签名 {0}", [item.name])}
+                        onClick={() => openEditor(item)}
+                      >
+                        <PencilLine aria-hidden="true" />
+                      </Button>
+                      <Button
+                        variant="destructive"
+                        size="icon"
+                        aria-label={uiText("删除签名 {0}", [item.name])}
+                        className="size-8"
+                        disabled={pending || unavailable}
+                        onClick={() => setRemoval(item)}
+                      >
+                        <Trash2 aria-hidden="true" />
+                      </Button>
+                    </div>
                   </div>
                 </div>
               </div>
@@ -384,7 +387,7 @@ export default function SignaturesSection({
         <DialogContent
           closeDisabled={pending}
           aria-describedby={undefined}
-          className="max-h-[92dvh] overflow-y-auto sm:max-w-2xl"
+          className="max-h-[92dvh] grid-cols-[minmax(0,1fr)] overflow-y-auto sm:max-w-2xl"
         >
           <DialogHeader>
             <DialogTitle>{uiText(copying ? "创建签名副本" : "编辑签名")}</DialogTitle>
@@ -441,35 +444,35 @@ export default function SignaturesSection({
                 <span>{uiText("设为当前范围默认签名")}</span>
               </label>
               {(!copying || editingIsDefault) && failed && (
-                <div role="alert" className="flex items-center gap-2 text-sm text-destructive">
+                <ProfileRetryAlert
+                  className="justify-start text-destructive"
+                  disabled={retrying}
+                  onRetry={onRetry}
+                >
                   {uiText("签名列表加载失败，请重试。")}
-                  <Button
-                    type="button"
-                    variant="outline"
-                    size="sm"
-                    disabled={retrying}
-                    onClick={onRetry}
-                  >
-                    {uiText("重试")}
-                  </Button>
-                </div>
+                </ProfileRetryAlert>
               )}
               {conflict && (
                 <p role="alert" className="text-sm text-destructive">
                   {uiText("签名已被修改或删除。请先复制要保留的内容，再关闭弹窗核对最新签名。")}
                 </p>
               )}
-              <DialogFooter className="gap-2 [&>button]:w-full sm:[&>button]:w-auto">
+              <DialogFooter className="[&>button]:w-full [&>button]:min-w-0 sm:[&>button]:w-auto">
                 <Button
                   type="button"
                   variant="outline"
                   disabled={pending}
                   onClick={() => setEditor(null)}
                 >
-                  {uiText("取消")}
+                  <span className="truncate">{uiText("取消")}</span>
                 </Button>
                 <Button disabled={pending || editDisabled}>
-                  {pending ? uiText("保存中...") : uiText(copying ? "创建副本" : "保存修改")}
+                  <ActionLabel
+                    icon={copying ? Copy : Save}
+                    pendingText={pending ? uiText("保存中...") : undefined}
+                  >
+                    {uiText(copying ? "创建副本" : "保存修改")}
+                  </ActionLabel>
                 </Button>
               </DialogFooter>
             </form>

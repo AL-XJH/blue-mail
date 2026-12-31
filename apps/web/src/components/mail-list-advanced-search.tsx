@@ -108,7 +108,7 @@ export function MailListAdvancedSearch({
                     name={key}
                     type={date ? "date" : "text"}
                     className={cn(
-                      "min-w-0 bg-muted/40 shadow-none hover:border-brand/40 focus-visible:border-brand focus-visible:bg-card aria-invalid:border-destructive aria-invalid:ring-destructive/20 dark:[--destructive:346_78%_76%]",
+                      "min-w-0 bg-muted/40 shadow-none hover:border-brand/40 focus-visible:border-brand focus-visible:bg-card aria-invalid:border-destructive aria-invalid:ring-destructive/20",
                       draft[key] && !invalid && "border-brand/35 bg-brand-soft/40",
                       date && "tabular-nums"
                     )}
@@ -126,7 +126,7 @@ export function MailListAdvancedSearch({
             <p
               role="alert"
               id={id + "error"}
-              className="flex shrink-0 items-start gap-2 rounded-lg border border-destructive/25 bg-destructive/5 px-2.5 py-2 text-xs leading-5 text-destructive dark:[--destructive:346_78%_76%]"
+              className="flex shrink-0 items-start gap-2 rounded-lg border border-destructive/25 bg-destructive/5 px-2.5 py-2 text-xs leading-5 text-destructive"
             >
               <TriangleAlert className="mt-0.5 size-4 shrink-0" aria-hidden />
               {uiText(result.error)}

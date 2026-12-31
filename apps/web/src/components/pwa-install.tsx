@@ -145,6 +145,7 @@ export function PwaInstall({ online }: { online: boolean }) {
         </>
       )}
       <Button
+        className="size-8"
         type="button"
         variant="ghost"
         size="icon"

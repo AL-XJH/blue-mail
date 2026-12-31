@@ -1,7 +1,7 @@
 import { uiMessage, uiText, useLanguage as useUiLanguage } from "@/lib/language"
 import * as React from "react"
 import { useIsMutating } from "@tanstack/react-query"
-import { MoreHorizontal, Plus } from "lucide-react"
+import { Ellipsis, Plus } from "lucide-react"
 import type { Alias, Domain } from "@/lib/api"
 import { Button } from "@/components/ui/button"
 import { Badge } from "@/components/ui/badge"
@@ -66,7 +66,7 @@ export function AliasesSection({
     [domains]
   )
   const loading = request.isPending
-  const { slice, filters, setPage } = useAddressList(aliases, domainNames)
+  const { slice, filters, setPage } = useAddressList(aliases, domainNames, request)
   const write = useAdminAliasWrite(() => setRemoving(null))
   const changed = removing && (!reviewedAlias(aliases, removing) || !canDelete || request.isError)
   const renderActions = (alias: Alias) => (
@@ -215,12 +215,12 @@ function AliasActions({
           <Button
             variant="ghost"
             size="icon"
-            className="size-9 shrink-0 border-border/70 bg-card text-muted-foreground hover:border-brand/30 hover:text-brand-strong data-[state=open]:bg-brand-soft data-[state=open]:text-brand-strong md:size-8"
+            className="border-border/70 bg-card hover:border-brand/30 data-[state=open]:bg-brand-soft md:size-8"
             disabled={disabled}
             aria-label={uiText("别名操作：{0}", [alias.source])}
             title={uiText("别名操作")}
           >
-            <MoreHorizontal className="h-4 w-4" />
+            <Ellipsis className="h-4 w-4" />
           </Button>
         </DropdownMenuTrigger>
         <DropdownMenuContent align="end">
@@ -231,7 +231,7 @@ function AliasActions({
           )}
           {onToggle && onDelete && <DropdownMenuSeparator />}
           {onDelete && (
-            <DropdownMenuItem className="text-destructive dark:text-rose-300" onSelect={onDelete}>
+            <DropdownMenuItem variant="destructive" onSelect={onDelete}>
               {uiText("删除别名")}
             </DropdownMenuItem>
           )}

@@ -4,14 +4,101 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 )
+
+type translationTransport func(*http.Request) (*http.Response, error)
+
+func (f translationTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	if r.Body != nil {
+		defer r.Body.Close()
+	}
+	return f(r)
+}
+
+func TestTranslateHTMLAIBudgetPreservesCompletedNodes(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		resetTranslateCache(t)
+		defer resetTranslateCache(t)
+		app := &App{}
+		app.setConfig(Config{TranslateProvider: translateProviderAI, TranslateAIBaseURL: "https://ai.test", TranslateAIKey: "test", TranslateAIModel: "test"})
+		var aiHits atomic.Int32
+		var fallback []string
+		transport := translationTransport(func(r *http.Request) (*http.Response, error) {
+			if err := r.Context().Err(); err != nil {
+				return nil, err
+			}
+			var body string
+			if r.URL.Path == "/chat/completions" {
+				var req translateAIChatRequest
+				if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+					return nil, err
+				}
+				aiHits.Add(1)
+				select {
+				case <-r.Context().Done():
+					return nil, r.Context().Err()
+				case <-time.After(16 * time.Second):
+				}
+				body = fmt.Sprintf(`{"choices":[{"message":{"content":"译%s"}}]}`, req.Messages[1].Content)
+			} else {
+				if err := r.ParseForm(); err != nil {
+					return nil, err
+				}
+				fallback = append(fallback, r.PostForm["q"]...)
+				body = `[["内置译文","en"]]`
+			}
+			return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(body))}, nil
+		})
+		oldAI, oldBuiltin := translateAIHTTPClient, translateHTTPClient
+		defer func() { translateAIHTTPClient, translateHTTPClient = oldAI, oldBuiltin }()
+		translateAIHTTPClient = &http.Client{Transport: transport, Timeout: translateAITimeout}
+		translateHTTPClient = &http.Client{Transport: transport}
+
+		var html strings.Builder
+		for i := 1; i <= 25; i++ {
+			fmt.Fprintf(&html, "<p>Part%02d</p>", i)
+		}
+		html.WriteString("<p>Part01</p><p>Part25</p>")
+		start := time.Now()
+		translate := func() translateMailMessageResponse {
+			t.Helper()
+			w := httptest.NewRecorder()
+			app.translateMailContent(w, httptest.NewRequest(http.MethodPost, "/", nil), "", html.String(), "", "zh-CN")
+			var result translateMailMessageResponse
+			if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &result) != nil {
+				t.Fatalf("status=%d, elapsed=%v, AI calls=%d, fallback=%v", w.Code, time.Since(start), aiHits.Load(), fallback)
+			}
+			return result
+		}
+		first := translate()
+		if time.Since(start) >= translateTotalBudget || aiHits.Load() != 25 || !slices.Equal(fallback, []string{"Part25"}) {
+			t.Fatalf("elapsed=%v, AI calls=%d, fallback=%v", time.Since(start), aiHits.Load(), fallback)
+		}
+		if strings.Count(first.TranslatedHTML, "译Part") != 25 || strings.Count(first.TranslatedHTML, "内置译文") != 2 || first.Provider != translateProviderBuiltin {
+			t.Fatalf("unexpected translation: %+v", first)
+		}
+		scope := app.config().translateAIScope()
+		if _, ok := translateCacheGet(scope, "zh-CN", "Part25"); ok || translateAIInCooldown(scope, app.now()) {
+			t.Fatal("batch deadline cached an unfinished AI result or triggered cooldown")
+		}
+		if got, ok := translateCacheGet(translateProviderBuiltin, "zh-CN", "Part25"); !ok || got != "内置译文" {
+			t.Fatal("missing builtin cache entry")
+		}
+		second := translate()
+		if aiHits.Load() != 26 || len(fallback) != 1 || strings.Count(second.TranslatedHTML, "译Part") != 27 || second.Provider != translateProviderAI {
+			t.Fatalf("retry: AI calls=%d, fallback=%v, result=%+v", aiHits.Load(), fallback, second)
+		}
+	})
+}
 
 func TestAITranslateTextsDeduplicatesAndPreservesOrder(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
@@ -50,6 +137,50 @@ func TestAITranslateTextsDeduplicatesAndPreservesOrder(t *testing.T) {
 	got, err := app.config().aiTranslateTexts(ctx, texts, "zh-CN")
 	if err != nil || !slices.Equal(got, want) || hits.Load() != 9 {
 		t.Fatalf("got %q, hits=%d, err=%v", got, hits.Load(), err)
+	}
+}
+
+func TestAITranslateCachesCompleteSSE(t *testing.T) {
+	const first = `data: {"choices":[{"delta":{"content":"订单"}}]}`
+	const rest = `data: {"choices":[{"delta":{"content":"已发送"}}]}
+
+data: [DONE]
+
+`
+	for _, tc := range []struct{ name, prefix string }{
+		{"BOM", "\ufeff" + first},
+		{"multiline", `data: {"choices":[
+: keep-alive
+data: {"delta":{"content":"订单"}}]}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			resetTranslateCache(t)
+			defer resetTranslateCache(t)
+			var aiHits, fallbackHits atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path != "/chat/completions" {
+					fallbackHits.Add(1)
+					_ = json.NewEncoder(w).Encode([]any{[]any{"备用译文", "en"}})
+					return
+				}
+				aiHits.Add(1)
+				w.Header().Set("Content-Type", "text/event-stream")
+				_, _ = fmt.Fprint(w, tc.prefix, "\n\n", rest)
+			}))
+			defer srv.Close()
+			overrideEndpoints(t, srv.URL, srv.URL, srv.URL)
+			app := &App{}
+			app.setConfig(Config{TranslateProvider: translateProviderAI, TranslateAIBaseURL: srv.URL, TranslateAIKey: "test", TranslateAIModel: "test"})
+			for i := 1; i <= 2; i++ {
+				got, _, provider, err := app.translateTexts(t.Context(), []string{"Order sent"}, "zh-CN")
+				if err != nil || provider != translateProviderAI || !slices.Equal(got, []string{"订单已发送"}) {
+					t.Errorf("request %d: got %q, provider=%s, err=%v", i, got, provider, err)
+				}
+			}
+			if aiHits.Load() != 1 || fallbackHits.Load() != 0 || translateAIInCooldown(app.config().translateAIScope(), app.now()) {
+				t.Errorf("AI hits=%d, fallback hits=%d, want one AI request and no fallback or cooldown", aiHits.Load(), fallbackHits.Load())
+			}
+		})
 	}
 }
 

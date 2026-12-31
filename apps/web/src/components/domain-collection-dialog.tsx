@@ -5,6 +5,8 @@ import { uiText, useLanguage } from "@/lib/language"
 import { ApiError, errorMessage } from "@/lib/ui-errors"
 import { authSessionGeneration } from "@/lib/auth-session"
 import { refreshAfterWrite } from "@/lib/query-cache"
+import { isComposing } from "@/lib/utils"
+import { AdminRetryAlert, AdminRetryButton } from "@/components/admin-fields"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
@@ -84,7 +86,12 @@ export function DomainCollectionDialog({
           <DialogTitle>{uiText("统一收件：{0}", [domainName])}</DialogTitle>
         </DialogHeader>
         {open && (
-          <CollectionEditor domainId={domainId} saving={saving} onSaved={() => setOpen(false)} />
+          <CollectionEditor
+            key={domainId}
+            domainId={domainId}
+            saving={saving}
+            onSaved={() => setOpen(false)}
+          />
         )}
       </DialogContent>
     </Dialog>
@@ -106,33 +113,42 @@ function CollectionEditor({ domainId, saving, onSaved }: EditorProps) {
     staleTime: 0,
     refetchOnWindowFocus: false,
   })
-  return settings.isError ? (
+  // 本次打开后的首次读取必须成功。回查失败时保留已核对的配置和正在编辑的表单。
+  const [reviewed, setReviewed] = useState<Collection>()
+  if (!reviewed && settings.isFetchedAfterMount && settings.isSuccess) setReviewed(settings.data)
+  const retry = settings.isError ? (
     <CollectionRetry fetching={settings.isFetching} retry={settings.refetch} />
-  ) : !settings.isFetchedAfterMount || !settings.data ? (
-    <div role="status" className="py-6 text-sm text-muted-foreground">
-      {uiText("加载中...")}
-    </div>
-  ) : (
-    <CollectionForm
-      key={domainId}
-      domainId={domainId}
-      initial={settings.data}
-      busy={writing || settings.isFetching}
-      saving={saving}
-      onSaved={onSaved}
-    />
+  ) : null
+  if (!reviewed || !settings.data) {
+    if (retry) return retry
+    return (
+      <div role="status" className="py-6 text-sm text-muted-foreground">
+        {uiText("加载中...")}
+      </div>
+    )
+  }
+  return (
+    <>
+      {retry}
+      <CollectionForm
+        domainId={domainId}
+        reviewed={reviewed}
+        current={settings.data}
+        busy={writing || !settings.isSuccess || settings.fetchStatus !== "idle"}
+        saving={saving}
+        onSaved={onSaved}
+      />
+    </>
   )
 }
 
 function CollectionRetry({ fetching, retry }: { fetching: boolean; retry: () => void }) {
   return (
     <div className="space-y-3">
-      <div role="alert" className="text-sm text-destructive">
+      <div role="alert" className="text-sm wrap-anywhere text-destructive">
         {uiText("无法加载统一收件设置")}
       </div>
-      <Button type="button" variant="outline" disabled={fetching} onClick={() => retry()}>
-        {uiText("重试")}
-      </Button>
+      <AdminRetryButton disabled={fetching} onClick={() => retry()} />
     </div>
   )
 }
@@ -143,22 +159,23 @@ const emptyTargets: Target[] = []
 function CollectionForm({
   domainId,
   saving,
-  initial,
+  reviewed,
+  current,
   busy,
   onSaved,
 }: EditorProps & {
-  initial: Collection
+  reviewed: Collection
+  current: Collection
   busy: boolean
 }) {
   useLanguage()
   const qc = useQueryClient()
-  const [reviewed] = useState(initial)
-  const changed = !sameCollection(reviewed, initial)
-  const [enabled, setEnabled] = useState(initial.enabled)
-  const [targetMailboxId, setTargetMailboxId] = useState(initial.targetMailboxId)
+  const changed = !sameCollection(reviewed, current)
+  const [enabled, setEnabled] = useState(reviewed.enabled)
+  const [targetMailboxId, setTargetMailboxId] = useState(reviewed.targetMailboxId)
   const [search, setSearch] = useState("")
   // 投递诊断跟随已保存配置；切换下拉但未保存时，不应提前展示另一个邮箱的任务。
-  const savedTargetMailboxId = initial.enabled ? initial.targetMailboxId : ""
+  const savedTargetMailboxId = current.enabled ? current.targetMailboxId : ""
   // 停用时无需下载全站邮箱。重新开启时必须等本次读取成功，不能使用上次打开的候选。
   const directory = useQuery({
     queryKey: targetKey,
@@ -178,12 +195,18 @@ function CollectionForm({
     [targets, targetMailboxId]
   )
   const keyword = search.trim().toLowerCase()
-  const filtered = useMemo(() => {
-    if (!keyword) return targets
-    return targets.filter(
-      (target) => target.id === targetMailboxId || target.address.toLowerCase().includes(keyword)
-    )
-  }, [targets, targetMailboxId, keyword])
+  const { filtered, hasMatches, retained } = useMemo(() => {
+    if (!keyword) return { filtered: targets, hasMatches: targets.length > 0 }
+    const matches = (target: Target) => target.address.toLowerCase().includes(keyword)
+    const filtered = targets.filter(matches)
+    const hasMatches = filtered.length > 0
+    // 选择器需要保留当前项才能显示已选值，但它不一定命中搜索。
+    if (selected && !matches(selected)) {
+      filtered.push(selected)
+      return { filtered, hasMatches, retained: selected }
+    }
+    return { filtered, hasMatches }
+  }, [targets, selected, keyword])
   const settingsKey = ["domain-collection", domainId]
   const mutationKey = ["domain-collection-write", domainId]
   const generation = authSessionGeneration()
@@ -288,6 +311,10 @@ function CollectionForm({
               id="collection-search"
               value={search}
               onChange={(event) => setSearch(event.target.value)}
+              onKeyDown={(event) => {
+                // 搜索框里的回车不应保存尚待核对的目标。
+                if (event.key === "Enter" && !isComposing(event.nativeEvent)) event.preventDefault()
+              }}
               disabled={save.isPending}
             />
             <Label htmlFor="collection-target">{uiText("统一收件目标")}</Label>
@@ -298,9 +325,13 @@ function CollectionForm({
               disabled={save.isPending}
               placeholder={uiText("选择站内邮箱")}
               items={filtered}
-              itemLabel={(target) => target.address}
+              itemLabel={(target) =>
+                target === retained
+                  ? uiText("{0}（已选，未匹配）", [target.address])
+                  : target.address
+              }
             />
-            {filtered.length === 0 && (
+            {!hasMatches && (
               <div role="status" className="text-sm text-muted-foreground">
                 {uiText(targets.length === 0 ? "没有可用的站内邮箱" : "没有匹配的站内邮箱")}
               </div>
@@ -347,21 +378,15 @@ const DeliveryJobs = memo(function DeliveryJobs({ mailboxId }: { mailboxId: stri
   })
   if (failed.isError || pending.isError)
     return (
-      <div role="alert" className="flex items-center gap-2 text-sm text-destructive">
+      <AdminRetryAlert
+        disabled={failed.isFetching || pending.isFetching}
+        onClick={() => {
+          void failed.refetch()
+          void pending.refetch()
+        }}
+      >
         {uiText("无法加载本地投递状态")}
-        <Button
-          type="button"
-          variant="outline"
-          size="sm"
-          disabled={failed.isFetching || pending.isFetching}
-          onClick={() => {
-            void failed.refetch()
-            void pending.refetch()
-          }}
-        >
-          {uiText("重试")}
-        </Button>
-      </div>
+      </AdminRetryAlert>
     )
   if (!failed.data || !pending.data) return null
   // 两次读取之间任务可能从投递中转为失败，优先显示终态。

@@ -732,13 +732,14 @@ func (a *App) handleExternalIMAPSyncRuns(w http.ResponseWriter, r *http.Request)
 		}
 		run, started, err := scanExternalIMAPSyncRun(rows)
 		if err != nil {
+			rows.Close()
 			respondError(w, http.StatusInternalServerError, "failed to scan sync runs")
 			return
 		}
 		lastStarted = started
 		items = append(items, historyItem{ExternalIMAPSyncRun: run, DurationMs: externalIMAPRunDurationMs(run, now)})
 	}
-	if err := rows.Err(); err != nil {
+	if err := errors.Join(rows.Err(), rows.Close()); err != nil {
 		respondError(w, http.StatusInternalServerError, "failed to load sync runs")
 		return
 	}
@@ -1374,7 +1375,11 @@ func (a *App) handleExternalIMAPMessages(w http.ResponseWriter, r *http.Request)
 			a.respondMailMessageListInternal(w, r, access, where, args, true, account.ID)
 			return
 		}
-		localFolderID := a.externalIMAPLocalFolderID(r.Context(), account.ID, folder)
+		localFolderID, err := a.externalIMAPLocalFolderID(r.Context(), account.ID, folder)
+		if err != nil {
+			respondError(w, http.StatusInternalServerError, "failed to list external messages")
+			return
+		}
 		if localFolderID == "" {
 			respondJSON(w, http.StatusOK, map[string]any{"items": []MailMessage{}, "nextCursor": "", "totalCount": 0})
 			return
@@ -2384,12 +2389,13 @@ func (a *App) replaceExternalIMAPHiddenFolders(ctx context.Context, accountID st
 }
 
 // externalIMAPLocalFolderID 取某远端文件夹对应的本地镜像文件夹 id。
-func (a *App) externalIMAPLocalFolderID(ctx context.Context, accountID, remoteFolder string) string {
+func (a *App) externalIMAPLocalFolderID(ctx context.Context, accountID, remoteFolder string) (string, error) {
 	var folderID string
-	if err := a.db.QueryRowContext(ctx, `SELECT local_folder_id FROM external_imap_folder_states WHERE account_id=? AND remote_folder=?`, accountID, remoteFolder).Scan(&folderID); err != nil {
-		return ""
+	err := a.db.QueryRowContext(ctx, `SELECT local_folder_id FROM external_imap_folder_states WHERE account_id=? AND remote_folder=?`, accountID, remoteFolder).Scan(&folderID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil
 	}
-	return folderID
+	return folderID, err
 }
 
 // externalIMAPFolderIsMirror 判断 folderName 是否是该账号镜像出来的本地文件夹。
@@ -2411,27 +2417,27 @@ func (a *App) externalIMAPFolderIsMirror(ctx context.Context, mailboxID, account
 // 可用的目标文件夹名。外部导入件只能落在同一账号的镜像文件夹里：外部列表按
 // folder_id 过滤，搬进普通本地文件夹后邮件会从外部视图消失，而映射还在、同步
 // 也不会重新导入（与 handleMove 的 .179 校验同一口径）。
-// 返回 ok=false 表示这封邮件不该被搬动，调用方保持原位。
-func (a *App) externalIMAPMoveTargetForMessage(ctx context.Context, mailboxID, messageID, desired string) (string, bool) {
+// 映射读取失败时返回错误，只有 ok=false 且 err=nil 才是按策略保留原位。
+func (a *App) externalIMAPMoveTargetForMessage(ctx context.Context, mailboxID, messageID, desired string) (string, bool, error) {
 	mappings, err := a.externalIMAPMappingsForMessage(ctx, messageID)
 	if err != nil {
-		return "", false
+		return "", false, fmt.Errorf("read external IMAP message mappings: %w", err)
 	}
 	if len(mappings) == 0 {
-		return desired, true
+		return desired, true, nil
 	}
 	accountID := strings.TrimSpace(mappings[0].AccountID)
 	if accountID == "" {
-		return desired, true
+		return desired, true, nil
 	}
 	if a.externalIMAPFolderIsMirror(ctx, mailboxID, accountID, desired) {
-		return desired, true
+		return desired, true, nil
 	}
 	if mirror, ok := a.externalIMAPMirrorFolderNameForRole(ctx, accountID, desired); ok &&
 		a.externalIMAPFolderIsMirror(ctx, mailboxID, accountID, mirror) {
-		return mirror, true
+		return mirror, true, nil
 	}
-	return "", false
+	return "", false, nil
 }
 
 // 「所有邮件」和「应用到已有邮件」都按当前镜像目录排除回收站和垃圾邮件。
@@ -4405,9 +4411,10 @@ func scanExternalIMAPSyncRun(row externalIMAPScanner) (ExternalIMAPSyncRun, stri
 func trimExternalIMAPError(value string) string {
 	value = strings.TrimSpace(value)
 	if len(value) > 500 {
-		return value[:500]
+		value = value[:500]
 	}
-	return value
+	// Drop incomplete or invalid UTF-8 and NUL bytes before writing to text columns.
+	return strings.ReplaceAll(strings.ToValidUTF8(value, ""), "\x00", "")
 }
 
 func (a *App) plaintextIMAPAllowed(host string) bool {
@@ -5884,10 +5891,7 @@ func (a *App) resetExternalIMAPAccount(ctx context.Context, accountID, userID st
 	for _, m := range copies {
 		// 删除前外键仍能定位草稿。同批排期的取消也必须随 DELETE 回滚。
 		if m.scheduled {
-			if _, err := tx.ExecContext(ctx, `UPDATE scheduled_sends SET status='canceled',error=?,payload_json='',updated_at=?
- WHERE user_id=? AND mailbox_id=? AND status='pending' AND (draft_id=? OR (batch_id<>'' AND batch_id IN
- (SELECT batch_id FROM (SELECT DISTINCT batch_id FROM scheduled_sends WHERE user_id=? AND mailbox_id=? AND draft_id=?) batches)))`,
-				"草稿已删除，定时发送已取消", queueTimestamp(a.now()), owner, m.mailboxID, m.id, owner, m.mailboxID, m.id); err != nil {
+			if err := a.cancelDraftSchedules(ctx, tx, m.id, "草稿已删除，定时发送已取消"); err != nil {
 				return err
 			}
 		}

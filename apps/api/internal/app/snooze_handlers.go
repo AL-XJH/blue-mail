@@ -295,12 +295,13 @@ func (a *App) handleListSnoozed(w http.ResponseWriter, r *http.Request) {
 		if err := rows.Scan(&item.MessageID, &item.MailboxID, &item.FolderID, &item.Folder,
 			&item.OriginalFolderID, &item.OriginalFolder, &item.SnoozedAt, &item.Until, &item.Version, &item.MailboxAddress,
 			&item.Subject, &item.From, &item.FromName, &item.Snippet, &item.ReceivedAt, &item.IsRead, &item.IsStarred, &item.HasAttachments); err != nil {
+			rows.Close()
 			a.respondInternalError(w, err)
 			return
 		}
 		items = append(items, item)
 	}
-	if err := rows.Err(); err != nil {
+	if err := errors.Join(rows.Err(), rows.Close()); err != nil {
 		a.respondInternalError(w, err)
 		return
 	}

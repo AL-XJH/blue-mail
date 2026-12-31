@@ -7,7 +7,7 @@ import { Button } from "@/components/ui/button"
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
 import { DirectorySelect } from "@/components/ui/directory-select"
 import { Skeleton } from "@/components/ui/skeleton"
-import { Field, EmptyState } from "@/components/profile-fields"
+import { Field, EmptyState, ProfileRetryAlert } from "@/components/profile-fields"
 
 const incoming = [
   { protocol: "IMAP", port: 993, security: "SSL/TLS" },
@@ -71,18 +71,16 @@ export default function ClientSettingsSection({
       </CardHeader>
       <CardContent className="@container space-y-4 px-4 pb-4 sm:px-6 sm:pb-6">
         {failed ? (
-          <div
-            role="alert"
-            className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-destructive/30 bg-destructive/5 p-3 text-sm"
+          <ProfileRetryAlert
+            className="gap-3 rounded-lg border border-destructive/30 bg-destructive/5 p-3"
+            disabled={retrying}
+            onRetry={onRetry}
           >
-            <span className="flex items-center gap-2 text-destructive dark:text-rose-300">
+            <span className="flex items-center gap-2 text-destructive">
               <CircleAlert aria-hidden="true" className="size-4 shrink-0" />
               {uiText("无法加载客户端配置")}
             </span>
-            <Button type="button" variant="outline" size="sm" disabled={retrying} onClick={onRetry}>
-              {uiText("重试")}
-            </Button>
-          </div>
+          </ProfileRetryAlert>
         ) : loading ? (
           <div role="status" aria-busy="true" className="space-y-4">
             <span className="sr-only">{uiText("正在加载客户端配置...")}</span>
@@ -192,7 +190,7 @@ function ClientConfigRow({
           type="button"
           variant="ghost"
           size="icon"
-          className="text-muted-foreground hover:bg-brand-soft hover:text-brand-strong @xl:size-8"
+          className="@xl:size-8"
           aria-label={uiText("复制{0} {1}", [label, security ?? ""]).trim()}
           onClick={() => onCopy(value)}
         >

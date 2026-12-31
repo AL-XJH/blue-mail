@@ -80,8 +80,8 @@ func TestRuleNestedMessageFields(t *testing.T) {
 	if !ok || !ruleMatches(rule, msg) || counts.reads != 2 {
 		t.Fatal("inbound rule missed nested fields", *counts)
 	}
-	batch, err := a.ruleMessagesByIDs(ctx, []string{"overview1"}, rule)
-	if err != nil || len(batch) != 1 || !ruleMatches(rule, batch[0]) || counts.reads != 4 {
+	batch, err := a.matchingRuleMessagesByIDs(ctx, []string{"overview1"}, rule)
+	if err != nil || len(batch) != 1 || batch[0].ID != "overview1" || counts.reads != 4 {
 		t.Fatal("batch missed nested fields", err, *counts)
 	}
 	// A missing attachment lookup must never turn a negative condition true.

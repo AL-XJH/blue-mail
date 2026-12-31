@@ -24,6 +24,11 @@ data: invalid
 		{"JSON", `{
             "choices":[{"message":{"content":"普通 JSON 内容"}}]
         }`, "普通 JSON 内容"},
+		{"non-streaming BOM", "\ufeff" + `{"choices":[{"message":{"content":"保留\ufeff中间字符"}}]}`, "保留\ufeff中间字符"},
+		{"multiline at EOF", "\ufeffdata: {\r\nevent: message\r\ndata: " + `"choices":[{"delta":{"content":"完整"},"finish_reason":"stop"}]}`, "完整"},
+		{"adjacent chunks", `data: {"choices":[{"delta":{"content":"第"}}]}
+data: {"choices":[{"delta":{"content":"一"}}]}
+data: [DONE]`, "第一"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			got, err := parseTranslateAIChatContent(strings.NewReader(tc.raw))
@@ -45,6 +50,17 @@ data: {"error":{"message":"interrupted"}}`,
 		`data: {"choices":[{"delta":{"content":"partial"}}]}
 
 data: invalid`,
+		`data: {"choices":[{"delta":{"content":"partial"}}]}
+
+data: {"choices":[
+
+data: {"delta":{"content":"bad"}}]}
+
+data: [DONE]`,
+		`data: {"choices":[{"delta":{"content":"partial"}}]}
+
+data: {"choices":[
+data: [DONE]`,
 	} {
 		if got, err := parseTranslateAIChatContent(strings.NewReader(raw)); err == nil || got != "" {
 			t.Errorf("expected error for %q, got %q, %v", raw, got, err)

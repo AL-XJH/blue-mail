@@ -1,6 +1,7 @@
 package app
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"crypto/subtle"
@@ -11,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/textproto"
 	"net/url"
@@ -195,81 +197,103 @@ func (a *App) handleReorderMailFolders(w http.ResponseWriter, r *http.Request) {
 		badRequest(w, err)
 		return
 	}
-	seen := map[string]bool{}
 	if len(req.Folders) == 0 {
 		for i, id := range req.FolderIDs {
-			id = strings.TrimSpace(id)
 			req.Folders = append(req.Folders, struct {
 				ID        string `json:"id"`
 				SortOrder int    `json:"sortOrder"`
 			}{ID: id, SortOrder: customFolderDefaultSortOrderBase + i + 1})
 		}
 	}
-	for i := range req.Folders {
-		req.Folders[i].ID = strings.TrimSpace(req.Folders[i].ID)
-		if req.Folders[i].ID == "" || req.Folders[i].SortOrder <= 0 || seen[req.Folders[i].ID] {
+	orders := make(map[string]int, len(req.Folders))
+	for _, item := range req.Folders {
+		id := strings.TrimSpace(item.ID)
+		if _, duplicate := orders[id]; id == "" || item.SortOrder <= 0 || duplicate {
 			badRequest(w, errors.New("invalid folder order"))
 			return
 		}
-		seen[req.Folders[i].ID] = true
+		orders[id] = item.SortOrder
 	}
 	if len(req.Folders) == 0 {
 		badRequest(w, errors.New("folderIds is required"))
 		return
 	}
-	rows, err := a.db.QueryContext(r.Context(), `SELECT f.id,f.name FROM folders f WHERE f.mailbox_id=? AND NOT EXISTS (SELECT 1 FROM external_imap_folder_states efs WHERE efs.local_folder_id=f.id)`, mb.ID)
-	if err != nil {
-		respondError(w, http.StatusInternalServerError, "failed to load folders")
+	if err := a.reorderMailFolders(r.Context(), mb.ID, orders); errors.Is(err, sql.ErrNoRows) {
+		badRequest(w, errors.New("invalid folder order"))
 		return
-	}
-	customIDs := map[string]bool{}
-	for rows.Next() {
-		var id, name string
-		if err := rows.Scan(&id, &name); err != nil {
-			rows.Close()
-			respondError(w, http.StatusInternalServerError, "failed to scan folders")
-			return
-		}
-		if !isSystemFolderName(name) {
-			customIDs[id] = true
-		}
-	}
-	if err := rows.Err(); err != nil {
-		rows.Close()
-		respondError(w, http.StatusInternalServerError, "failed to scan folders")
-		return
-	}
-	rows.Close()
-	// 只校验「提交的每个 id 都是这个邮箱的自定义文件夹」：要求请求必须
-	// 包含全部文件夹时，另一个标签页新建一个文件夹就会让拖拽排序直接 400。
-	for _, item := range req.Folders {
-		if !customIDs[item.ID] {
-			badRequest(w, errors.New("invalid folder order"))
-			return
-		}
-	}
-	tx, err := a.db.BeginTx(r.Context(), nil)
-	if err != nil {
-		respondError(w, http.StatusInternalServerError, "failed to reorder folders")
-		return
-	}
-	defer tx.Rollback()
-	for _, item := range req.Folders {
-		res, err := tx.ExecContext(r.Context(), `UPDATE folders SET sort_order=? WHERE id=? AND mailbox_id=?`, item.SortOrder, item.ID, mb.ID)
-		if err != nil {
-			respondError(w, http.StatusInternalServerError, "failed to reorder folders")
-			return
-		}
-		if affected, err := res.RowsAffected(); err != nil || affected != 1 {
-			badRequest(w, errors.New("invalid folder order"))
-			return
-		}
-	}
-	if err := tx.Commit(); err != nil {
+	} else if err != nil {
 		respondError(w, http.StatusInternalServerError, "failed to reorder folders")
 		return
 	}
 	respondJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (a *App) reorderMailFolders(ctx context.Context, mailboxID string, orders map[string]int) error {
+	// 按 ID 分批取锁，序号仍由请求决定，允许只提交部分自定义文件夹。
+	ids := slices.Sorted(maps.Keys(orders))
+	driver := a.config().DBDriver
+	tx, err := a.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	for batch := range slices.Chunk(ids, 500) {
+		current, err := lockCustomFolderOrders(ctx, tx, driver, mailboxID, batch)
+		if err != nil {
+			return err
+		}
+		for _, id := range batch {
+			order, ok := current[id]
+			if !ok {
+				return sql.ErrNoRows
+			}
+			// MySQL 默认只统计实际改动的行，锁定后已同序的目录无需更新。
+			if order == orders[id] {
+				continue
+			}
+			res, err := tx.ExecContext(ctx, `UPDATE folders SET sort_order=? WHERE id=? AND mailbox_id=?`, orders[id], id, mailboxID)
+			if err != nil {
+				return err
+			}
+			if affected, err := res.RowsAffected(); err != nil {
+				return err
+			} else if affected != 1 {
+				return sql.ErrNoRows
+			}
+		}
+	}
+	return tx.Commit()
+}
+
+func lockCustomFolderOrders(ctx context.Context, tx *sql.Tx, driver, mailboxID string, ids []string) (map[string]int, error) {
+	args := make([]any, 1, len(ids)+1)
+	args[0] = mailboxID
+	for _, id := range ids {
+		args = append(args, id)
+	}
+	marks := strings.TrimSuffix(strings.Repeat("?,", len(ids)), ",")
+	query := `SELECT f.id,f.name,f.sort_order FROM folders f WHERE f.mailbox_id=? AND f.id IN (` + marks + `)
+		AND NOT EXISTS (SELECT 1 FROM external_imap_folder_states efs WHERE efs.local_folder_id=f.id) ORDER BY f.id`
+	if driver == databaseDriverMySQL || driver == databaseDriverPostgres {
+		query += " FOR UPDATE"
+	}
+	rows, err := tx.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	current := make(map[string]int, len(ids))
+	for rows.Next() {
+		var id, name string
+		var order int
+		if err := rows.Scan(&id, &name, &order); err != nil {
+			return nil, err
+		}
+		if !isSystemFolderName(name) {
+			current[id] = order
+		}
+	}
+	return current, rows.Err()
 }
 
 func (a *App) handleCreateMailFolder(w http.ResponseWriter, r *http.Request) {
@@ -620,7 +644,7 @@ func (a *App) handleDeleteMailFolder(w http.ResponseWriter, r *http.Request) {
 	_, _ = a.bumpFolderModSeq(r.Context(), inboxID)
 	// 有规则还会往这个文件夹搬信时，删完它下次来邮件就会被 ensureFolder 重建，
 	// 用户会以为「删了又自己回来了」，所以把引用它的规则名一起返回给前端提示。
-	rules := a.ruleFolderReferences(r.Context(), mb.UserID, folderName)
+	rules := a.ruleFolderReferences(r.Context(), mb.UserID, mb.ID, folderName)
 	respondJSON(w, http.StatusOK, map[string]any{"ok": true, "moved": moved, "rules": rules})
 }
 
@@ -1662,6 +1686,13 @@ type mailComposeInput struct {
 	ClientToken string            `json:"clientToken"`
 }
 
+func (a *App) sanitizeComposeBody(compose *mailComposeInput) {
+	compose.HTML = a.policy.Sanitize(compose.HTML)
+	if strings.TrimSpace(compose.Text) == "" {
+		compose.Text = mailHTMLText(compose.HTML, false)
+	}
+}
+
 type mailDraftInput struct {
 	MailboxID   string             `json:"mailboxId"`
 	To          []string           `json:"to"`
@@ -1917,10 +1948,7 @@ func (a *App) sendMailWithSource(ctx context.Context, user *User, mb *Mailbox, r
 	if strings.TrimSpace(req.Subject) == "" {
 		req.Subject = "(no subject)"
 	}
-	req.HTML = a.policy.Sanitize(req.HTML)
-	if strings.TrimSpace(req.Text) == "" {
-		req.Text = stripTags(req.HTML)
-	}
+	a.sanitizeComposeBody(&req)
 	if strings.TrimSpace(req.HTML) == "" {
 		req.HTML = plainMailHTML(req.Text)
 	}
@@ -1995,25 +2023,16 @@ func (a *App) sendMailWithSource(ctx context.Context, user *User, mb *Mailbox, r
 	// 补偿步骤不能绑在请求 ctx 上：客户端在扣额度/写入 Sent 之后断开时 ctx 已取消，
 	// 按 ctx 回滚会静默失败，额度被白扣、Sent 副本和重试重复都留了下来。
 	cleanupCtx := context.WithoutCancel(ctx)
-	// 先入队再发 send.accepted：反过来的话 enqueue 失败时，外部消费者已经
-	// 收到「已接受」却永远等不到终态事件。
-	// 决策5：本站地址本地投递，其余地址（含别名指向的外域目的地）整封入队走 SMTP。
-	localRcpts := []string{}
-	for _, addr := range allRecipients {
-		local, classifyErr := a.localDomainIsActive(ctx, addr)
-		if classifyErr != nil {
-			a.releaseSMTPRateCharge(cleanupCtx, chargeID)
-			a.deleteMessage(cleanupCtx, sentID)
-			return nil, classifyErr
-		}
-		if local {
-			localRcpts = append(localRcpts, addr)
-		}
+	// 按同一份收件人解析结果交接本地和外发任务。两类任务一起提交后才能确认接受，
+	// 否则本地入队失败时，重试可能重复外发，重放成功响应又会漏投本地邮件。
+	var relay *sendQueueInput
+	if len(deliveryPlan.External) > 0 {
+		relay = &sendQueueInput{UserID: user.ID, MailboxID: mb.ID, SentMessageID: sentID, MessageID: messageID, Source: source, MailFrom: fromAddress, HeaderFrom: fromAddress, Recipients: deliveryPlan.External, MIMEBytes: mimeBytes, Now: now}
 	}
-	externalRcpts := deliveryPlan.External
 	var queueID string
-	if len(externalRcpts) > 0 {
-		queueID, err = a.enqueueSend(ctx, sendQueueInput{UserID: user.ID, MailboxID: mb.ID, SentMessageID: sentID, MessageID: messageID, Source: source, MailFrom: fromAddress, HeaderFrom: fromAddress, Recipients: externalRcpts, MIMEBytes: mimeBytes, Now: now})
+	jobs, err := prepareLocalJobs(sentID, deliveryPlan, base, req.Attachments)
+	if err == nil {
+		queueID, err = a.enqueueDelivery(ctx, relay, jobs)
 	}
 	if err != nil {
 		// 信根本没进队列，这次额度也退回去，否则重试几次就把当天额度烧光。
@@ -2024,13 +2043,8 @@ func (a *App) sendMailWithSource(ctx context.Context, user *User, mb *Mailbox, r
 	}
 	a.recordSendAudit(ctx, sendAuditAccepted, sendQueueStatusQueued, sendAuditInput{QueueID: queueID, UserID: user.ID, MailboxID: mb.ID, SentMessageID: sentID, Source: source, MailFrom: fromAddress, HeaderFrom: fromAddress, Recipients: allRecipients})
 
-	if len(localRcpts) > 0 && (len(deliveryPlan.Targets) > 0 || len(deliveryPlan.Unknown) > 0) {
-		if err := a.deliverLocalRecipients(ctx, sentID, localRcpts, base, req.Attachments); err != nil {
-			// 这时 Sent 副本和队列行都已经落库了，再返回 500 会让客户端重发，
-			// 结果是第二份 Sent 副本 + 第二次投递。失败交给 local_delivery_jobs 重试。
-			a.log.Warn("local delivery failed, left to retry worker", "message", sentID, "error", err)
-		}
-	}
+	// 已持久化的任务由 worker 重试，内联投递失败不应让客户端重发。
+	a.processLocalJobs(ctx, jobs)
 
 	// 读回详情不能绑在请求 ctx 上：信已入队，客户端断开会取消 ctx，旧写法
 	// `msg, _ :=` 于是把 nil 当成功返回 —— webmail 拿到 201+null，OpenAPI
@@ -2594,10 +2608,7 @@ func (a *App) handleSaveDraft(w http.ResponseWriter, r *http.Request) {
 	if subject == "" {
 		subject = "(无主题)"
 	}
-	compose.HTML = a.policy.Sanitize(compose.HTML)
-	if strings.TrimSpace(compose.Text) == "" {
-		compose.Text = stripTags(compose.HTML)
-	}
+	a.sanitizeComposeBody(&compose)
 	if strings.TrimSpace(compose.HTML) == "" && strings.TrimSpace(compose.Text) != "" {
 		compose.HTML = plainMailHTML(compose.Text)
 	}
@@ -2736,6 +2747,14 @@ func (a *App) handleSaveDraft(w http.ResponseWriter, r *http.Request) {
 		_ = tx.Rollback()
 		a.removeUnreferencedAttachmentPaths(context.WithoutCancel(r.Context()), draftID, written)
 	}()
+	// 与排期追加使用同一把用户行锁。MySQL 必须在第一次一致性读前加锁，
+	// 否则保存可能看不到刚追加的收件人。SQLite 在下面首次写入时已串行化。
+	if a.config().DBDriver != databaseDriverSQLite {
+		if err := a.lockUserQuotaRowTx(r.Context(), tx, currentUser(r).ID); err != nil {
+			respondError(w, http.StatusInternalServerError, "failed to update draft")
+			return
+		}
+	}
 	if size > existing.SizeBytes {
 		if err := a.ensureMailboxQuotaAvailable(r.Context(), tx, mb.ID, size-existing.SizeBytes); err != nil {
 			if errors.Is(err, sql.ErrNoRows) {
@@ -3647,10 +3666,7 @@ func (a *App) handleScheduleSend(w http.ResponseWriter, r *http.Request) {
 		badRequest(w, fmt.Errorf("%w: max %d", errTooManyRecipients, maxRecipientsPerMessage))
 		return
 	}
-	compose.HTML = a.policy.Sanitize(compose.HTML)
-	if strings.TrimSpace(compose.Text) == "" {
-		compose.Text = stripTags(compose.HTML)
-	}
+	a.sanitizeComposeBody(&compose)
 	if strings.TrimSpace(compose.HTML) == "" {
 		compose.HTML = plainMailHTML(compose.Text)
 	}
@@ -3685,14 +3701,8 @@ func (a *App) handleScheduleSend(w http.ResponseWriter, r *http.Request) {
 	// 并发请求都读到第 49 条后一起越过 50 条上限。
 	now := queueTimestamp(a.now())
 	payload := scheduledSendPayload{MailboxID: compose.MailboxID, From: compose.From, FromName: compose.FromName, To: compose.To, CC: compose.CC, BCC: compose.BCC, Subject: compose.Subject, Text: compose.Text, HTML: compose.HTML, InReplyTo: compose.InReplyTo, References: compose.References, Attachments: compose.Attachments, DraftID: draftID, BatchID: batchID}
-	item := ScheduledSend{ID: newID("sched"), MailboxID: mb.ID, DraftID: draftID, Subject: payload.Subject, To: payload.To, Snippet: snippetFrom(payload.Text, payload.HTML), SendAt: sendAt.UTC(), Status: "pending", CreatedAt: parseTime(now), UpdatedAt: parseTime(now)}
-	payloadJSON := jsonEncode(payload)
-	// 排程请求没有幂等键：响应丢失后前端重试（或用户连点两次）会插出两条
-	// 一模一样的排期，到点各发一封。主键由「用户 + 邮箱 + 发送时刻 + payload」
-	// 算出来，靠唯一约束挡第二条——原来的 SELECT-then-INSERT 在并发下两条都能插进去。
-	digest := sha256.Sum256([]byte(strings.Join([]string{currentUser(r).ID, mb.ID, item.SendAt.Format(time.RFC3339Nano), payloadJSON}, "\x00")))
-	item.ID = "sched_" + hex.EncodeToString(digest[:12])
-	inserted, capReached, err := a.insertScheduledSend(r.Context(), currentUser(r).ID, item, batchID, payloadJSON, now, draft)
+	item := ScheduledSend{MailboxID: mb.ID, DraftID: draftID, Subject: payload.Subject, To: payload.To, Snippet: snippetFrom(payload.Text, payload.HTML), SendAt: sendAt.UTC(), Status: "pending", CreatedAt: parseTime(now), UpdatedAt: parseTime(now)}
+	inserted, capReached, err := a.insertScheduledSend(r.Context(), currentUser(r).ID, &item, payload, now, draft)
 	if errors.Is(err, errMessageSourceChanged) {
 		respondError(w, http.StatusConflict, "草稿已变更，请刷新后重新定时发送")
 		return
@@ -3733,7 +3743,73 @@ func (a *App) handleScheduleSend(w http.ResponseWriter, r *http.Request) {
 	respondJSON(w, http.StatusCreated, item)
 }
 
-func (a *App) insertScheduledSend(ctx context.Context, userID string, item ScheduledSend, batchID, payloadJSON, now string, draft *MailMessage) (inserted, capReached bool, err error) {
+func (p scheduledSendPayload) sameDraftContent(other scheduledSendPayload) bool {
+	// 与 refreshDraftSchedulesTx 保持一致。分别发送时收件人和草稿关联属于单行。
+	// 草稿会裁剪主题并使用中文占位，排期保留原主题并使用英文占位。
+	subject, otherSubject := strings.TrimSpace(p.Subject), strings.TrimSpace(other.Subject)
+	sameSubject := subject == otherSubject || (subject == "(no subject)" && otherSubject == "(无主题)")
+	sameHTML := p.HTML == other.HTML || (p.HTML == plainMailHTML("") && strings.TrimSpace(other.HTML) == "" && strings.TrimSpace(p.Text) == "")
+	return sameSubject && p.Text == other.Text && sameHTML &&
+		p.InReplyTo == other.InReplyTo && p.References == other.References &&
+		slices.EqualFunc(p.Attachments, other.Attachments, func(a, b AttachmentInput) bool {
+			if a.Filename != b.Filename || a.ContentType != b.ContentType {
+				return false
+			}
+			if a.ContentBase64 == b.ContentBase64 {
+				return true
+			}
+			// Compare accepted encodings of the same attachment by their decoded bytes.
+			left, leftErr := a.contentBytes()
+			right, rightErr := b.contentBytes()
+			return leftErr == nil && rightErr == nil && bytes.Equal(left, right)
+		})
+}
+
+// 保存草稿只刷新快照，原 ID 仍用于重放首次请求。在同一用户写锁内逐条比对
+// 同时刻的单封排期，避免将全部附件一起读入内存。原始 ID 命中时无需读取附件。
+func matchingDraftScheduleID(ctx context.Context, tx *sql.Tx, userID string, item *ScheduledSend, payload scheduledSendPayload) (string, error) {
+	rows, err := tx.QueryContext(ctx, `SELECT id, CASE WHEN id=? THEN '' ELSE payload_json END
+ FROM scheduled_sends WHERE user_id=? AND mailbox_id=? AND draft_id=? AND batch_id='' AND send_at=? AND `+retryableSchedule,
+		item.ID, userID, item.MailboxID, item.DraftID, queueTimestamp(item.SendAt))
+	if err != nil {
+		return "", err
+	}
+	defer rows.Close()
+	var match string
+	for rows.Next() {
+		var id string
+		var raw sql.RawBytes
+		if err := rows.Scan(&id, &raw); err != nil {
+			return "", err
+		}
+		if id == item.ID {
+			return id, nil
+		}
+		// 历史重复行按 ID 稳定选取，仍优先返回原请求的 ID。
+		if match != "" && id > match {
+			continue
+		}
+		var current scheduledSendPayload
+		if err := json.Unmarshal(raw, &current); err != nil {
+			return "", err
+		}
+		if payload.From == current.From && payload.FromName == current.FromName &&
+			slices.Equal(payload.To, current.To) && slices.Equal(payload.CC, current.CC) &&
+			slices.Equal(payload.BCC, current.BCC) && payload.sameDraftContent(current) {
+			match = id
+		}
+	}
+	return match, rows.Err()
+}
+
+func (a *App) insertScheduledSend(ctx context.Context, userID string, item *ScheduledSend, payload scheduledSendPayload, now string, draft *MailMessage) (inserted, capReached bool, err error) {
+	batchID := payload.BatchID
+	payloadJSON := jsonEncode(payload)
+	// 排程请求没有幂等键：响应丢失后前端重试（或用户连点两次）会插出两条
+	// 一模一样的排期，到点各发一封。主键由「用户 + 邮箱 + 发送时刻 + payload」
+	// 算出来，靠唯一约束挡第二条——原来的 SELECT-then-INSERT 在并发下两条都能插进去。
+	digest := sha256.Sum256([]byte(strings.Join([]string{userID, item.MailboxID, item.SendAt.Format(time.RFC3339Nano), payloadJSON}, "\x00")))
+	item.ID = "sched_" + hex.EncodeToString(digest[:12])
 	query := insertIgnoreSQL(a.config().DBDriver, "INSERT INTO scheduled_sends(id,user_id,mailbox_id,draft_id,batch_id,payload_json,send_at,status,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?)", "(id)")
 	args := []any{item.ID, userID, item.MailboxID, nullableString(item.DraftID), batchID, payloadJSON, queueTimestamp(item.SendAt), item.Status, now, now}
 	if batchID == "" && item.DraftID == "" {
@@ -3757,23 +3833,49 @@ func (a *App) insertScheduledSend(ctx context.Context, userID string, item Sched
 	if batchID != "" {
 		// 只有第一条排期携带草稿。与容量检查共用写锁，避免两份草稿同时
 		// 绑定同一批收件人。已取消的首行也可能仍在为其余收件人关联草稿。
-		var count, otherDrafts int
+		var count, otherDrafts, revoked, existing int
 		var linked string
 		if err := tx.QueryRowContext(ctx, `SELECT COUNT(CASE WHEN status IN ('pending','sending') THEN 1 END),
-		COALESCE(MIN(draft_id),''), COUNT(CASE WHEN draft_id<>? THEN 1 END)
+		COALESCE(MIN(draft_id),''), COUNT(CASE WHEN draft_id<>? THEN 1 END), COALESCE(MAX(batch_revoked),0),
+		COUNT(CASE WHEN id=? THEN 1 END)
 		FROM scheduled_sends WHERE user_id=? AND mailbox_id=? AND batch_id=?`,
-			item.DraftID, userID, item.MailboxID, batchID).Scan(&count, &linked, &otherDrafts); err != nil {
+			item.DraftID, item.ID, userID, item.MailboxID, batchID).Scan(&count, &linked, &otherDrafts, &revoked, &existing); err != nil {
 			return false, false, err
+		}
+		if revoked != 0 {
+			return false, false, errScheduledBatchDraftConflict
 		}
 		// 已有独立排期时也不能补绑草稿，否则后续保存会改写原收件人的正文。
 		if item.DraftID != "" && (otherDrafts > 0 || (linked == "" && count > 0)) {
 			return false, false, errScheduledBatchDraftConflict
 		}
+		// 重放原请求仍返回已有排期的最新预览，不占名额，也不按旧内容重新插入。
+		if existing != 0 {
+			return false, false, nil
+		}
 		if count >= maxScheduledBatchRows {
-			// 已存在的排期重试不占用新名额，交给调用方按当前状态响应。
-			var existing bool
-			err := tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM scheduled_sends WHERE id=? AND user_id=? AND mailbox_id=? AND batch_id=?)", item.ID, userID, item.MailboxID, batchID).Scan(&existing)
-			return false, !existing, err
+			return false, true, nil
+		}
+		if linked != "" {
+			// 保存草稿会同时刷新所有可重试行。仅读一份完整快照，首行已取消
+			// 时使用仍在等待的收件人。没有可核对的内容时也不能恢复旧版本。
+			var raw []byte
+			err := tx.QueryRowContext(ctx, `SELECT payload_json FROM scheduled_sends WHERE id=(
+ SELECT id FROM scheduled_sends WHERE user_id=? AND mailbox_id=? AND batch_id=? AND `+retryableSchedule+`
+ ORDER BY CASE WHEN draft_id IS NULL THEN 1 ELSE 0 END, created_at, id LIMIT 1)`, userID, item.MailboxID, batchID).Scan(&raw)
+			if errors.Is(err, sql.ErrNoRows) {
+				return false, false, errMessageSourceChanged
+			}
+			if err != nil {
+				return false, false, err
+			}
+			var current scheduledSendPayload
+			if err := json.Unmarshal(raw, &current); err != nil {
+				return false, false, err
+			}
+			if !payload.sameDraftContent(current) {
+				return false, false, errMessageSourceChanged
+			}
 		}
 		// 后续收件人只传批次号，也要阻止移动草稿后追加排期。
 		if draftID == "" {
@@ -3798,6 +3900,16 @@ func (a *App) insertScheduledSend(ctx context.Context, userID string, item Sched
 		if item.DraftID != "" && (draft == nil || draft.ID != draftID || draft.MailboxID != item.MailboxID ||
 			draft.FolderID != current.FolderID || draft.IMAPUID != current.IMAPUID || draft.IMAPModSeq != current.IMAPModSeq) {
 			return false, false, errMessageSourceChanged
+		}
+		if batchID == "" {
+			id, err := matchingDraftScheduleID(ctx, tx, userID, item, payload)
+			if err != nil {
+				return false, false, err
+			}
+			if id != "" {
+				item.ID = id
+				return false, false, nil
+			}
 		}
 	}
 	result, err := tx.ExecContext(ctx, query, args...)
@@ -3909,7 +4021,8 @@ func (a *App) cleanupStaleEvents(ctx context.Context) {
 	const activeSibling = `sibling.batch_id=scheduled_sends.batch_id AND sibling.user_id=scheduled_sends.user_id
 		AND sibling.mailbox_id=scheduled_sends.mailbox_id AND sibling.draft_id IS NULL
 		AND sibling.status IN ('pending','sending')`
-	const isBatchHead = `scheduled_sends.draft_id IS NOT NULL AND scheduled_sends.batch_id<>''`
+	// 外键置空后，撤销标记仍须保留到同批任务全部结束。
+	const isBatchHead = `(scheduled_sends.draft_id IS NOT NULL OR scheduled_sends.batch_revoked<>0) AND scheduled_sends.batch_id<>''`
 	query := `DELETE FROM scheduled_sends WHERE ` + expired + ` AND NOT (` + isBatchHead + ` AND EXISTS (
 		SELECT 1 FROM scheduled_sends sibling WHERE ` + activeSibling + `))`
 	if a.config().DBDriver == databaseDriverMySQL {
@@ -4008,6 +4121,7 @@ type scheduledSendClaim struct {
 	userID, mailboxID, draftID, payloadJSON string
 	draftFolderID, batchID                  string
 	draftModSeq                             int64
+	mailboxRetries                          int
 }
 
 // 扫描后草稿可能再次保存，限流也会把排期推迟。先按原截止时间领取，再在
@@ -4027,9 +4141,10 @@ func (a *App) claimScheduledSend(ctx context.Context, id, cutoff string) (*sched
 		return nil, err
 	}
 
-	if err := tx.QueryRowContext(ctx, `SELECT s.user_id,s.mailbox_id,COALESCE(s.draft_id,''),s.batch_id,s.payload_json,
+	if err := tx.QueryRowContext(ctx, `SELECT s.user_id,s.mailbox_id,COALESCE(s.draft_id,''),s.batch_id,s.payload_json,s.mailbox_retries,
  COALESCE(m.folder_id,''),COALESCE(m.imap_modseq,0)
- FROM scheduled_sends s LEFT JOIN messages m ON m.id=s.draft_id AND m.mailbox_id=s.mailbox_id WHERE s.id=? AND s.status='sending' AND s.updated_at=?`, id, claim.claimedAt).Scan(&claim.userID, &claim.mailboxID, &claim.draftID, &claim.batchID, &claim.payloadJSON, &claim.draftFolderID, &claim.draftModSeq); err != nil {
+ FROM scheduled_sends s LEFT JOIN messages m ON m.id=s.draft_id AND m.mailbox_id=s.mailbox_id WHERE s.id=? AND s.status='sending' AND s.updated_at=?`, id, claim.claimedAt).Scan(
+		&claim.userID, &claim.mailboxID, &claim.draftID, &claim.batchID, &claim.payloadJSON, &claim.mailboxRetries, &claim.draftFolderID, &claim.draftModSeq); err != nil {
 		return nil, err
 	}
 	if err := tx.Commit(); err != nil {
@@ -4054,6 +4169,22 @@ func (a *App) processScheduledSendByID(ctx context.Context, id, cutoff string) {
 		return
 	}
 	mb, err := a.mailboxByID(ctx, claim.mailboxID)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		// 还未开始投递。即使查询因轮询超时而退出，也给本次领取留出收尾时间。
+		finishCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		const maxMailboxRetries = 3
+		a.log.Warn("scheduled mailbox lookup failed", "id", id, "retries", claim.mailboxRetries, "error", err)
+		if claim.mailboxRetries >= maxMailboxRetries {
+			a.markScheduledSendFailed(finishCtx, id, "发件邮箱读取失败，已达到重试上限", claim.claimedAt)
+			return
+		}
+		next := claim.mailboxRetries + 1
+		if err := a.postponeScheduledSend(finishCtx, id, claim.claimedAt, sendRetryDelay(next), "发件邮箱读取失败，已顺延重试", next); err != nil {
+			a.log.Warn("failed to postpone scheduled mailbox lookup", "id", id, "error", err)
+		}
+		return
+	}
 	if err != nil || mb.Status != "active" || mb.UserID != claim.userID {
 		a.markScheduledSendFailed(ctx, id, "mailbox not found", claim.claimedAt)
 		return
@@ -4075,8 +4206,16 @@ func (a *App) processScheduledSendByID(ctx context.Context, id, cutoff string) {
 	// 分别定时发送时只有第一条排期带 draftID，其余收件人的行靠 batchID 找回
 	// 同一个草稿状态，否则删掉草稿后其余收件人照常收到。
 	draftToCheck := draftID
-	if draftToCheck == "" && payload.BatchID != "" {
-		draftToCheck, err = a.scheduledSendBatchDraftID(ctx, user.ID, mb.ID, payload.BatchID)
+	batchID := claim.batchID
+	if batchID == "" {
+		batchID = payload.BatchID
+	}
+	if draftToCheck == "" && batchID != "" {
+		draftToCheck, err = a.scheduledSendBatchDraftID(ctx, user.ID, mb.ID, batchID)
+		if errors.Is(err, errMessageSourceChanged) {
+			a.markScheduledSendCanceled(ctx, id, "草稿已删除或移出草稿箱，定时发送已取消", claim.claimedAt)
+			return
+		}
 		if err != nil {
 			a.markScheduledSendFailed(ctx, id, "draft state unavailable", claim.claimedAt)
 			return
@@ -4097,17 +4236,19 @@ func (a *App) processScheduledSendByID(ctx context.Context, id, cutoff string) {
 			return
 		}
 	}
+	// 创建排期和保存草稿都已分别去重 To、CC、BCC，与发送扣费口径一致。
+	// 单封已超过当前每日总额时，等窗口清空也无法发送，写入已发送副本前就结束任务。
+	recipients := len(payload.To) + len(payload.CC) + len(payload.BCC)
+	if limit := user.Limits.SMTPDailyLimit; user.Role != "admin" && limit > 0 && recipients > limit {
+		a.markScheduledSendFailed(ctx, id, fmt.Sprintf("收件人数（%d）超过每日上限（%d），请减少收件人或调整限额后重新定时发送", recipients, limit), claim.claimedAt)
+		return
+	}
 	compose := mailComposeInput{MailboxID: payload.MailboxID, From: payload.From, FromName: payload.FromName, To: payload.To, CC: payload.CC, BCC: payload.BCC, Subject: payload.Subject, Text: payload.Text, HTML: payload.HTML, InReplyTo: payload.InReplyTo, References: payload.References, Attachments: payload.Attachments}
 	if _, err := a.sendMailNow(ctx, user, mb, compose); err != nil {
-		// 限流是临时性的：改回 pending 并顺延 60 秒，而不是直接终态失败（BUG-015）。
+		// 当前窗口剩余额度不足或触发每分钟限流，顺延 60 秒重试。
 		if errors.Is(err, errSMTPRateLimited) {
-			now := a.now()
-			// 在同一条写入中判断草稿是否已撤销重试。删除草稿可能已将 draft_id 置空。
-			if _, uerr := a.db.ExecContext(ctx, `UPDATE scheduled_sends SET
- status=CASE WHEN payload_json='' THEN 'canceled' ELSE 'pending' END,
- send_at=CASE WHEN payload_json='' THEN send_at ELSE ? END,
- error=CASE WHEN payload_json='' THEN error ELSE ? END,updated_at=? WHERE id=?`+scheduledClaimGuard,
-				queueTimestamp(now.Add(time.Minute)), "发送限流，已顺延重试："+err.Error(), queueTimestamp(now), id, claim.claimedAt); uerr == nil {
+			// 已成功读取邮箱，重置连续读取失败次数。
+			if uerr := a.postponeScheduledSend(ctx, id, claim.claimedAt, time.Minute, "发送限流，已顺延重试："+err.Error(), 0); uerr == nil {
 				return
 			}
 		}
@@ -4136,6 +4277,17 @@ func (a *App) processScheduledSendByID(ctx context.Context, id, cutoff string) {
 }
 
 const scheduledClaimGuard = ` AND status='sending' AND updated_at=?`
+
+// 只顺延当前领取，不覆盖并发保存的快照。删除草稿清空快照时沿用撤销原因。
+func (a *App) postponeScheduledSend(ctx context.Context, id, claimedAt string, delay time.Duration, reason string, mailboxRetries int) error {
+	now := a.now()
+	_, err := a.db.ExecContext(ctx, `UPDATE scheduled_sends SET
+ status=CASE WHEN payload_json='' THEN 'canceled' ELSE 'pending' END,
+ send_at=CASE WHEN payload_json='' THEN send_at ELSE ? END,
+ error=CASE WHEN payload_json='' THEN error ELSE ? END,mailbox_retries=?,updated_at=? WHERE id=?`+scheduledClaimGuard,
+		queueTimestamp(now.Add(delay)), reason, mailboxRetries, queueTimestamp(now), id, claimedAt)
+	return err
+}
 
 const scheduledSendFailureSQL = `UPDATE scheduled_sends SET status='failed',error=?,payload_json=?,updated_at=? WHERE id=?`
 
@@ -4189,9 +4341,11 @@ func (a *App) scheduledSendBatchDraftID(ctx context.Context, userID, mailboxID, 
 		return "", nil
 	}
 	var draftID string
-	err := a.db.QueryRowContext(ctx, `SELECT draft_id FROM scheduled_sends WHERE user_id=? AND mailbox_id=? AND batch_id=? AND draft_id IS NOT NULL LIMIT 1`, userID, mailboxID, batchID).Scan(&draftID)
-	if errors.Is(err, sql.ErrNoRows) {
-		return "", nil
+	var revoked int
+	err := a.db.QueryRowContext(ctx, `SELECT COALESCE(MIN(draft_id),''),COALESCE(MAX(batch_revoked),0)
+ FROM scheduled_sends WHERE user_id=? AND mailbox_id=? AND batch_id=?`, userID, mailboxID, batchID).Scan(&draftID, &revoked)
+	if err == nil && revoked != 0 {
+		return "", errMessageSourceChanged
 	}
 	return draftID, err
 }
@@ -4214,24 +4368,30 @@ func (a *App) cancelDraftSchedules(ctx context.Context, tx *sql.Tx, draftID, rea
 	if draftID == "" {
 		return nil
 	}
-	scope := retryableDraftSchedules
+	// 删除后外键会清空 draft_id。即使首行已单独取消，也要留下批次撤销标记，
+	// 但不改写终态摘要和领取时间。首封发送成功后的正常草稿清理不走这里。
+	const needsCancellation = "(" + retryableSchedule + " OR (draft_id IS NOT NULL AND batch_id<>'' AND batch_revoked=0)) AND "
+	scope := draftScheduleScope
 	if a.config().DBDriver == databaseDriverMySQL {
 		// DISTINCT forces materialization of the batch keys so MySQL allows
 		// reading them from the table being updated.
-		scope = retryableSchedule + " AND " + draftScheduleScopePrefix +
+		scope = draftScheduleScopePrefix +
 			"SELECT user_id,mailbox_id,batch_id FROM (SELECT DISTINCT " + draftScheduleBatchKeys + ") AS draft_batches)))"
 	}
-	_, err := tx.ExecContext(ctx, `UPDATE scheduled_sends SET error=?,payload_json='',
- updated_at=CASE WHEN status='sending' THEN updated_at ELSE ? END,
- status=CASE WHEN status='sending' THEN status ELSE 'canceled' END
- WHERE `+scope,
+	_, err := tx.ExecContext(ctx, `UPDATE scheduled_sends SET
+ batch_revoked=CASE WHEN batch_id<>'' THEN 1 ELSE batch_revoked END,
+ error=CASE WHEN status IN ('pending','sending') THEN ? ELSE error END,
+ payload_json=CASE WHEN status IN ('pending','sending') THEN '' ELSE payload_json END,
+ updated_at=CASE WHEN status='pending' THEN ? ELSE updated_at END,
+ status=CASE WHEN status='pending' THEN 'canceled' ELSE status END
+ WHERE `+needsCancellation+scope,
 		reason, queueTimestamp(a.now()), draftID, draftID, draftID)
 	if err != nil {
 		return err
 	}
 	// 触发器可能静默跳过部分更新。此时直接删除草稿会让遗漏的排期脱离草稿继续发送。
 	var pending bool
-	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM scheduled_sends WHERE `+retryableDraftSchedules+`)`,
+	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM scheduled_sends WHERE `+needsCancellation+draftScheduleScope+`)`,
 		draftID, draftID, draftID).Scan(&pending); err != nil {
 		return err
 	}
@@ -4255,21 +4415,6 @@ func (a *App) scheduledDraftStillEditable(ctx context.Context, draftID string) (
 		return false, err
 	}
 	return strings.EqualFold(role, "drafts") || strings.EqualFold(name, "Drafts"), nil
-}
-
-// localDomainIsActive is isLocalDomainAddress with the query error propagated.
-// SMTP submission must not turn a database blip into "relay not configured",
-// which is a permanent 550 for the client.
-func (a *App) localDomainIsActive(ctx context.Context, address string) (bool, error) {
-	parts := strings.Split(normalizeEmail(address), "@")
-	if len(parts) != 2 || parts[1] == "" {
-		return false, nil
-	}
-	var count int
-	if err := a.db.QueryRowContext(ctx, `SELECT COUNT(1) FROM domains WHERE name=? AND status='active'`, parts[1]).Scan(&count); err != nil {
-		return false, err
-	}
-	return count > 0, nil
 }
 
 // 空请求和 {} 沿用默认操作。其它输入必须是只含指定布尔字段的完整对象，

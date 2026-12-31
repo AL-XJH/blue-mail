@@ -297,6 +297,62 @@ func TestParseRelatedMIMEResourcesDoNotSupplyBody(t *testing.T) {
 	}
 }
 
+func TestParseRelatedMIMEBodyWithAttachmentDisposition(t *testing.T) {
+	const text = "Visible related body"
+	const html = "<p>" + text + "</p><img src=\"cid:logo@example.test\">"
+	const start = "; start=\"<root@example.test>\""
+	for _, tc := range []struct {
+		name, start, rootType, filename, body string
+		resourceFirst                         bool
+	}{
+		{"explicit HTML root", start, "text/html", "body.html", html, true},
+		{"implicit HTML root", "", "text/html", "body.html", html, false},
+		{"multipart root", start, "multipart/alternative; boundary=body", "body.mime", strings.Join([]string{
+			"--body", "Content-Type: text/plain", "", text,
+			"--body", "Content-Type: text/html", "", html, "--body--",
+		}, "\r\n"), true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := []string{"--related", "Content-Type: " + tc.rootType, "Content-ID: <root@example.test>",
+				"Content-Disposition: attachment; filename=" + tc.filename, "", tc.body}
+			logo := []string{"--related", "Content-Type: image/png", "Content-ID: <logo@example.test>",
+				"Content-Disposition: attachment; filename=logo.png", "", "logo"}
+			lines := []string{"Content-Type: multipart/mixed; boundary=mixed", "",
+				"--mixed", "Content-Type: multipart/related; boundary=related" + tc.start, ""}
+			if tc.resourceFirst {
+				lines = append(lines, logo...)
+				lines = append(lines, root...)
+			} else {
+				lines = append(lines, root...)
+				lines = append(lines, logo...)
+			}
+			lines = append(lines, "--related--", "--mixed", "Content-Type: text/html",
+				"Content-Disposition: attachment; filename=notes.html", "", "<p>Separate download</p>", "--mixed--", "")
+			raw := []byte(strings.Join(lines, "\r\n"))
+			parser := App{policy: imapSnippetPolicy()}
+			msg, files, err := parser.parseMaildirMessage(raw, "")
+			if err != nil || msg.BodyText != text || msg.Snippet != text || !strings.Contains(msg.BodyHTML, html) {
+				t.Errorf("text=%q snippet=%q HTML=%q err=%v", msg.BodyText, msg.Snippet, msg.BodyHTML, err)
+			}
+			if len(files) != 2 || files[0].Filename != "logo.png" || files[0].ContentID != "logo@example.test" ||
+				string(files[0].decodedContent) != "logo" || files[1].Filename != "notes.html" ||
+				string(files[1].decodedContent) != "<p>Separate download</p>" {
+				t.Errorf("want logo and separate HTML download, got %d attachments", len(files))
+			}
+			for _, selection := range []mimeSelection{mimeHTMLOnly, mimeHTMLWithCID} {
+				got, err := parser.imageRepairParts(raw, selection)
+				if err != nil || !strings.Contains(got.HTML, html) {
+					t.Errorf("selection=%d HTML=%q err=%v", selection, got.HTML, err)
+				}
+				if (selection == mimeHTMLOnly && len(got.Attachments) != 0) ||
+					(selection == mimeHTMLWithCID && (len(got.Attachments) != 1 || got.Attachments[0].ContentID != "logo@example.test")) {
+					t.Errorf("selection=%d got %d attachments", selection, len(got.Attachments))
+				}
+			}
+		})
+	}
+}
+
 func TestMailParseUnnamedCalendarVariants(t *testing.T) {
 	for _, event := range []string{"\ufeffBEGIN:VCALENDAR\r\nEND:VCALENDAR", "begin:vcalendar\r\nend:vcalendar", "\ufeffBeGiN:VCalendar\r\nEnd:VCalendar"} {
 		raw := strings.Join([]string{"Content-Type: multipart/alternative; boundary=parts", "", "--parts", "Content-Type: text/plain", "", "Meeting", "--parts", "Content-Type: text/calendar; method=REQUEST; charset=utf-8", "", event, "--parts--", ""}, "\r\n")
