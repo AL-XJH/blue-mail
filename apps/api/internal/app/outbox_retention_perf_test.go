@@ -54,7 +54,7 @@ func BenchmarkOutboxCleanupWithOldPendingRows(b *testing.B) {
 					b.Fatal(err)
 				}
 			}
-			if calls.Load() != int64(b.N)*2 {
+			if calls.Load() != int64(b.N) {
 				b.Fatalf("unexpected SQL count %d", calls.Load())
 			}
 			b.ReportMetric(float64(calls.Load())/float64(b.N), "sql/op")
@@ -63,7 +63,7 @@ func BenchmarkOutboxCleanupWithOldPendingRows(b *testing.B) {
 }
 
 func TestOutboxCleanupPreservesPendingAndRetentionBoundary(t *testing.T) {
-	for _, tc := range outboxRetentionCases {
+	for i, tc := range outboxRetentionCases {
 		t.Run(tc.name, func(t *testing.T) {
 			a := newTestApp(t)
 			now := setupOutboxRetentionPoll(a)
@@ -95,8 +95,8 @@ func TestOutboxCleanupPreservesPendingAndRetentionBoundary(t *testing.T) {
 				}
 			}
 			calls := countDeliverySQL(t, a)
-			if err := tc.poll(a, t.Context()); err != nil || calls.Load() != 2 {
-				t.Fatalf("poll SQL=%d err=%v", calls.Load(), err)
+			if _, err := a.cleanupNotificationOutbox(t.Context(), notificationRetentionTargets(a.config().DBDriver, now)[i]); err != nil || calls.Load() != 2 {
+				t.Fatalf("cleanup SQL=%d err=%v", calls.Load(), err)
 			}
 			var ids string
 			query := fmt.Sprintf("SELECT group_concat(id,',') FROM (SELECT id FROM %s ORDER BY id)", tc.table)
@@ -110,16 +110,11 @@ func TestOutboxCleanupPreservesPendingAndRetentionBoundary(t *testing.T) {
 
 func TestOutboxCleanupSeeksTerminalRows(t *testing.T) {
 	a := newTestApp(t)
-	stamp := queueTimestamp(a.now())
-	for _, tc := range []struct {
-		query, index string
-		args         []any
-	}{
-		{webhookCleanupSQL, "idx_webhook_retention", []any{stamp}},
-		{telegramCleanupSQL, "idx_telegram_retention", []any{stamp, stamp}},
-	} {
-		t.Run(tc.index, func(t *testing.T) {
-			rows, err := a.db.Query("EXPLAIN QUERY PLAN "+tc.query, tc.args...)
+	stopTestWorkers(a)
+	for _, target := range notificationRetentionTargets(a.config().DBDriver, a.now()) {
+		index := target.index
+		t.Run(index, func(t *testing.T) {
+			rows, err := a.db.Query("EXPLAIN QUERY PLAN "+target.selectSQL(a.config().DBDriver), target.args...)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -136,8 +131,11 @@ func TestOutboxCleanupSeeksTerminalRows(t *testing.T) {
 			if err := rows.Err(); err != nil {
 				t.Fatal(err)
 			}
-			if !strings.Contains(plan.String(), "USING INDEX "+tc.index+" (updated_at<?)") {
+			if !strings.Contains(plan.String(), "USING INDEX "+index+" (updated_at<?)") {
 				t.Fatalf("cleanup did not seek old terminal rows: %s", plan.String())
+			}
+			if strings.Contains(plan.String(), "USE TEMP B-TREE") {
+				t.Fatalf("cleanup sorted candidates before applying the batch limit: %s", plan.String())
 			}
 		})
 	}

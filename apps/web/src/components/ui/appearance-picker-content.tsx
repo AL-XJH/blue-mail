@@ -1,5 +1,6 @@
 import * as React from "react"
 import { Check, CircleAlert, Contrast, Monitor, Moon, Palette, RotateCcw } from "lucide-react"
+import { ActionLabel } from "@/components/action-label"
 import { Button } from "@/components/ui/button"
 import { DialogContent, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog"
 import { Switch } from "@/components/ui/switch"
@@ -30,9 +31,8 @@ const paletteLabels = {
 }
 const shapeLabels = { classic: "经典", soft: "柔和", raised: "立体", flat: "平直" }
 
-const option = "h-[4.25rem] min-w-0 flex-col gap-1.5 px-1.5 text-[0.8125rem]"
-const selectedOption =
-  "border-brand bg-brand-soft font-semibold text-brand-strong shadow-none hover:border-brand hover:bg-brand-soft hover:text-brand-strong hover:shadow-none"
+const option = "h-[4.25rem] min-w-0 max-w-full flex-col gap-1.5 px-1.5 text-[0.8125rem]"
+const selectedOption = "font-semibold forced-colors:border-[ButtonText] forced-colors:underline"
 const preferenceTile =
   "flex min-w-0 cursor-pointer items-center gap-2 rounded-lg border bg-muted/50 px-2.5 py-2.5 transition-colors hover:bg-accent/65 has-[[data-state=checked]]:border-brand/40 sm:px-3"
 
@@ -150,7 +150,7 @@ export default function AppearancePickerContent({
                 <Button
                   key={palette}
                   type="button"
-                  variant="outline"
+                  variant={selected ? "secondary" : "outline"}
                   aria-pressed={selected}
                   aria-keyshortcuts="ArrowLeft ArrowRight ArrowUp ArrowDown Home End"
                   tabIndex={selected ? 0 : -1}
@@ -168,7 +168,7 @@ export default function AppearancePickerContent({
                     <span className="w-1/5 bg-[hsl(var(--swatch-soft))]" />
                     <span className="w-1/5 bg-[hsl(var(--swatch-surface))]" />
                   </span>
-                  {uiText(paletteLabels[palette])}
+                  <span className="w-full truncate">{uiText(paletteLabels[palette])}</span>
                 </Button>
               )
             })}
@@ -191,7 +191,7 @@ export default function AppearancePickerContent({
                 <Button
                   key={shape}
                   type="button"
-                  variant="outline"
+                  variant={selected ? "secondary" : "outline"}
                   aria-pressed={selected}
                   aria-keyshortcuts="ArrowLeft ArrowRight ArrowUp ArrowDown Home End"
                   tabIndex={selected ? 0 : -1}
@@ -211,7 +211,7 @@ export default function AppearancePickerContent({
                       <span className="h-0.5 w-2/3 rounded-sm bg-brand/30" />
                     </span>
                   </span>
-                  {uiText(shapeLabels[shape])}
+                  <span className="w-full truncate">{uiText(shapeLabels[shape])}</span>
                 </Button>
               )
             })}
@@ -234,11 +234,11 @@ export default function AppearancePickerContent({
             onCheckedChange={(checked) => change({ motion: checked ? "reduce" : undefined })}
           />
         </label>
-        <div className="flex items-center gap-2">
+        <div className="flex min-w-0 flex-wrap items-center gap-2">
           <p
             role="status"
             className={cn(
-              "flex flex-1 items-center gap-2 text-xs leading-5",
+              "flex min-w-0 flex-1 basis-40 items-center gap-2 text-xs leading-5",
               saved ? "text-muted-foreground" : "text-warning-strong"
             )}
           >
@@ -247,19 +247,22 @@ export default function AppearancePickerContent({
             ) : (
               <CircleAlert aria-hidden="true" className="size-4 shrink-0" />
             )}
-            {uiText(
-              saved
-                ? "仅在此浏览器生效"
-                : retryFailed
-                  ? "仍无法保存，请检查浏览器存储设置"
-                  : "无法保存偏好，刷新后可能丢失更改"
-            )}
+            <span className="min-w-0 wrap-anywhere">
+              {uiText(
+                saved
+                  ? "仅在此浏览器生效"
+                  : retryFailed
+                    ? "仍无法保存，请检查浏览器存储设置"
+                    : "无法保存偏好，刷新后可能丢失更改"
+              )}
+            </span>
           </p>
           {!saved && (
             <Button
               type="button"
               variant="outline"
               size="sm"
+              className="min-w-0 max-w-full"
               onClick={() => {
                 const success = retryThemePreferences()
                 setRetryFailed(!success)
@@ -267,26 +270,30 @@ export default function AppearancePickerContent({
                 update()
               }}
             >
-              {uiText("重试保存")}
+              <ActionLabel icon={RotateCcw}>{uiText("重试保存")}</ActionLabel>
             </Button>
           )}
         </div>
       </div>
-      <DialogFooter className="flex-row justify-between border-t pt-3 sm:justify-between sm:pt-4">
+      <DialogFooter className="flex-row flex-wrap justify-between border-t pt-3 sm:justify-between sm:pt-4">
         <Button
           type="button"
           variant="ghost"
-          className="px-2 text-muted-foreground"
+          className="min-w-0 max-w-full px-2"
           onClick={() => {
             applyAppearance(defaultAppearance)
             changeMode(false)
           }}
         >
-          <RotateCcw />
-          {uiText("恢复默认")}
+          <ActionLabel icon={RotateCcw}>{uiText("恢复默认")}</ActionLabel>
         </Button>
-        <Button ref={doneRef} type="button" className="min-w-20" onClick={() => onClose()}>
-          {uiText("完成")}
+        <Button
+          ref={doneRef}
+          type="button"
+          className="min-w-0 max-w-full sm:min-w-20"
+          onClick={() => onClose()}
+        >
+          <ActionLabel icon={Check}>{uiText("完成")}</ActionLabel>
         </Button>
       </DialogFooter>
     </DialogContent>

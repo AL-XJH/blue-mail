@@ -3,6 +3,7 @@ import { HardDrive, Inbox } from "lucide-react"
 import type { MailStats } from "@/lib/api"
 import { uiText, useLanguage } from "@/lib/language"
 import { cn, formatBytes } from "@/lib/utils"
+import { ActionLabel } from "@/components/action-label"
 import { Button } from "@/components/ui/button"
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
 import { Badge } from "@/components/ui/badge"
@@ -67,37 +68,27 @@ export function MailStatistics({
           <CardHeader className="flex-row flex-wrap items-center justify-between gap-2 space-y-0 p-4">
             <CardTitle>{uiText("文件夹分布")}</CardTitle>
             <div
-              className="flex flex-wrap gap-0.5 rounded-lg border border-border/70 bg-muted/50 p-0.5"
+              className="flex min-w-0 max-w-full flex-wrap gap-0.5 rounded-lg border border-border/70 bg-muted/50 p-0.5"
               role="group"
               aria-label={uiText("统计指标")}
             >
               <Button
                 size="sm"
-                variant="ghost"
+                variant={metric === "count" ? "secondary" : "ghost"}
                 aria-pressed={metric === "count"}
                 onClick={() => setMetric("count")}
-                className={cn(
-                  "px-2",
-                  metric === "count"
-                    ? "border-stats/30 bg-stats-soft text-stats-strong hover:bg-stats-soft/80 hover:text-stats-strong"
-                    : "text-muted-foreground hover:text-foreground"
-                )}
+                className="min-w-0 max-w-full px-2 forced-colors:aria-pressed:underline"
               >
-                {uiText("邮件数量")}
+                <ActionLabel icon={Inbox}>{uiText("邮件数量")}</ActionLabel>
               </Button>
               <Button
                 size="sm"
-                variant="ghost"
+                variant={metric === "bytes" ? "secondary" : "ghost"}
                 aria-pressed={metric === "bytes"}
                 onClick={() => setMetric("bytes")}
-                className={cn(
-                  "px-2",
-                  metric === "bytes"
-                    ? "border-stats/30 bg-stats-soft text-stats-strong hover:bg-stats-soft/80 hover:text-stats-strong"
-                    : "text-muted-foreground hover:text-foreground"
-                )}
+                className="min-w-0 max-w-full px-2 forced-colors:aria-pressed:underline"
               >
-                {uiText("存储用量")}
+                <ActionLabel icon={HardDrive}>{uiText("存储用量")}</ActionLabel>
               </Button>
             </div>
           </CardHeader>

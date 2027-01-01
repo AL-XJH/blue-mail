@@ -65,7 +65,7 @@ func TestBackupRetentionPreview(t *testing.T) {
 		}
 		return out
 	}
-	if out := get(2); out.CandidateCount != 17 || out.PendingCount != 1 || out.CandidateBytes != 17*entry.Bytes || !out.HasMore || len(out.Items) != 16 || out.Items[0].JobID != jobID(7) || out.Items[15].JobID != jobID(22) {
+	if out := get(2); out.CandidateCount != 17 || out.PendingCount != 1 || out.CandidateBytes != 17*entry.Bytes || !out.HasMore || len(out.Items) != 16 || out.Items[0].JobID != jobID(7) || out.Items[15].JobID != jobID(1) || !out.Items[15].Pending {
 		t.Fatalf("batch %+v", out)
 	}
 	first := get(2)
@@ -82,7 +82,7 @@ func TestBackupRetentionPreview(t *testing.T) {
 		return out
 	}
 	last := follow(2, first.NextCursor, 200)
-	if last.HasMore || last.NextCursor != "" || last.CandidateCount != 17 || last.CandidateBytes != first.CandidateBytes || last.PendingCount != 1 || len(last.Items) != 1 || last.Items[0].JobID != jobID(1) || !last.Items[0].Pending {
+	if last.HasMore || last.NextCursor != "" || last.CandidateCount != 17 || last.CandidateBytes != first.CandidateBytes || last.PendingCount != 1 || len(last.Items) != 1 || last.Items[0].JobID != jobID(22) || last.Items[0].Pending {
 		t.Fatalf("unexpected last page %+v", last)
 	}
 	follow(1, first.NextCursor, 409)

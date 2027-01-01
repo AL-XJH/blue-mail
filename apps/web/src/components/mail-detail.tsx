@@ -32,6 +32,7 @@ import {
 
 import { useMutation, useQuery } from "@tanstack/react-query"
 
+import { ActionLabel } from "@/components/action-label"
 import { searchableMailHtml } from "@/components/mail-frame-document"
 import { Dialog, DialogContent, DialogTitle, DialogTrigger } from "@/components/ui/dialog"
 import { Input } from "@/components/ui/input"
@@ -176,13 +177,18 @@ export function MessageDetailError({
 }) {
   return (
     <div role="alert" className="flex h-full min-h-0 flex-1 overflow-y-auto">
-      <div className="m-auto min-w-0">
+      <div className="m-auto min-w-0 max-w-full">
         <MailEmptyState
           text={errorMessage(error)}
           tone="danger"
           icon={<TriangleAlert className="size-6" />}
           action={
-            <MailStateButton icon={RotateCcw} disabled={retrying} onClick={onRetry}>
+            <MailStateButton
+              icon={RotateCcw}
+              aria-busy={retrying}
+              disabled={retrying}
+              onClick={onRetry}
+            >
               {uiText(retrying ? "正在重试…" : "重试")}
             </MailStateButton>
           }
@@ -410,10 +416,9 @@ export function CompactMessageDetail({
           )}
         </div>
         <div className="hidden min-h-10 flex-wrap items-center gap-1.5 sm:flex @4xl/reader:gap-2">
-          <div className="contents @max-4xl/reader:[&>button]:px-2 @max-xl/reader:[&>button]:gap-1 @max-xl/reader:[&>button]:px-1.5">
+          <div className="contents [&>button]:min-w-0 [&>button]:max-w-full @max-4xl/reader:[&>button]:px-2 @max-xl/reader:[&>button]:gap-1 @max-xl/reader:[&>button]:px-1.5">
             <Button data-reader-back variant="outline" size="sm" onClick={onBack}>
-              <ArrowLeft className="h-4 w-4" />
-              {uiText("返回")}
+              <ActionLabel icon={ArrowLeft}>{uiText("返回")}</ActionLabel>
             </Button>
             {hasHeaderActions && (
               <span
@@ -424,34 +429,29 @@ export function CompactMessageDetail({
             {selected?.folder === "Drafts" ? (
               canEditDrafts && (
                 <Button variant="outline" size="sm" onClick={() => onSelect(selected.id, selected)}>
-                  <PencilLine className="h-4 w-4" />
-                  {uiText("编辑草稿")}
+                  <ActionLabel icon={PencilLine}>{uiText("编辑草稿")}</ActionLabel>
                 </Button>
               )
             ) : (
               <>
                 {selected && canSend && (
                   <Button variant="default" size="sm" onClick={() => onReply(selected)}>
-                    <Reply className="h-4 w-4" />
-                    {uiText("回复")}
+                    <ActionLabel icon={Reply}>{uiText("回复")}</ActionLabel>
                   </Button>
                 )}
                 {selected && canSend && (
                   <Button variant="outline" size="sm" onClick={() => onReplyAll(selected)}>
-                    <ReplyAll className="h-4 w-4" />
-                    {uiText("全部回复")}
+                    <ActionLabel icon={ReplyAll}>{uiText("全部回复")}</ActionLabel>
                   </Button>
                 )}
                 {selected && canSend && (
                   <Button variant="outline" size="sm" onClick={() => onForward(selected)}>
-                    <Forward className="h-4 w-4" />
-                    {uiText("转发")}
+                    <ActionLabel icon={Forward}>{uiText("转发")}</ActionLabel>
                   </Button>
                 )}
                 {onSendTimeline && selected?.sendQueueId && (
                   <Button variant="outline" size="sm" onClick={() => onSendTimeline(selected)}>
-                    <History className="h-4 w-4" />
-                    {uiText("投递时间线")}
+                    <ActionLabel icon={History}>{uiText("投递时间线")}</ActionLabel>
                   </Button>
                 )}
               </>
@@ -469,8 +469,9 @@ export function CompactMessageDetail({
               <>
                 {selected && canOrganize && archiveAllowed && (
                   <Button variant="outline" size="sm" onClick={() => onArchive(selected)}>
-                    <ArchiveIcon />
-                    {archived ? uiText("取消归档") : uiText("归档")}
+                    <ActionLabel icon={ArchiveIcon}>
+                      {archived ? uiText("取消归档") : uiText("归档")}
+                    </ActionLabel>
                   </Button>
                 )}
                 {selected && canOrganize && (
@@ -500,8 +501,9 @@ export function CompactMessageDetail({
                 )}
                 {selected && canOrganize && (
                   <Button variant="outline" size="sm" onClick={() => onToggleRead(selected)}>
-                    <ReadIcon />
-                    {selected.isRead ? uiText("标为未读") : uiText("标为已读")}
+                    <ActionLabel icon={ReadIcon}>
+                      {selected.isRead ? uiText("标为未读") : uiText("标为已读")}
+                    </ActionLabel>
                   </Button>
                 )}
               </>
@@ -514,8 +516,7 @@ export function CompactMessageDetail({
             )}
             {selected && canOrganize && (
               <Button variant="destructive" size="sm" onClick={() => onDelete(selected)}>
-                <Trash2 className="h-4 w-4" />
-                {uiText("删除")}
+                <ActionLabel icon={Trash2}>{uiText("删除")}</ActionLabel>
               </Button>
             )}
           </div>
@@ -549,10 +550,14 @@ export function CompactMessageDetail({
                     variant="ghost"
                     size="icon"
                     aria-label={selected.isStarred ? uiText("取消星标") : uiText("添加星标")}
+                    aria-pressed={selected.isStarred}
                     className="mail-star-hover [&_svg]:size-5"
                     onClick={() => onStar(selected)}
                   >
-                    <Star className={cn("h-5 w-5", selected.isStarred && "mail-star-active")} />
+                    <Star
+                      aria-hidden="true"
+                      className={cn("h-5 w-5", selected.isStarred && "mail-star-active")}
+                    />
                   </Button>
                 )}
               </div>
@@ -632,7 +637,7 @@ function ThreadMessages({
             type="button"
             variant="ghost"
             size="sm"
-            className="max-w-full flex-auto justify-start px-2 text-muted-foreground"
+            className="min-w-0 max-w-full flex-auto justify-start px-2 text-muted-foreground"
             aria-controls={listId}
             aria-expanded={expanded}
             onClick={() => {
@@ -640,7 +645,10 @@ function ThreadMessages({
               setLimit(4)
             }}
           >
-            <ChevronDown className={cn("size-4", !expanded && "-rotate-90")} />
+            <ChevronDown
+              aria-hidden="true"
+              className={cn("motion-safe:transition-transform", !expanded && "-rotate-90")}
+            />
             <span className="truncate">{uiText("同会话邮件 ({0})", [threadMessages.length])}</span>
           </Button>
           {next && (
@@ -648,12 +656,11 @@ function ThreadMessages({
               type="button"
               variant="outline"
               size="sm"
-              className="max-w-full"
+              className="min-w-0 max-w-full"
               title={uiText("本会话下一封未读 · {0}", [next.subject || uiText("(无主题)")])}
               onClick={() => select.current(next.id, next)}
             >
-              <Mail />
-              <span className="truncate">{uiText("下一封未读（{0}）", [count])}</span>
+              <ActionLabel icon={Mail}>{uiText("下一封未读（{0}）", [count])}</ActionLabel>
             </Button>
           )}
         </div>
@@ -665,7 +672,7 @@ function ThreadMessages({
                 variant="ghost"
                 key={item.id}
                 onClick={() => select.current(item.id, item)}
-                className="flex h-auto min-h-10 w-full min-w-0 justify-between gap-3 px-2 py-1 text-left font-normal hover:bg-card hover:text-brand-strong hover:shadow-[var(--control-shadow)]"
+                className="flex h-auto min-h-10 w-full min-w-0 justify-between gap-3 px-2 py-1 text-left font-normal"
               >
                 <span className="min-w-0">
                   <span className="block truncate text-xs font-medium" title={senderTitle(item)}>
@@ -690,8 +697,16 @@ function ThreadMessages({
               </Button>
             ))}
           {expanded && remaining > 0 && (
-            <Button type="button" variant="link" size="sm" onClick={() => setLimit(limit + 10)}>
-              {uiText("显示更多（剩余 {0} 项）", [remaining])}
+            <Button
+              type="button"
+              variant="link"
+              size="sm"
+              className="min-w-0 max-w-full"
+              onClick={() => setLimit(limit + 10)}
+            >
+              <ActionLabel icon={ChevronDown}>
+                {uiText("显示更多（剩余 {0} 项）", [remaining])}
+              </ActionLabel>
             </Button>
           )}
         </div>
@@ -825,10 +840,10 @@ const MessageContent = React.memo(function MessageContent({
                 type="button"
                 variant="ghost"
                 size="sm"
+                className="min-w-0 max-w-full"
                 onClick={() => focusReaderSection(bodyTarget.current)}
               >
-                <ArrowUp />
-                {uiText("返回正文")}
+                <ActionLabel icon={ArrowUp}>{uiText("返回正文")}</ActionLabel>
               </Button>
             </div>
             <React.Suspense fallback={<Skeleton className="h-16 w-full" />}>
@@ -990,7 +1005,7 @@ const MailTranslationView = React.memo(function MailTranslationView({
 
   const translated = Boolean(translatedText && showTranslated)
   const translationStatus = (shouldShow || translatedText) && (
-    <div role="status" className="text-muted-foreground">
+    <div role="status" className="min-w-0 max-w-full text-muted-foreground wrap-anywhere">
       {translatedText
         ? uiText("已翻译，当前使用{0}", [
             translatedProvider === "ai" ? uiText("AI翻译") : uiText("谷歌翻译"),
@@ -1006,28 +1021,31 @@ const MailTranslationView = React.memo(function MailTranslationView({
           type="button"
           variant="outline"
           size="sm"
+          className="min-w-0 max-w-full"
           onClick={() => {
             viewRevision.current += 1
             setShowTranslated((value) => !value)
           }}
         >
-          <Text />
-          {showTranslated ? uiText("显示原文") : uiText("显示译文")}
+          <ActionLabel icon={Text}>
+            {showTranslated ? uiText("显示原文") : uiText("显示译文")}
+          </ActionLabel>
         </Button>
       )}
       <Button
         type="button"
         variant="outline"
         size="sm"
+        className="min-w-0 max-w-full"
         disabled={translationPending}
         onClick={() => translate("manual")}
       >
-        <Languages />
-        {translationPending
-          ? uiText("翻译中...")
-          : translatedText
-            ? uiText("重新翻译")
-            : uiText("翻译")}
+        <ActionLabel
+          icon={Languages}
+          pendingText={translationPending ? uiText("翻译中...") : undefined}
+        >
+          {translatedText ? uiText("重新翻译") : uiText("翻译")}
+        </ActionLabel>
       </Button>
     </>
   )
@@ -1247,9 +1265,8 @@ const MessageMetaPanel = React.memo(function MessageMetaPanel({
           {(message.bodyText || message.bodyHtml) && (
             <Dialog>
               <DialogTrigger asChild>
-                <Button type="button" variant="ghost" size="sm" className="px-2">
-                  <Search />
-                  {uiText("查找原文")}
+                <Button type="button" variant="ghost" size="sm" className="min-w-0 max-w-full px-2">
+                  <ActionLabel icon={Search}>{uiText("查找原文")}</ActionLabel>
                 </Button>
               </DialogTrigger>
               <DialogContent
@@ -1272,12 +1289,11 @@ const MessageMetaPanel = React.memo(function MessageMetaPanel({
               type="button"
               variant="ghost"
               size="sm"
-              className="px-2"
+              className="min-w-0 max-w-full px-2"
               aria-label={uiText("跳转到附件，共 {0} 个", [attachmentCount])}
               onClick={() => focusReaderSection(attachmentTarget.current)}
             >
-              <Paperclip />
-              {uiText("{0} 个附件", [attachmentCount])}
+              <ActionLabel icon={Paperclip}>{uiText("{0} 个附件", [attachmentCount])}</ActionLabel>
             </Button>
           )}
           {showSentAt && (
@@ -1428,8 +1444,8 @@ function AddressList({
   const foldable = values.length > 2
   const visible = foldable && !expanded ? values.slice(0, 1) : values
   return (
-    <div className="flex min-w-0 items-start gap-1">
-      <span id={listId} className="min-w-0 break-all py-1 text-foreground/80 leading-6">
+    <div className="flex min-w-0 max-w-full flex-wrap items-start gap-1">
+      <span id={listId} className="min-w-0 max-w-full break-all py-1 text-foreground/80 leading-6">
         {visible.map((address, index) => (
           <React.Fragment key={index}>
             {index > 0 && ", "}
@@ -1444,15 +1460,21 @@ function AddressList({
       {foldable && (
         <Button
           type="button"
-          variant="link"
+          variant="ghost"
           size="sm"
           aria-controls={listId}
           aria-expanded={expanded}
           aria-label={uiText(expanded ? "收起{0}" : "展开全部{1}个{0}地址", [label, values.length])}
-          className="shrink-0 px-1"
+          className="min-w-0 max-w-full px-2"
           onClick={() => setExpanded((value) => !value)}
         >
-          {expanded ? uiText("收起") : uiText("等 {0} 人", [values.length])}
+          <ChevronDown
+            aria-hidden="true"
+            className={cn("motion-safe:transition-transform", expanded && "rotate-180")}
+          />
+          <span className="truncate">
+            {expanded ? uiText("收起") : uiText("等 {0} 人", [values.length])}
+          </span>
         </Button>
       )}
       <CopyAddress
@@ -1556,34 +1578,37 @@ function BodySearch({
         )}
       </pre>
       <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
-        <span>{uiText(fromHtml ? "HTML 正文提取文本" : "纯文本正文")}</span>
+        <span className="min-w-0 max-w-full wrap-anywhere">
+          {uiText(fromHtml ? "HTML 正文提取文本" : "纯文本正文")}
+        </span>
         {hasPlain && bodyHtml && (
           <Button
             type="button"
             variant="link"
             size="sm"
-            className="px-1"
+            className="min-w-0 max-w-full px-1"
             onClick={() => {
               setIndex(0)
               setShowHtmlText(!showHtmlText)
             }}
           >
-            {uiText(fromHtml ? "查看纯文本" : "从 HTML 提取")}
+            <ActionLabel icon={Text}>
+              {uiText(fromHtml ? "查看纯文本" : "从 HTML 提取")}
+            </ActionLabel>
           </Button>
         )}
         <Button
           type="button"
           variant="outline"
           size="sm"
-          className="ml-auto"
+          className="ml-auto min-w-0 max-w-full"
           disabled={!text}
           onClick={async () => {
             const copied = await copyToClipboard(text)
             toast({ title: uiText(copied ? "正文文本已复制" : "复制失败，请手动选择文本") })
           }}
         >
-          <Copy />
-          {uiText("复制文本")}
+          <ActionLabel icon={Copy}>{uiText("复制文本")}</ActionLabel>
         </Button>
       </div>
     </>

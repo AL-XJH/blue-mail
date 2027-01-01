@@ -4,7 +4,6 @@ import (
 	"errors"
 	"io"
 	"mime/quotedprintable"
-	"strconv"
 	"strings"
 	"unicode/utf8"
 )
@@ -40,11 +39,12 @@ func (c *contactCard) finish(b *contactImportBatch) error {
 }
 
 type contactCardProperty struct {
-	header          contactVCardHeader
-	complete        bool
-	key             string
-	pref            int
-	qp, unsupported bool
+	header             contactVCardHeader
+	complete           bool
+	key                string
+	pref               int
+	qp, unsupported    bool
+	unsupportedCharset bool
 }
 
 func (p *contactCardProperty) readHeader(line string) {
@@ -56,7 +56,6 @@ func (p *contactCardProperty) readHeader(line string) {
 		}
 		if first {
 			p.key = strings.ToUpper(part[strings.LastIndexByte(part, '.')+1:])
-			// RFC 6350 ranks 1 through 100 ahead of an unspecified preference.
 			p.pref = 101
 		} else if name, value, ok := strings.Cut(part, "="); ok {
 			switch {
@@ -66,10 +65,12 @@ func (p *contactCardProperty) readHeader(line string) {
 				} else if !strings.EqualFold(value, "8BIT") && !strings.EqualFold(value, "7BIT") {
 					p.unsupported = true
 				}
-			case p.key == "FN" && strings.EqualFold(name, "PREF") && (len(value) <= 2 || value == "100"):
-				if rank, err := strconv.ParseUint(value, 10, 8); err == nil && rank >= 1 && rank <= 100 {
-					p.pref = int(rank)
+			case strings.EqualFold(name, "CHARSET"):
+				if !strings.EqualFold(strings.Trim(value, "\""), "UTF-8") {
+					p.unsupportedCharset = true
 				}
+			case p.key == "FN" && strings.EqualFold(name, "PREF"):
+				p.pref = contactVCardNamePreference(value)
 			}
 		}
 		p.complete = sep == ':'
@@ -91,6 +92,10 @@ func (c *contactCard) property(line string, prop *contactCardProperty) error {
 		c.problem = "unsupported vCard encoding"
 		return nil
 	}
+	if prop.unsupportedCharset {
+		c.problem = "unsupported vCard charset"
+		return nil
+	}
 	value := line[prop.header.pos:]
 	if prop.qp {
 		decoded, err := io.ReadAll(quotedprintable.NewReader(strings.NewReader(value)))
@@ -102,12 +107,7 @@ func (c *contactCard) property(line string, prop *contactCardProperty) error {
 	}
 	switch prop.key {
 	case "FN":
-		// Keep the first nonempty name at the best rank, including ties.
-		if c.entry.name == "" || prop.pref < c.namePref {
-			if name := strings.TrimSpace(contactCardUnescape.Replace(value)); name != "" {
-				c.entry.name, c.namePref = name, prop.pref
-			}
-		}
+		c.entry.name, c.namePref = contactVCardPreferredName(c.entry.name, c.namePref, contactCardUnescape.Replace(value), prop.pref)
 	case "N":
 		parts := splitContactValues(value, ';', true)
 		var name []string
@@ -166,8 +166,8 @@ func parseContactUploadVCards(data string, b *contactImportBatch) error {
 		}
 		return nil
 	}
-	// Unfold before unescaping. A continuation consumes exactly one space or
-	// tab, and 2.1 quoted-printable soft breaks may have no indentation.
+	// Unfold before unescaping. An ordinary fold consumes one space or tab;
+	// after a 2.1 quoted-printable soft break, preserve the next line verbatim.
 	row := 0
 	softBreak := false
 	for physical := range strings.SplitSeq(data, "\n") {
@@ -180,7 +180,7 @@ func parseContactUploadVCards(data string, b *contactImportBatch) error {
 			}
 			start = row
 			prop = contactCardProperty{}
-		} else if folded {
+		} else if !softBreak && folded {
 			physical = physical[1:]
 		}
 		if softBreak {

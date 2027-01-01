@@ -16,12 +16,15 @@ import {
   CircleAlert,
   Clock3,
   CloudCheck,
+  CopyMinus,
   LoaderCircle,
+  MoveRight,
   Paperclip,
   PencilLine,
   Save,
   Send,
   Undo2,
+  X,
 } from "lucide-react"
 import {
   api,
@@ -32,6 +35,7 @@ import {
   type PermissionLimits,
 } from "@/lib/api"
 import { cn, formatBytes } from "@/lib/utils"
+import { ActionLabel } from "@/components/action-label"
 import { Button } from "@/components/ui/button"
 import { RecipientInput } from "@/components/recipient-input"
 import { Input, NativeSelect } from "@/components/ui/input"
@@ -2077,7 +2081,7 @@ function ComposeSession({
             <div className="flex shrink-0 flex-wrap items-center justify-start gap-1 text-sm sm:justify-end sm:gap-2">
               <Button
                 type="button"
-                variant="ghost"
+                variant={showCc ? "secondary" : "ghost"}
                 size="sm"
                 aria-pressed={showCc}
                 className={recipientToggleClass}
@@ -2093,7 +2097,7 @@ function ComposeSession({
               </Button>
               <Button
                 type="button"
-                variant="ghost"
+                variant={showBcc ? "secondary" : "ghost"}
                 size="sm"
                 aria-pressed={showBcc}
                 className={recipientToggleClass}
@@ -2479,19 +2483,19 @@ function ComposeSession({
             />
             {addressFields}
             {previousRecipients && (
-              <div className="flex shrink-0 flex-wrap items-center justify-between gap-x-2 border-b border-border/70 bg-brand-soft/50 px-3 py-1 text-xs sm:px-6">
-                <span role="status" className="text-muted-foreground">
+              <div className="flex min-w-0 max-w-full shrink-0 flex-wrap items-center justify-between gap-x-2 gap-y-1 border-b border-border/70 bg-brand-soft/50 px-3 py-1 text-xs sm:px-6">
+                <span role="status" className="min-w-0 text-muted-foreground wrap-anywhere">
                   {uiText("已调整收件人")}
                 </span>
                 <Button
                   ref={undoRecipientsRef}
                   type="button"
-                  variant="link"
+                  variant="outline"
                   size="sm"
+                  className="min-w-0 max-w-full"
                   onClick={undoRecipientChange}
                 >
-                  <Undo2 />
-                  {uiText("撤销收件人调整")}
+                  <ActionLabel icon={Undo2}>{uiText("撤销收件人调整")}</ActionLabel>
                 </Button>
               </div>
             )}
@@ -2499,11 +2503,11 @@ function ComposeSession({
             {(bccWarning || deduplicated || groupBcc) && (
               <div
                 className={cn(
-                  "flex shrink-0 flex-wrap items-center gap-x-3 border-b border-border/70 px-3 py-1.5 text-xs leading-5 sm:px-6",
+                  "flex min-w-0 max-w-full shrink-0 flex-wrap items-center gap-x-3 gap-y-1 border-b border-border/70 px-3 py-1.5 text-xs leading-5 sm:px-6",
                   bccWarning ? "bg-warning-soft text-warning-strong" : "bg-muted/40"
                 )}
               >
-                <span role="status" className="min-w-0 flex-1 basis-56">
+                <span role="status" className="min-w-0 flex-1 basis-56 wrap-anywhere">
                   {bccWarning ||
                     (deduplicated
                       ? uiText("收件人和抄送中有 {0} 项重复，去重时优先保留收件人栏中的地址。", [
@@ -2516,23 +2520,25 @@ function ComposeSession({
                 {(bccWarning || deduplicated) && (
                   <Button
                     type="button"
-                    variant="link"
+                    variant="outline"
                     size="sm"
-                    className="h-auto min-h-8 px-0 wrap-anywhere whitespace-normal"
+                    className="min-w-0 max-w-full"
                     onClick={bccWarning ? keepOnlyBcc : removeDuplicateRecipients}
                   >
-                    {uiText(bccWarning ? "重复地址仅保留密送" : "移除重复地址")}
+                    <ActionLabel icon={CopyMinus}>
+                      {uiText(bccWarning ? "重复地址仅保留密送" : "移除重复地址")}
+                    </ActionLabel>
                   </Button>
                 )}
                 {groupBcc && (
                   <Button
                     type="button"
-                    variant="link"
+                    variant="outline"
                     size="sm"
-                    className="h-auto min-h-8 px-0 wrap-anywhere whitespace-normal"
+                    className="min-w-0 max-w-full"
                     onClick={moveGroupToBcc}
                   >
-                    {uiText("全部移至密送并去重")}
+                    <ActionLabel icon={MoveRight}>{uiText("全部移至密送并去重")}</ActionLabel>
                   </Button>
                 )}
               </div>
@@ -2586,13 +2592,14 @@ function ComposeSession({
               />
             )}
           </div>
-          <DialogFooter className="flex shrink-0 flex-row flex-wrap items-center justify-end gap-1.5 border-t bg-background px-3 pt-3 pb-[max(0.75rem,env(safe-area-inset-bottom))] sm:gap-2 sm:px-6 sm:pb-3">
+          <DialogFooter className="flex max-w-full shrink-0 flex-row flex-wrap items-center justify-end gap-1.5 border-t bg-background px-3 pt-3 pb-[max(0.75rem,env(safe-area-inset-bottom))] sm:gap-2 sm:px-6 sm:pb-3 [&>button]:min-w-0">
             {canManageDrafts && (
               <Button
                 type="button"
                 variant="ghost"
                 size="lg"
                 className="mr-auto px-1.5 text-icon-muted hover:text-icon-hover focus-visible:text-icon-hover sm:px-3"
+                aria-busy={draftStatus === "saving"}
                 aria-keyshortcuts="Control+S Meta+S"
                 title={uiText(offerCopy ? "另存草稿 (Ctrl/⌘ + S)" : "保存草稿 (Ctrl/⌘ + S)")}
                 disabled={preparing || !selectedMailbox || draftStatus === "saving"}
@@ -2625,13 +2632,14 @@ function ComposeSession({
               disabled={send.isPending || scheduleSend.isPending}
               onClick={() => void requestClose()}
             >
-              <span className="truncate">{uiText("取消")}</span>
+              <ActionLabel icon={X}>{uiText("取消")}</ActionLabel>
             </Button>
             {canSend && canSchedule && (
               <Button
                 ref={scheduleTrigger}
                 aria-haspopup="dialog"
                 aria-expanded={!!scheduleDialogOpen}
+                aria-busy={scheduleSend.isPending}
                 type="button"
                 variant="outline"
                 size="lg"
@@ -2645,8 +2653,12 @@ function ComposeSession({
                   }
                 }}
               >
-                <Clock3 aria-hidden="true" />
-                <span className="truncate">{uiText("定时")}</span>
+                <ActionLabel
+                  icon={Clock3}
+                  pendingText={scheduleSend.isPending ? uiText("定时") : undefined}
+                >
+                  {uiText("定时")}
+                </ActionLabel>
               </Button>
             )}
             {canSend && (
@@ -2655,17 +2667,16 @@ function ComposeSession({
                 size="lg"
                 className="px-2 sm:px-5"
                 disabled={preparing || !selectedMailbox}
+                aria-busy={send.isPending}
                 aria-keyshortcuts="Control+Enter Meta+Enter"
                 title={uiText("发送 (Ctrl/⌘ + Enter)")}
               >
-                {send.isPending ? (
-                  <LoaderCircle aria-hidden="true" className="motion-safe:animate-spin" />
-                ) : (
-                  <Send aria-hidden="true" />
-                )}
-                <span className="truncate">
-                  {send.isPending ? uiText("发送中...") : uiText("发送")}
-                </span>
+                <ActionLabel
+                  icon={Send}
+                  pendingText={send.isPending ? uiText("发送中...") : undefined}
+                >
+                  {uiText("发送")}
+                </ActionLabel>
               </Button>
             )}
           </DialogFooter>

@@ -2,13 +2,14 @@ import { adminApi } from "@/lib/admin-api"
 import { StartupReady } from "@/components/route-startup"
 import * as React from "react"
 import { useInfiniteQuery, useQuery } from "@tanstack/react-query"
-import { Search } from "lucide-react"
+import { Eye, Search } from "lucide-react"
 import type { ListResponse, MailMessage } from "@/lib/api-types"
 import { uiText, useLanguage as useUiLanguage } from "@/lib/language"
 import { errorMessage } from "@/lib/ui-errors"
 import { MESSAGE_DETAIL_QUERY_KEY } from "@/lib/query-cache"
 import { decodeMimeHeader, formatBytes, formatDate } from "@/lib/utils"
 import { useIsMobile } from "@/hooks/use-mobile"
+import { ActionLabel } from "@/components/action-label"
 import { AdminRetryButton } from "@/components/admin-fields"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
@@ -203,8 +204,13 @@ const AdminMessagesPage = React.memo(function AdminMessagesPage({
             <div className="mt-1 line-clamp-2 text-xs text-muted-foreground">{message.snippet}</div>
           </div>
           {canRead && (
-            <Button variant="ghost" size="sm" onClick={() => onView(message.id)}>
-              {uiText("查看")}
+            <Button
+              variant="ghost"
+              size="sm"
+              className="min-w-0 max-w-full"
+              onClick={() => onView(message.id)}
+            >
+              <ActionLabel icon={Eye}>{uiText("查看")}</ActionLabel>
             </Button>
           )}
         </div>
@@ -263,8 +269,13 @@ const AdminMessagesPage = React.memo(function AdminMessagesPage({
         </TableCell>
         <TableCell className="text-right">
           {canRead && (
-            <Button variant="ghost" size="sm" onClick={() => onView(message.id)}>
-              {uiText("查看")}
+            <Button
+              variant="ghost"
+              size="sm"
+              className="min-w-0 max-w-full"
+              onClick={() => onView(message.id)}
+            >
+              <ActionLabel icon={Eye}>{uiText("查看")}</ActionLabel>
             </Button>
           )}
         </TableCell>

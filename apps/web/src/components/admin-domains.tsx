@@ -13,11 +13,14 @@ import {
   ClipboardList,
   Copy,
   Plus,
+  Power,
+  PowerOff,
   RefreshCcw,
   Trash2,
 } from "lucide-react"
 import type { DNSRecord, Domain } from "@/lib/api-types"
 import { cn } from "@/lib/utils"
+import { ActionLabel } from "@/components/action-label"
 import { Button } from "@/components/ui/button"
 import { Badge } from "@/components/ui/badge"
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
@@ -116,7 +119,7 @@ export function DomainsSection({
                   </StatusBadge>
                 </div>
               </div>
-              <div className="grid grid-cols-2 gap-2 empty:hidden @min-[23rem]:flex @min-[23rem]:flex-wrap @min-[37rem]:justify-end [&>button]:h-9">
+              <div className="grid min-w-0 max-w-full grid-cols-2 gap-2 empty:hidden @min-[23rem]:flex @min-[23rem]:flex-wrap @min-[37rem]:justify-end [&>button]:h-9 [&>button]:min-w-0 [&>button]:max-w-full">
                 {canViewDNS && <DomainDNSDialog domain={domain} />}
                 {user?.role === "admin" && canUpdate && (
                   <DomainCollectionDialog domainId={domain.id} domainName={domain.name} />
@@ -144,7 +147,9 @@ export function DomainsSection({
                       })
                     }}
                   >
-                    {domain.status === "active" ? uiText("停用") : uiText("启用")}
+                    <ActionLabel icon={domain.status === "active" ? PowerOff : Power}>
+                      {domain.status === "active" ? uiText("停用") : uiText("启用")}
+                    </ActionLabel>
                   </Button>
                 )}
                 {canDelete && (
@@ -165,8 +170,7 @@ export function DomainsSection({
                       })
                     }
                   >
-                    <Trash2 className="h-4 w-4" />
-                    {uiText("删除")}
+                    <ActionLabel icon={Trash2}>{uiText("删除")}</ActionLabel>
                   </Button>
                 )}
               </div>
@@ -205,8 +209,8 @@ function DomainDNSDialog({ domain }: { domain: Domain }) {
   return (
     <Dialog>
       <DialogTrigger asChild>
-        <Button variant="outline" size="sm">
-          DNS
+        <Button variant="outline" size="sm" className="min-w-0 max-w-full">
+          <ActionLabel icon={ClipboardList}>DNS</ActionLabel>
         </Button>
       </DialogTrigger>
       <DialogContent className="max-h-[86dvh] w-[calc(100%-1.5rem)] grid-cols-[minmax(0,1fr)] overflow-y-auto p-4 sm:max-w-3xl sm:p-6">
@@ -247,9 +251,8 @@ function CreateDomainDialog() {
       }}
     >
       <DialogTrigger asChild>
-        <Button variant="outline">
-          <Plus className="h-4 w-4" />
-          {uiText("域名")}
+        <Button size="sm" className="min-w-0 max-w-full">
+          <ActionLabel icon={Plus}>{uiText("域名")}</ActionLabel>
         </Button>
       </DialogTrigger>
       <DialogContent>
@@ -275,8 +278,13 @@ function CreateDomainDialog() {
             maxLength={253}
           />
           <DialogFooter>
-            <Button disabled={mut.isPending}>
-              {mut.isPending ? uiText("创建中...") : uiText("创建")}
+            <Button className="min-w-0" disabled={mut.isPending}>
+              <ActionLabel
+                icon={Plus}
+                pendingText={mut.isPending ? uiText("创建中...") : undefined}
+              >
+                {uiText("创建")}
+              </ActionLabel>
             </Button>
           </DialogFooter>
         </form>
@@ -372,22 +380,33 @@ function DNSPanel({ domain, embedded = false }: { domain?: Domain; embedded?: bo
     </>
   )
   const checkButton = canCheckDNS ? (
-    <Button variant="outline" size="sm" onClick={() => check.mutate()} disabled={check.isPending}>
-      <RefreshCcw className={cn("h-4 w-4", check.isPending && "motion-safe:animate-spin")} />
-      {check.isPending ? uiText("检测中...") : uiText("检测")}
+    <Button
+      variant="outline"
+      size="sm"
+      className="min-w-0 max-w-full"
+      onClick={() => check.mutate()}
+      disabled={check.isPending}
+      aria-busy={check.isPending}
+    >
+      <ActionLabel
+        icon={RefreshCcw}
+        pendingText={check.isPending ? uiText("检测中...") : undefined}
+      >
+        {uiText("检测")}
+      </ActionLabel>
     </Button>
   ) : null
   const header = (
-    <div className="flex items-center justify-between">
-      <CardTitle>{uiText("DNS 记录")}</CardTitle>
+    <div className="flex min-w-0 flex-wrap items-center justify-between gap-2">
+      <CardTitle className="min-w-0 max-w-full wrap-anywhere">{uiText("DNS 记录")}</CardTitle>
       {checkButton}
     </div>
   )
   if (embedded)
     return (
-      <div className="space-y-4">
-        <div className="flex items-center justify-between">
-          <div className="font-medium">{uiText("DNS 记录")}</div>
+      <div className="min-w-0 space-y-4">
+        <div className="flex min-w-0 flex-wrap items-center justify-between gap-2">
+          <div className="min-w-0 max-w-full font-medium wrap-anywhere">{uiText("DNS 记录")}</div>
           {checkButton}
         </div>
         {content}

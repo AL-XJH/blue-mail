@@ -471,7 +471,7 @@ Content-Type: application/json
 | `localPart` | Yes | Local part of the address. Normalized to lowercase; invalid characters are rejected; `+` is rejected (`+` is the delivery alias separator, mail is delivered to the address without the suffix) / 地址本地部分。去除首尾空格并转小写，最多 64 字节，允许 `a-z0-9._%-`，首尾不得为点，不接受加号地址 |
 | `password` | Yes | 10–72 UTF-8 bytes, including a letter and a digit. Weak or account-like passwords are rejected / 10–72 个 UTF-8 字节，包含字母和数字，拒绝弱密码及与账号过于相似的密码 |
 | `displayName` | No | Defaults to the mailbox address if omitted / 省略时默认使用邮箱地址 |
-| `quotaMb` | No | Mailbox quota in MB; omitted defaults to 1024, `0` means unlimited / 邮箱配额（MB）；省略默认 1024，`0` 为不限 |
+| `quotaMb` | No | Mailbox quota in MB, from 0 to 8796093022207; omitted defaults to 1024, `0` means unlimited. Values outside this range return 400 / 邮箱配额（MB），范围 0 至 8796093022207；省略默认 1024，`0` 为不限，超出范围返回 400 |
 | `ownerEmail` | No | Owner's email. See owner resolution below / 拥有者邮箱，见下方拥有者解析规则 |
 | `userId` | No | Bind to an existing user by ID. Takes precedence over `ownerEmail` / 绑定到已有用户的 ID，优先级高于 `ownerEmail` |
 
@@ -525,7 +525,7 @@ Content-Type: application/json
 
 **Status:** `200 OK`, `400`, `401`, `403`, `404`, `409` or `500`
 
-所有字段均可选，省略时保留原值。`displayName`、`status` 和 `userId` 传空字符串也保留原值。`quotaMb=0` 为不限额，负值返回 400。`status` 为 `active` 或 `disabled`。转移归属时，新拥有者须已启用，操作者须有权管理两方账号，邮箱密码随归属更新。停用或转移统一收件目标返回 409。
+所有字段均可选，省略时保留原值。`displayName`、`status` 和 `userId` 传空字符串也保留原值。`quotaMb=0` 为不限额，允许范围为 0 至 8796093022207，超出范围返回 400，且保留邮箱原值。`status` 为 `active` 或 `disabled`。转移归属时，新拥有者须已启用，操作者须有权管理两方账号，邮箱密码随归属更新。停用或转移统一收件目标返回 409。
 
 转移会移除原拥有者的外部 IMAP 账号及导入邮件、撤销共享，并取消待发或失败的定时邮件。若清理不完整或提交前无法核实更新结果，服务返回 500 并回滚，保留原归属、邮件和附件。仅在提交成功后才清理对应文件。此行为也适用于 `POST /api/open/mailboxes/{id}`。
 

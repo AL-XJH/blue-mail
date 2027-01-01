@@ -20,7 +20,11 @@ import (
 	"unicode/utf8"
 )
 
-const statusWebhookMaxAttempts = 10
+const (
+	statusWebhookMaxAttempts  = 10
+	statusWebhookScanInterval = 10 * time.Second
+	statusWebhookBatchSize    = 20
+)
 
 type statusWebhookOutboxItem struct {
 	id, payload, leaseToken string
@@ -83,7 +87,7 @@ func (a *App) statusWebhookWorker(ctx context.Context) {
 		return
 	}
 	a.log.Info("status webhook worker started")
-	ticker := time.NewTicker(10 * time.Second)
+	ticker := time.NewTicker(statusWebhookScanInterval)
 	defer ticker.Stop()
 	for {
 		if err := a.processDueStatusWebhooks(ctx); err != nil && !errors.Is(err, context.Canceled) {
@@ -128,35 +132,49 @@ func httpRetryAt(raw string, now time.Time) time.Time {
 	return now.Add(min(date.Sub(now), maxDelay))
 }
 
-var webhookPollSQL = `SELECT id FROM status_webhook_outbox
-		WHERE ` + webhookReadyWhere + ` AND next_attempt_at<=? AND (lease_until IS NULL OR lease_until<=?) ORDER BY next_attempt_at,created_at LIMIT 20`
-
-var webhookCleanupSQL = `DELETE FROM status_webhook_outbox WHERE updated_at<? AND ` + webhookRetentionWhere
+var webhookPollSQL = fmt.Sprintf(`SELECT id FROM status_webhook_outbox
+		WHERE `+webhookReadyWhere+` AND next_attempt_at<=? AND (lease_until IS NULL OR lease_until<=?) ORDER BY next_attempt_at,created_at LIMIT %d`, statusWebhookBatchSize)
 
 func (a *App) processDueStatusWebhooks(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if !a.statusWebhookConfigured() {
 		return nil
 	}
+	started := time.Now()
 	// 目标配置必须在 claim 之前校验：claim 会递增 attempt_count，非法 URL
 	// 或私网地址属于不会自行恢复的配置问题，不能按投递失败耗尽事件预算。
 	if _, err := a.validatedStatusWebhookURL(ctx); err != nil {
 		return fmt.Errorf("status webhook target is invalid: %w", err)
 	}
-	if _, err := a.db.ExecContext(ctx, webhookCleanupSQL, queueTimestamp(a.now().UTC().Add(-30*24*time.Hour))); err != nil {
-		// 清理失败不影响投递，但必须可见，否则 outbox 无声膨胀（r10 BUG-006）。
-		a.log.Warn("status webhook outbox cleanup failed", "error", err)
+	for {
+		more, err := a.processDueStatusWebhookBatch(ctx)
+		if err != nil {
+			return err
+		}
+		// Finish the batch before yielding; an unchanged batch waits for the next poll.
+		if !more || time.Since(started) >= statusWebhookScanInterval {
+			return ctx.Err()
+		}
+	}
+}
+
+func (a *App) processDueStatusWebhookBatch(ctx context.Context) (bool, error) {
+	if err := ctx.Err(); err != nil {
+		return false, err
 	}
 	nowText := queueTimestamp(a.now().UTC())
 	rows, err := a.db.QueryContext(ctx, webhookPollSQL, nowText, nowText)
 	if err != nil {
-		return err
+		return false, err
 	}
 	ids := []string{}
 	for rows.Next() {
 		var id string
 		if err := rows.Scan(&id); err != nil {
 			rows.Close()
-			return err
+			return false, err
 		}
 		ids = append(ids, id)
 	}
@@ -164,19 +182,23 @@ func (a *App) processDueStatusWebhooks(ctx context.Context) error {
 	// 当成正常结束，未取到的 id 被静默跳过本轮。
 	if err := rows.Err(); err != nil {
 		rows.Close()
-		return err
+		return false, err
 	}
 	if err := rows.Close(); err != nil {
-		return err
+		return false, err
 	}
+	claimed := false
 	for _, id := range ids {
+		if err := ctx.Err(); err != nil {
+			return false, err
+		}
 		value, err := a.claimStatusWebhook(ctx, id)
 		if errors.Is(err, sql.ErrNoRows) {
 			continue
 		}
 		if err != nil {
 			if ctx.Err() != nil {
-				return ctx.Err()
+				return false, ctx.Err()
 			}
 			// 单条 claim 失败不应阻断同一批其他已到期事件，下一轮仍可重试。
 			if a.log != nil {
@@ -184,6 +206,7 @@ func (a *App) processDueStatusWebhooks(ctx context.Context) error {
 			}
 			continue
 		}
+		claimed = true
 		if err := a.deliverStatusWebhook(ctx, value); err != nil {
 			now := a.now().UTC()
 			// 请求前中断或 worker 停机时按原 token 退还尝试。已被接管的任务
@@ -195,7 +218,7 @@ func (a *App) processDueStatusWebhooks(ctx context.Context) error {
    WHERE id=? AND delivered_at IS NULL AND lease_token=? AND attempt_count>0`,
 					queueTimestamp(now.Add(sendRetryDelay(1))), queueTimestamp(now), value.id, value.leaseToken)
 				if parentErr != nil {
-					return parentErr
+					return false, parentErr
 				}
 				if !errors.Is(err, sql.ErrNoRows) && a.log != nil {
 					a.log.Warn("failed to prepare status webhook", "id", id, "error", err)
@@ -226,7 +249,7 @@ func (a *App) processDueStatusWebhooks(ctx context.Context) error {
 				"webhook accepted but receipt could not be saved; check the receiver before retrying", statusWebhookMaxAttempts, now, value.id, value.leaseToken)
 		}
 	}
-	return nil
+	return len(ids) == statusWebhookBatchSize && claimed, nil
 }
 
 // 停机时也要完成写回。所有结果更新都按原租约清空 token，因此即使前一次
@@ -314,6 +337,11 @@ func (a *App) deliverStatusWebhook(ctx context.Context, item statusWebhookOutbox
 		// 401/403 按可重试处理：对端轮换密钥或临时鉴权故障期间，事件应保留在
 		// 队列里继续退避重试，鉴权恢复后自动投递，而不是直接报废只能改库重排。
 		switch resp.StatusCode {
+		case http.StatusRequestEntityTooLarge:
+			if retryAt := httpRetryAt(resp.Header.Get("Retry-After"), a.now().UTC()); !retryAt.IsZero() {
+				return &statusWebhookRetryError{code: resp.StatusCode, retryAt: retryAt}
+			}
+			return fmt.Errorf("%w: HTTP %d", errStatusWebhookPermanent, resp.StatusCode)
 		case http.StatusTooManyRequests, http.StatusServiceUnavailable:
 			return &statusWebhookRetryError{code: resp.StatusCode, retryAt: httpRetryAt(resp.Header.Get("Retry-After"), a.now().UTC())}
 		case http.StatusUnauthorized, http.StatusForbidden, http.StatusRequestTimeout, http.StatusTooEarly:

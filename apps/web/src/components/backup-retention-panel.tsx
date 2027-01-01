@@ -1,8 +1,10 @@
 import * as React from "react"
+import { Save, Settings } from "lucide-react"
 import { backupApi } from "@/lib/backup-api"
 import type { BackupDestination } from "@/lib/api-types"
 import { type UiText, uiMessage, uiText, useLanguage } from "@/lib/language"
 import { errorMessage } from "@/lib/ui-errors"
+import { ActionLabel } from "@/components/action-label"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Checkbox } from "@/components/ui/checkbox"
@@ -101,9 +103,9 @@ export function BackupRetentionPanel({
       data-blue-mail-i18n-ignore
     >
       <header className="flex flex-wrap items-center justify-between gap-3">
-        <h3 className="text-sm font-medium">{uiText("远端保留策略")}</h3>
-        <div className="flex flex-wrap items-center gap-2">
-          <Badge variant="secondary">
+        <h3 className="min-w-0 text-sm font-medium wrap-anywhere">{uiText("远端保留策略")}</h3>
+        <div className="flex min-w-0 max-w-full flex-wrap items-center gap-2">
+          <Badge variant="secondary" className="max-w-full wrap-anywhere">
             {destination.keepLast
               ? uiText("保留最近 {0} 份", [destination.keepLast])
               : uiText("自动清理已关闭")}
@@ -111,6 +113,7 @@ export function BackupRetentionPanel({
           <Button
             variant="outline"
             size="sm"
+            className="min-w-0 max-w-full"
             disabled={!canEdit}
             onClick={() => {
               setEditor({
@@ -122,7 +125,7 @@ export function BackupRetentionPanel({
               setError("")
             }}
           >
-            {uiText("设置保留策略")}
+            <ActionLabel icon={Settings}>{uiText("设置保留策略")}</ActionLabel>
           </Button>
         </div>
       </header>
@@ -190,16 +193,20 @@ export function BackupRetentionPanel({
               <Button
                 type="button"
                 variant="outline"
+                className="min-w-0"
                 disabled={saving}
                 onClick={() => setEditor(null)}
               >
-                {uiText("取消")}
+                <span className="truncate">{uiText("取消")}</span>
               </Button>
               <Button
                 type="submit"
+                className="min-w-0"
                 disabled={!canEdit || stale || (requiresConfirmation(editor?.count) && !confirmed)}
               >
-                {uiText(saving ? "处理中..." : "保存")}
+                <ActionLabel icon={Save} pendingText={saving ? uiText("处理中...") : undefined}>
+                  {uiText("保存")}
+                </ActionLabel>
               </Button>
             </DialogFooter>
           </form>

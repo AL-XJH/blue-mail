@@ -5513,7 +5513,8 @@ func TestDraftWritesAndUpdatesMaildirDrafts(t *testing.T) {
 	if !strings.Contains(filepath.ToSlash(rawPath), "/.Drafts/cur/") {
 		t.Fatalf("raw_path=%q, want .Drafts/cur", rawPath)
 	}
-	if !strings.Contains(filepath.Base(rawPath), maildirFlagSeparator()+"S") {
+	_, _, flags, _ := splitMaildirName(filepath.Base(rawPath))
+	if !strings.ContainsRune(flags, 'S') {
 		t.Fatalf("draft raw_path missing seen flag: %s", rawPath)
 	}
 	oldRawPath := rawPath

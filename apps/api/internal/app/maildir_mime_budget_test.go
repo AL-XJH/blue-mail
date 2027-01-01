@@ -138,7 +138,7 @@ func TestParseMIMESkippedBodyPreservesByteBudget(t *testing.T) {
 		{"valid", "YWJjZA==", 6, 2, 0},
 		{"oversized", "YWJjZA==", 3, 0, 1},
 		{"invalid", "!", 6, 6, 1},
-		{"partially decodable", "YWJj!!!!", 6, 3, 0},
+		{"partially decodable", "YWJj!!!!", 6, 3, 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			parsed := parsedMail{Text: "already selected"}

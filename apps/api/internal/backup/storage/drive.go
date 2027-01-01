@@ -31,7 +31,10 @@ func (d *driveUploader) objectKey(string) string { return d.resultID }
 func driveJSON(response *http.Response, dst any) error {
 	defer response.Body.Close()
 	data, err := io.ReadAll(io.LimitReader(response.Body, (64<<10)+1))
-	if err != nil || len(data) > 64<<10 || json.Unmarshal(data, dst) != nil {
+	if err != nil {
+		return classify(err)
+	}
+	if len(data) > 64<<10 || json.Unmarshal(data, dst) != nil {
 		return &uploadError{code: "invalid_provider_response"}
 	}
 	return nil
@@ -108,10 +111,10 @@ func (d *driveUploader) put(ctx context.Context, name string, body *io.SectionRe
 		return classify(err)
 	}
 	location := r.Header.Get("Location")
-	r.Body.Close()
 	if r.StatusCode != http.StatusOK {
-		return statusError(r.StatusCode)
+		return driveResponseError(r)
 	}
+	r.Body.Close()
 	if !validDriveSession(location) {
 		return &uploadError{code: "invalid_upload_session"}
 	}
@@ -134,8 +137,7 @@ func (d *driveUploader) put(ctx context.Context, name string, body *io.SectionRe
 		return classify(err)
 	}
 	if response.StatusCode != http.StatusOK && response.StatusCode != http.StatusCreated {
-		response.Body.Close()
-		return statusError(response.StatusCode)
+		return driveResponseError(response)
 	}
 	var result struct {
 		ID            string            `json:"id"`

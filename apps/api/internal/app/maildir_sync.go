@@ -62,11 +62,13 @@ const (
 
 type parsedMail struct {
 	selection                     mimeSelection
+	textIncomplete                bool
+	htmlIncomplete                bool
 	Text                          string
 	HTML                          string
 	Attachments                   []AttachmentInput
 	discardedAlternativeResources []string
-	// DroppedParts 记录因超长或解码失败被丢弃的部件数（#47），调用方据此记日志。
+	// DroppedParts 记录超长或解码失败的部件数；正文仍可保留可读片段。
 	DroppedParts int
 }
 
@@ -2103,7 +2105,7 @@ func (a *App) readMaildirParts(m *netmail.Message, selection mimeSelection) (par
 		return parsedMail{}, err
 	}
 	if parsed.DroppedParts > 0 && a.log != nil {
-		a.log.Warn("dropped oversized or undecodable MIME parts", "count", parsed.DroppedParts, "limit_bytes", maxMIMEPartBytes)
+		a.log.Warn("oversized or incompletely decoded MIME parts", "count", parsed.DroppedParts, "limit_bytes", maxMIMEPartBytes)
 	}
 	parsed.HTML = a.policy.Sanitize(parsed.HTML)
 	return parsed, nil
@@ -2235,6 +2237,7 @@ func parseMIMEPart(header textproto.MIMEHeader, body io.Reader, parsed *parsedMa
 		collectText := mediaType == "multipart/mixed" && parsed.Text == ""
 		collectHTML := mediaType == "multipart/mixed" && parsed.HTML == ""
 		var texts, htmls []string
+		var textIncomplete, htmlIncomplete bool
 		start := normalizeContentID(params["start"])
 		firstPart, foundRoot := true, false
 		for partNumber := 1; *partsRemaining > 0; partNumber++ {
@@ -2277,18 +2280,24 @@ func parseMIMEPart(header textproto.MIMEHeader, body io.Reader, parsed *parsedMa
 			}
 			if collectText && parsed.Text != "" {
 				texts = append(texts, parsed.Text)
+				textIncomplete = textIncomplete || parsed.textIncomplete
 				parsed.Text = ""
+				parsed.textIncomplete = false
 			}
 			if collectHTML && parsed.HTML != "" {
 				htmls = append(htmls, parsed.HTML)
+				htmlIncomplete = htmlIncomplete || parsed.htmlIncomplete
 				parsed.HTML = ""
+				parsed.htmlIncomplete = false
 			}
 		}
 		if len(texts) > 0 {
 			parsed.Text = strings.Join(texts, "\r\n")
+			parsed.textIncomplete = textIncomplete
 		}
 		if len(htmls) > 0 {
 			parsed.HTML = strings.Join(htmls, "<br>")
+			parsed.htmlIncomplete = htmlIncomplete
 		}
 		return nil
 	}
@@ -2340,6 +2349,9 @@ func parseMIMEPart(header textproto.MIMEHeader, body io.Reader, parsed *parsedMa
 		parsed.DroppedParts++
 		return nil
 	}
+	if decodeErr != nil && isBody {
+		parsed.DroppedParts++
+	}
 	if discard {
 		if decodeErr != nil && !isBody && !discardText {
 			parsed.DroppedParts++
@@ -2358,8 +2370,10 @@ func parseMIMEPart(header textproto.MIMEHeader, body io.Reader, parsed *parsedMa
 		}
 		if mediaType == "text/html" {
 			parsed.HTML = value
+			parsed.htmlIncomplete = decodeErr != nil
 		} else {
 			parsed.Text = value
+			parsed.textIncomplete = decodeErr != nil
 		}
 		return nil
 	}
@@ -2412,13 +2426,15 @@ func parseMIMEPart(header textproto.MIMEHeader, body io.Reader, parsed *parsedMa
 }
 
 // RFC 2046 orders alternatives by increasing preference. Pick the last
-// readable representation of each type and keep plain text for fallback.
+// completely decoded representation of each type, falling back to readable
+// fragments only when none is complete. Keep plain text for fallback.
 // Only the displayed representation supplies inline resources. Standalone
 // downloads and calendar invitations remain in their original order.
 func parseMIMEAlternatives(mr *multipart.Reader, parsed *parsedMail, path []int, depth int, partsRemaining *int, bytesRemaining *int64) error {
 	type attachmentRange struct{ branch, start, end int }
 	var ranges []attachmentRange
 	var text, html string
+	var textIncomplete, htmlIncomplete bool
 	var textBranch, htmlBranch int
 	firstAttachment := len(parsed.Attachments)
 	for branch := 1; *partsRemaining > 0; branch++ {
@@ -2433,6 +2449,7 @@ func parseMIMEAlternatives(mr *multipart.Reader, parsed *parsedMail, path []int,
 		start := len(parsed.Attachments)
 		candidate := parsedMail{
 			selection: parsed.selection, Text: parsed.Text, HTML: parsed.HTML,
+			textIncomplete: parsed.textIncomplete, htmlIncomplete: parsed.htmlIncomplete,
 			Attachments: parsed.Attachments, discardedAlternativeResources: parsed.discardedAlternativeResources,
 		}
 		if err := parseMIMEPart(part.Header, part, &candidate, append(path, branch), depth+1, partsRemaining, bytesRemaining, mimePartContext{
@@ -2440,11 +2457,11 @@ func parseMIMEAlternatives(mr *multipart.Reader, parsed *parsedMail, path []int,
 		}); err != nil {
 			return err
 		}
-		if parsed.Text == "" && candidate.Text != "" {
-			text, textBranch = candidate.Text, branch
+		if parsed.Text == "" && candidate.Text != "" && (text == "" || textIncomplete || !candidate.textIncomplete) {
+			text, textBranch, textIncomplete = candidate.Text, branch, candidate.textIncomplete
 		}
-		if parsed.HTML == "" && candidate.HTML != "" {
-			html, htmlBranch = candidate.HTML, branch
+		if parsed.HTML == "" && candidate.HTML != "" && (html == "" || htmlIncomplete || !candidate.htmlIncomplete) {
+			html, htmlBranch, htmlIncomplete = candidate.HTML, branch, candidate.htmlIncomplete
 		}
 		parsed.DroppedParts += candidate.DroppedParts
 		parsed.discardedAlternativeResources = candidate.discardedAlternativeResources
@@ -2459,9 +2476,11 @@ func parseMIMEAlternatives(mr *multipart.Reader, parsed *parsedMail, path []int,
 	}
 	if text != "" {
 		parsed.Text = text
+		parsed.textIncomplete = textIncomplete
 	}
 	if html != "" {
 		parsed.HTML = html
+		parsed.htmlIncomplete = htmlIncomplete
 	}
 	kept := parsed.Attachments[:firstAttachment]
 	for _, span := range ranges {

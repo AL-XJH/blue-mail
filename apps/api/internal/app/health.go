@@ -223,11 +223,21 @@ func checkDirectoryWritable(dir string) error {
 		return err
 	}
 	name := file.Name()
-	if err := file.Close(); err != nil {
-		_ = os.Remove(name)
+	// Allocate and flush data too: creating an empty file can still succeed
+	// when the filesystem cannot store content, including delayed allocation.
+	_, err = file.WriteString(".")
+	if err == nil {
+		err = file.Sync()
+	}
+	closeErr := file.Close()
+	removeErr := os.Remove(name)
+	if err != nil {
 		return err
 	}
-	return os.Remove(name)
+	if closeErr != nil {
+		return closeErr
+	}
+	return removeErr
 }
 
 func (a *App) workersReady() bool {

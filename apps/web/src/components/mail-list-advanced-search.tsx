@@ -1,5 +1,6 @@
 import * as React from "react"
-import { Search, SlidersHorizontal, TriangleAlert } from "lucide-react"
+import { RotateCcw, Search, SlidersHorizontal, TriangleAlert, X } from "lucide-react"
+import { ActionLabel } from "@/components/action-label"
 import { Button } from "@/components/ui/button"
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog"
 import { Input } from "@/components/ui/input"
@@ -145,21 +146,25 @@ export function MailListAdvancedSearch({
               </span>
             </div>
           )}
-          <div className="flex shrink-0 flex-wrap justify-end gap-2">
+          <div className="flex min-w-0 shrink-0 flex-wrap justify-end gap-2">
             <Button
               type="button"
               variant="ghost"
-              className="mr-auto px-2"
+              className="mr-auto min-w-0 max-w-full px-2"
               onClick={() => setDraft(parseMailSearchDraft(""))}
             >
-              {uiText("重置")}
+              <ActionLabel icon={RotateCcw}>{uiText("重置")}</ActionLabel>
             </Button>
-            <Button type="button" variant="outline" onClick={onClose}>
-              {uiText("取消")}
+            <Button
+              type="button"
+              variant="outline"
+              className="min-w-0 max-w-full"
+              onClick={onClose}
+            >
+              <ActionLabel icon={X}>{uiText("取消")}</ActionLabel>
             </Button>
-            <Button type="submit" disabled={"error" in result}>
-              <Search />
-              {uiText("搜索")}
+            <Button type="submit" className="min-w-0 max-w-full" disabled={"error" in result}>
+              <ActionLabel icon={Search}>{uiText("搜索")}</ActionLabel>
             </Button>
           </div>
         </form>

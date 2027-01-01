@@ -1,8 +1,19 @@
 import * as React from "react"
-import { ChevronsLeft, ChevronsRight, CircleAlert } from "lucide-react"
+import {
+  ChevronLeft,
+  ChevronRight,
+  ChevronsLeft,
+  ChevronsRight,
+  CircleAlert,
+  CornerDownRight,
+} from "lucide-react"
+import { ActionLabel } from "@/components/action-label"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { uiText } from "@/lib/language"
+
+const navigationButtonClassName =
+  "min-w-0 max-w-full flex-1 @max-[14rem]/pagination:size-8 @max-[14rem]/pagination:flex-none @max-[14rem]/pagination:p-0 @max-[14rem]/pagination:[&>span]:hidden"
 
 export const PaginationBar = React.memo(function PaginationBar({
   page,
@@ -33,12 +44,15 @@ export const PaginationBar = React.memo(function PaginationBar({
     if (target !== page) onPageChange(target)
   }
   return (
-    <div className="flex flex-wrap items-start gap-x-5 gap-y-2.5 border-t border-border pt-3 text-xs text-muted-foreground">
-      <span role="status" className="py-2 leading-4 font-medium tabular-nums">
+    <div className="@container/pagination flex min-w-0 flex-wrap items-start gap-x-5 gap-y-2.5 border-t border-border pt-3 text-xs text-muted-foreground">
+      <span
+        role="status"
+        className="min-w-0 max-w-full py-2 leading-4 font-medium tabular-nums wrap-anywhere"
+      >
         {uiText("共 {0} 条，第 {1}/{2} 页", [totalItems, page, totalPages])}
       </span>
-      <div className="ml-auto flex max-w-full flex-wrap items-start gap-x-4 gap-y-2.5">
-        <div className="flex flex-wrap items-center gap-1">
+      <div className="ml-auto flex min-w-0 max-w-full flex-wrap items-start gap-x-4 gap-y-2.5">
+        <div className="flex min-w-0 max-w-full flex-wrap items-center gap-1">
           {canJump && (
             <Button
               type="button"
@@ -57,19 +71,25 @@ export const PaginationBar = React.memo(function PaginationBar({
             type="button"
             variant="outline"
             size="sm"
+            className={navigationButtonClassName}
+            aria-label={uiText("上一页")}
+            title={uiText("上一页")}
             disabled={page <= 1}
             onClick={() => onPageChange(page - 1)}
           >
-            {uiText("上一页")}
+            <ActionLabel icon={ChevronLeft}>{uiText("上一页")}</ActionLabel>
           </Button>
           <Button
             type="button"
             variant="outline"
             size="sm"
+            className={navigationButtonClassName}
+            aria-label={uiText("下一页")}
+            title={uiText("下一页")}
             disabled={page >= totalPages}
             onClick={() => onPageChange(page + 1)}
           >
-            {uiText("下一页")}
+            <ActionLabel icon={ChevronRight}>{uiText("下一页")}</ActionLabel>
           </Button>
           {canJump && (
             <Button
@@ -87,8 +107,8 @@ export const PaginationBar = React.memo(function PaginationBar({
           )}
         </div>
         {canJump && (
-          <div className="grid w-36 max-w-full gap-2">
-            <div className="flex items-center gap-1">
+          <div className="grid w-44 min-w-0 max-w-full gap-2">
+            <div className="flex min-w-0 items-center gap-1">
               <Input
                 className="h-8 min-w-0 flex-1 px-2 text-center tabular-nums text-foreground"
                 inputMode="numeric"
@@ -115,11 +135,12 @@ export const PaginationBar = React.memo(function PaginationBar({
                 type="button"
                 variant="outline"
                 size="sm"
-                className="shrink-0"
+                className="min-w-0 max-w-1/2 shrink-0"
+                title={uiText("跳转")}
                 disabled={!valid || target === page}
                 onClick={jump}
               >
-                {uiText("跳转")}
+                <ActionLabel icon={CornerDownRight}>{uiText("跳转")}</ActionLabel>
               </Button>
             </div>
             {!valid && (

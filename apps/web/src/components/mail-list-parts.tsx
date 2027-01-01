@@ -1,4 +1,5 @@
 import * as React from "react"
+import { ActionLabel } from "@/components/action-label"
 import { ScrollArea } from "@/components/ui/scroll-area"
 import {
   Check,
@@ -191,12 +192,12 @@ export function MailReaderNavigation({
   const arrow = {
     ...button,
     size: showLabels ? "sm" : "icon",
-    className: layout === "desktop" ? "size-8" : undefined,
+    className: showLabels ? "min-w-0 max-w-full" : layout === "desktop" ? "size-8" : undefined,
   } as const
   return (
     <div
       className={cn(
-        "flex max-w-full flex-wrap items-center",
+        "flex min-w-0 max-w-full flex-wrap items-center",
         mobile ? "gap-1 @xs/reader:gap-2" : "gap-1.5 @4xl/reader:gap-2",
         showLabels && "ml-auto"
       )}
@@ -209,7 +210,7 @@ export function MailReaderNavigation({
         onClick={() => previousMessage && onSelect(previousMessage.id, previousMessage)}
       >
         <ChevronLeft />
-        {showLabels && uiText("上一封")}
+        {showLabels && <span className="truncate">{uiText("上一封")}</span>}
       </Button>
       <Button
         {...arrow}
@@ -219,13 +220,15 @@ export function MailReaderNavigation({
         onClick={() => nextMessage && onSelect(nextMessage.id, nextMessage)}
       >
         <ChevronRight />
-        {showLabels && uiText("下一封")}
+        {showLabels && <span className="truncate">{uiText("下一封")}</span>}
       </Button>
       {nextUnread && (
         <Button
           {...button}
           size={mobile ? "icon" : "sm"}
-          className={mobile ? undefined : "max-w-full @max-xl/reader:size-8 @max-xl/reader:p-0"}
+          className={
+            mobile ? undefined : "min-w-0 max-w-full @max-xl/reader:size-8 @max-xl/reader:p-0"
+          }
           title={uiText("本页下一封未读 · {0}", [nextUnread.subject || uiText("(无主题)")])}
           aria-label={uiText("本页下一封未读")}
           onClick={() => onSelect(nextUnread.id, nextUnread)}
@@ -282,17 +285,22 @@ export function DetailSkeleton({ compact = false }: { compact?: boolean }) {
 }
 
 export function MailStateButton({
-  icon: Icon,
+  icon,
   children,
+  "aria-busy": busy,
   ...props
-}: Pick<React.ComponentProps<typeof Button>, "type" | "onClick" | "disabled"> & {
+}: Pick<React.ComponentProps<typeof Button>, "type" | "onClick" | "disabled" | "aria-busy"> & {
   icon: LucideIcon
   children: string
 }) {
   return (
-    <Button variant="outline" size="sm" className="min-w-0 max-w-full" {...props}>
-      <Icon aria-hidden="true" />
-      <span className="truncate">{children}</span>
+    <Button variant="outline" size="sm" className="min-w-0 max-w-full" aria-busy={busy} {...props}>
+      <ActionLabel
+        icon={icon}
+        pendingText={busy === true || busy === "true" ? children : undefined}
+      >
+        {children}
+      </ActionLabel>
     </Button>
   )
 }

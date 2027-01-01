@@ -2,7 +2,7 @@ import { uiText, useLanguage as useUiLanguage } from "@/lib/language"
 import * as React from "react"
 import { parseRuleSizeBytes } from "@/lib/rule-size"
 import { useQuery } from "@tanstack/react-query"
-import { Info, Plus, X } from "lucide-react"
+import { Info, Plus, Trash2, X } from "lucide-react"
 import {
   api,
   ForwardAddress,
@@ -421,7 +421,7 @@ export default function RuleForm({
           disabled={creating}
           onClick={() => onOpenChange(false)}
         >
-          <span className="truncate">{uiText("取消")}</span>
+          <ActionLabel icon={X}>{uiText("取消")}</ActionLabel>
         </Button>
         <Button type="submit" disabled={!canCreate}>
           <ActionLabel icon={Plus} pendingText={creating ? uiText("创建中...") : undefined}>
@@ -457,13 +457,12 @@ function RuleRowControls({
         onClick={onRemove}
         disabled={removeDisabled}
       >
-        <X aria-hidden="true" />
+        <Trash2 aria-hidden="true" />
       </Button>
       <Button
         type="button"
         variant="outline"
         size="icon"
-        className="text-brand-strong"
         aria-label={addLabel}
         title={addLabel}
         onClick={onAdd}

@@ -148,7 +148,7 @@ function CollectionRetry({ fetching, retry }: { fetching: boolean; retry: () => 
       <div role="alert" className="text-sm wrap-anywhere text-destructive">
         {uiText("无法加载统一收件设置")}
       </div>
-      <AdminRetryButton disabled={fetching} onClick={() => retry()} />
+      <AdminRetryButton aria-busy={fetching} disabled={fetching} onClick={() => retry()} />
     </div>
   )
 }
@@ -379,6 +379,7 @@ const DeliveryJobs = memo(function DeliveryJobs({ mailboxId }: { mailboxId: stri
   if (failed.isError || pending.isError)
     return (
       <AdminRetryAlert
+        aria-busy={failed.isFetching || pending.isFetching}
         disabled={failed.isFetching || pending.isFetching}
         onClick={() => {
           void failed.refetch()

@@ -1,6 +1,6 @@
 import { useState } from "react"
 import { useIsMutating, useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
-import { Bell, MailCheck } from "lucide-react"
+import { Bell, ChevronLeft, ChevronRight, MailCheck } from "lucide-react"
 import { ActionLabel } from "@/components/action-label"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
@@ -19,6 +19,8 @@ import { formatDateTimeFull } from "@/lib/utils"
 
 const pageSize = 5
 const mutationKey = ["notifications", "read"]
+const navigationButtonClassName =
+  "min-w-0 max-w-full @max-[14rem]/notifications:size-8 @max-[14rem]/notifications:p-0 @max-[14rem]/notifications:[&>span]:hidden"
 
 export function ShareNotifications() {
   const { generation, expired } = useAuthSession()
@@ -84,7 +86,11 @@ function ShareNotificationList({ generation }: { generation: number }) {
   }
   if (notices.isSuccess && !visible.length && !cursor && !hasNext) return null
   return (
-    <section aria-label={uiText("共享通知")} className="space-y-2 border-y py-4" aria-busy={busy}>
+    <section
+      aria-label={uiText("共享通知")}
+      className="@container/notifications space-y-2 border-y py-4"
+      aria-busy={busy}
+    >
       <div className="flex flex-wrap items-center gap-2 text-sm font-semibold">
         <Bell className="h-4 w-4" />
         {uiText("共享通知")}
@@ -114,6 +120,7 @@ function ShareNotificationList({ generation }: { generation: number }) {
       {notices.isError && (
         <ProfileRetryAlert
           className="justify-start text-destructive"
+          aria-busy={notices.isFetching}
           disabled={busy}
           onRetry={() => void notices.refetch()}
         >
@@ -146,26 +153,32 @@ function ShareNotificationList({ generation }: { generation: number }) {
           </Button>
         ))}
       {(cursor || page > 0 || hasNext) && (
-        <div className="flex flex-wrap items-center justify-end gap-2 [&>button]:max-w-full">
+        <div className="flex min-w-0 max-w-full flex-wrap items-center justify-end gap-2 @max-[14rem]/notifications:justify-between">
           <Button
             type="button"
             size="sm"
             variant="outline"
+            className={navigationButtonClassName}
+            aria-label={uiText("上一页通知")}
+            title={uiText("上一页通知")}
             disabled={writing || (!cursor && !page)}
             onClick={() => (cursor ? setCursors(cursors.slice(0, -1)) : setLegacyPage(page - 1))}
           >
-            <span className="truncate">{uiText("上一页通知")}</span>
+            <ActionLabel icon={ChevronLeft}>{uiText("上一页通知")}</ActionLabel>
           </Button>
           <Button
             type="button"
             size="sm"
             variant="outline"
+            className={navigationButtonClassName}
+            aria-label={uiText("下一页通知")}
+            title={uiText("下一页通知")}
             disabled={busy || !notices.isSuccess || !hasNext}
             onClick={() =>
               legacy ? setLegacyPage(page + 1) : next && setCursors([...cursors, next])
             }
           >
-            <span className="truncate">{uiText("下一页通知")}</span>
+            <ActionLabel icon={ChevronRight}>{uiText("下一页通知")}</ActionLabel>
           </Button>
         </div>
       )}

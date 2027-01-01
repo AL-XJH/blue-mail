@@ -179,7 +179,7 @@ func (w *webdavUploader) put(ctx context.Context, name string, body *io.SectionR
 	// Do not log or retain remote bodies, even when they claim to be errors.
 	// A server may echo the Authorization header, query, or credential material.
 	if response.StatusCode != http.StatusCreated && response.StatusCode != http.StatusNoContent && response.StatusCode != http.StatusOK {
-		return statusError(response.StatusCode)
+		return webdavResponseError(response)
 	}
 	return nil
 }

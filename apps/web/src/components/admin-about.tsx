@@ -1,4 +1,5 @@
 import * as React from "react"
+import { ActionLabel } from "@/components/action-label"
 import { Button } from "@/components/ui/button"
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
 import { uiMessage, uiText, useLanguage as useUiLanguage } from "@/lib/language"
@@ -95,9 +96,8 @@ export default function AboutProjectCard() {
               )}
             </div>
           ) : (
-            <Button type="button" variant="outline" disabled>
-              <GitBranch />
-              {uiText("未发布版本")}
+            <Button type="button" variant="outline" className="min-w-0 max-w-full" disabled>
+              <ActionLabel icon={GitBranch}>{uiText("未发布版本")}</ActionLabel>
             </Button>
           )}
         </AboutRow>
@@ -113,45 +113,40 @@ export default function AboutProjectCard() {
           </Button>
         </AboutRow>
         <AboutRow label={uiText("交流")}>
-          <div className="flex flex-wrap gap-3">
-            <Button variant="outline" className="max-w-full" asChild>
+          <div className="flex min-w-0 max-w-full flex-wrap gap-3">
+            <Button variant="outline" className="min-w-0 max-w-full" asChild>
               <a href={projectRepositoryUrl} target="_blank" rel="noreferrer">
-                <GitBranch />
-                GitHub
+                <ActionLabel icon={GitBranch}>GitHub</ActionLabel>
               </a>
             </Button>
-            <Button variant="outline" className="max-w-full" asChild>
+            <Button variant="outline" className="min-w-0 max-w-full" asChild>
               <a href={`${projectRepositoryUrl}/issues`} target="_blank" rel="noreferrer">
-                <Bug />
-                {uiText("问题反馈")}
+                <ActionLabel icon={Bug}>{uiText("问题反馈")}</ActionLabel>
               </a>
             </Button>
           </div>
         </AboutRow>
         <AboutRow label={uiText("支持")}>
-          <Button variant="outline" className="max-w-full" asChild>
+          <Button variant="outline" className="min-w-0 max-w-full" asChild>
             <a href={projectRepositoryUrl} target="_blank" rel="noreferrer">
-              <Star />
-              {uiText("给项目点 Star")}
+              <ActionLabel icon={Star}>{uiText("给项目点 Star")}</ActionLabel>
             </a>
           </Button>
         </AboutRow>
         <AboutRow label={uiText("帮助")}>
-          <div className="flex flex-wrap gap-3">
-            <Button variant="outline" className="max-w-full" asChild>
+          <div className="flex min-w-0 max-w-full flex-wrap gap-3">
+            <Button variant="outline" className="min-w-0 max-w-full" asChild>
               <a href={`${projectRepositoryUrl}#readme`} target="_blank" rel="noreferrer">
-                <BookOpen />
-                {uiText("项目文档")}
+                <ActionLabel icon={BookOpen}>{uiText("项目文档")}</ActionLabel>
               </a>
             </Button>
-            <Button variant="outline" className="max-w-full" asChild>
+            <Button variant="outline" className="min-w-0 max-w-full" asChild>
               <a
                 href={`${projectRepositoryUrl}/blob/main/LICENSE`}
                 target="_blank"
                 rel="noreferrer"
               >
-                <Scale />
-                {uiText("开源协议")}
+                <ActionLabel icon={Scale}>{uiText("开源协议")}</ActionLabel>
               </a>
             </Button>
           </div>

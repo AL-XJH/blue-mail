@@ -544,6 +544,7 @@ func (a *App) processLocalJobs(ctx context.Context, jobs []localDeliveryJob) {
 const localDeliveryMaxAttempts = 8
 const localDeliveryLeaseDuration = 5 * time.Minute
 const localDeliveryLeaseRenewInterval = localDeliveryLeaseDuration / 3
+const localDeliveryScanInterval = 5 * time.Second
 
 const localDeliveryPollSQL = `SELECT id FROM (
  SELECT id,created_at FROM (SELECT id,created_at FROM local_delivery_jobs WHERE status='queued' AND next_attempt_at<=? ORDER BY created_at LIMIT 50) AS ready
@@ -553,46 +554,16 @@ const localDeliveryPollSQL = `SELECT id FROM (
 const localDeliveryCleanupSQL = `DELETE FROM local_delivery_jobs WHERE status IN ('delivered','failed') AND updated_at<?`
 
 func (a *App) localDeliveryWorker(ctx context.Context) {
-	ticker := time.NewTicker(5 * time.Second)
+	ticker := time.NewTicker(localDeliveryScanInterval)
 	defer ticker.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			now := localDeliveryTimestamp(a.now())
-			rows, err := a.db.QueryContext(ctx, localDeliveryPollSQL, now, now)
-			if err != nil {
-				if ctx.Err() == nil {
-					// 查询失败以前完全静默：本地投递卡住时看不出是队列坏了还是没任务。
-					a.log.Warn("failed to load local delivery jobs", "error", err)
-				}
-				continue
-			}
-			ids := []string{}
-			var scanErr error
-			for rows.Next() {
-				var id string
-				if err := rows.Scan(&id); err != nil {
-					if scanErr == nil {
-						scanErr = err
-					}
-					continue
-				}
-				ids = append(ids, id)
-			}
-			if err := rows.Err(); err != nil && scanErr == nil {
-				scanErr = err
-			}
-			rows.Close()
-			if scanErr != nil {
-				a.log.Warn("failed to scan local delivery jobs", "error", scanErr)
-			}
-			for _, id := range ids {
-				if ctx.Err() != nil {
-					return
-				}
-				a.processLocalDelivery(ctx, id)
+			a.processDueLocalDeliveries(ctx)
+			if ctx.Err() != nil {
+				return
 			}
 			// Terminal jobs keep metadata for diagnostics, never indefinite message bodies.
 			cutoff := localDeliveryTimestamp(a.now().UTC().Add(-30 * 24 * time.Hour))
@@ -601,16 +572,68 @@ func (a *App) localDeliveryWorker(ctx context.Context) {
 	}
 }
 
-func (a *App) processLocalDelivery(ctx context.Context, id string) {
+func (a *App) processDueLocalDeliveries(ctx context.Context) {
+	started := time.Now()
+	for ctx.Err() == nil {
+		// Finish the batch before yielding. Failed claims must not spin on the
+		// same candidates while another worker or the database makes no progress.
+		if !a.processLocalDeliveryBatch(ctx) || time.Since(started) >= localDeliveryScanInterval {
+			return
+		}
+	}
+}
+
+func (a *App) processLocalDeliveryBatch(ctx context.Context) bool {
+	now := localDeliveryTimestamp(a.now())
+	rows, err := a.db.QueryContext(ctx, localDeliveryPollSQL, now, now)
+	if err != nil {
+		if ctx.Err() == nil {
+			a.log.Warn("failed to load local delivery jobs", "error", err)
+		}
+		return false
+	}
+	ids := []string{}
+	var scanErr error
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			if scanErr == nil {
+				scanErr = err
+			}
+			continue
+		}
+		ids = append(ids, id)
+	}
+	if err := rows.Err(); err != nil && scanErr == nil {
+		scanErr = err
+	}
+	rows.Close()
+	if scanErr != nil {
+		a.log.Warn("failed to scan local delivery jobs", "error", scanErr)
+	}
+	claimed := false
+	for _, id := range ids {
+		if ctx.Err() != nil {
+			return false
+		}
+		if a.processLocalDelivery(ctx, id) {
+			claimed = true
+		}
+	}
+	return scanErr == nil && len(ids) == 50 && claimed
+}
+
+// Report whether the claim succeeded so a scan can stop on an unchanged batch.
+func (a *App) processLocalDelivery(ctx context.Context, id string) bool {
 	token := newID("lease")
 	now := a.now().UTC()
 	stamp := localDeliveryTimestamp(now)
 	res, err := a.db.ExecContext(ctx, "UPDATE local_delivery_jobs SET status='sending',lease_token=?,lease_until=?,attempts=attempts+1,updated_at=? WHERE id=? AND ((status='queued' AND next_attempt_at<=?) OR (status='sending' AND lease_until<=?))", token, localDeliveryTimestamp(now.Add(localDeliveryLeaseDuration)), stamp, id, stamp, stamp)
 	if err != nil {
-		return
+		return false
 	}
 	if n, _ := res.RowsAffected(); n != 1 {
-		return
+		return false
 	}
 	deliveryCtx, cancelDelivery := context.WithCancel(ctx)
 	stopRenewal := make(chan struct{})
@@ -640,7 +663,7 @@ func (a *App) processLocalDelivery(ctx context.Context, id string) {
 	cancelDelivery()
 	<-renewalDone
 	if err == nil {
-		return
+		return true
 	}
 	// 停机也要在有限时间内写回明确的失败。只有父上下文取消导致的中断
 	// 才退还本次尝试，续租失败仍按正常退避处理。已提交的副本保留 message_id。
@@ -654,7 +677,7 @@ func (a *App) processLocalDelivery(ctx context.Context, id string) {
     WHERE id=? AND status='sending' AND lease_token=? AND attempts>0`, finished, finished, id, token); releaseErr != nil {
 			a.log.Warn("failed to release interrupted local delivery", "job_id", id, "error", releaseErr)
 		}
-		return
+		return true
 	}
 	// Never persist raw errors containing addresses, message bodies, or file paths.
 	code := localDeliveryErrorFailed
@@ -671,7 +694,7 @@ func (a *App) processLocalDelivery(ctx context.Context, id string) {
 			if _, ue := a.db.ExecContext(ctx, "UPDATE local_delivery_jobs SET status='queued',next_attempt_at=?,last_error=?,lease_token='',lease_until='',updated_at=? WHERE id=? AND lease_token=?", localDeliveryTimestamp(retryAt), code, localDeliveryTimestamp(a.now().UTC()), id, token); ue != nil {
 				a.log.Warn("failed to release local delivery lease", "job_id", id, "error", ue)
 			}
-			return
+			return true
 		}
 	}
 	status := "queued"
@@ -697,9 +720,10 @@ func (a *App) processLocalDelivery(ctx context.Context, id string) {
 				a.log.Warn("failed to release local delivery after receipt error", "job_id", id, "error", releaseErr)
 			}
 		}
-		return
+		return true
 	}
 	a.log.Warn("local delivery deferred", "job_id", id, "status", status, "reason", code)
+	return true
 }
 
 // 与成功路径一致，SQLite 上所有失败回执和任务终态在同一事务内写入。

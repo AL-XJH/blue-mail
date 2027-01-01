@@ -1,7 +1,9 @@
 import { adminApi } from "@/lib/admin-api"
 import * as React from "react"
 import { useQuery, type UseInfiniteQueryResult } from "@tanstack/react-query"
+import { ChevronDown } from "lucide-react"
 import { uiText } from "@/lib/language"
+import { ActionLabel } from "@/components/action-label"
 import { AdminRetryButton, Empty, ListSkeleton } from "@/components/admin-fields"
 import { RefreshIcon } from "@/components/refresh-icon"
 import { Button } from "@/components/ui/button"
@@ -34,6 +36,7 @@ export function RefreshActivity({ query, pending }: { query: ActivityQuery; pend
       size="icon"
       className="shrink-0"
       aria-label={label}
+      aria-busy={refreshing}
       title={label}
       disabled={pending || query.isFetching}
       onClick={() => void query.refetch({ cancelRefetch: false })}
@@ -68,6 +71,7 @@ export function ActivityFooter({
               : uiText("无法加载{0}", [name])}
         </span>
         <AdminRetryButton
+          aria-busy={query.isFetching}
           disabled={pending || query.isFetching}
           onClick={() =>
             nextFailed
@@ -82,14 +86,21 @@ export function ActivityFooter({
   }
   if (!query.hasNextPage) return hasRows ? null : <Empty text={uiText("暂无{0}", [name])} />
   return (
-    <div className="flex justify-center">
+    <div className="flex min-w-0 max-w-full justify-center">
       <Button
         variant="outline"
         size="sm"
+        className="min-w-0 max-w-full"
+        aria-busy={query.isFetchingNextPage}
         disabled={pending || query.isFetching}
         onClick={() => void query.fetchNextPage({ cancelRefetch: false })}
       >
-        {query.isFetchingNextPage ? uiText("加载中...") : uiText("加载更多")}
+        <ActionLabel
+          icon={ChevronDown}
+          pendingText={query.isFetchingNextPage ? uiText("加载中...") : undefined}
+        >
+          {uiText("加载更多")}
+        </ActionLabel>
       </Button>
     </div>
   )

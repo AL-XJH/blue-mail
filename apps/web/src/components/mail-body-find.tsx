@@ -315,7 +315,7 @@ export default function MailBodyFind({
           variant="outline"
           size="sm"
           aria-expanded={quotes === "expanded"}
-          className="min-w-29 gap-1 px-1.5"
+          className="min-w-0 max-w-full gap-1 px-1.5"
           onClick={() => {
             doc?.querySelectorAll<HTMLDetailsElement>(mailQuoteSelector).forEach((item) => {
               item.open = quotes === "collapsed"
@@ -326,11 +326,13 @@ export default function MailBodyFind({
           <ChevronDown
             aria-hidden
             className={cn(
-              "transition-transform motion-reduce:transition-none",
+              "motion-safe:transition-transform",
               quotes === "expanded" && "rotate-180"
             )}
           />
-          {uiText(quotes === "collapsed" ? "展开原邮件查找" : "收起原邮件")}
+          <span className="truncate">
+            {uiText(quotes === "collapsed" ? "展开原邮件查找" : "收起原邮件")}
+          </span>
         </Button>
       )}
       {terms && terms.length > 1 && (
@@ -343,11 +345,11 @@ export default function MailBodyFind({
             <Button
               type="button"
               key={item}
-              variant="ghost"
+              variant={item === term ? "secondary" : "ghost"}
               size="sm"
               title={item}
               aria-current={item === term || undefined}
-              className="max-w-[75%] shrink-0 px-2 focus-visible:ring-inset aria-current:border-brand/35 aria-current:bg-brand-soft aria-current:text-brand-strong"
+              className="min-w-0 max-w-[75%] shrink-0 px-2 focus-visible:ring-inset forced-colors:aria-current:border-[ButtonText] forced-colors:aria-current:underline"
               onClick={() => {
                 setFollowingFragment(false)
                 search.setInput(item, true)

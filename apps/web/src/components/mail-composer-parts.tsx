@@ -3,14 +3,20 @@ import {
   ChevronDown,
   CircleAlert,
   Clock3,
+  Copy,
   Image,
   Link,
+  MoveRight,
   PencilLine,
   RotateCcw,
+  Save,
   Search,
   SearchX,
+  Trash2,
+  X,
 } from "lucide-react"
 
+import { ActionLabel } from "@/components/action-label"
 import { Button } from "@/components/ui/button"
 import {
   Dialog,
@@ -79,10 +85,10 @@ export const RejectedAttachments = React.memo(function RejectedAttachments({
               type="button"
               variant="ghost"
               size="sm"
-              className="ml-auto max-w-full px-2"
+              className="ml-auto min-w-0 max-w-full px-2"
               onClick={() => onResolve("all", false)}
             >
-              <span className="truncate">{uiText("全部忽略")}</span>
+              <ActionLabel icon={X}>{uiText("全部忽略")}</ActionLabel>
             </Button>
           )}
         </div>
@@ -101,29 +107,28 @@ export const RejectedAttachments = React.memo(function RejectedAttachments({
                     {problem && <span className="ml-2 text-warning-strong">{problem}</span>}
                   </span>
                 </div>
-                <div className="ml-auto flex max-w-full flex-wrap items-center justify-end gap-1">
+                <div className="ml-auto flex min-w-0 max-w-full flex-wrap items-center justify-end gap-1">
                   {!problem && (
                     <Button
                       type="button"
                       size="sm"
                       variant="outline"
-                      className="max-w-full px-2"
+                      className="min-w-0 max-w-full px-2"
                       aria-label={uiText("重试添加 {0}", [file.name])}
                       onClick={() => onResolve(index, true)}
                     >
-                      <RotateCcw aria-hidden="true" />
-                      <span className="truncate">{uiText("重试添加")}</span>
+                      <ActionLabel icon={RotateCcw}>{uiText("重试添加")}</ActionLabel>
                     </Button>
                   )}
                   <Button
                     type="button"
                     size="sm"
                     variant="ghost"
-                    className="max-w-full px-2"
+                    className="min-w-0 max-w-full px-2"
                     aria-label={uiText("忽略 {0}", [file.name])}
                     onClick={() => onResolve(index, false)}
                   >
-                    <span className="truncate">{uiText("忽略")}</span>
+                    <ActionLabel icon={X}>{uiText("忽略")}</ActionLabel>
                   </Button>
                 </div>
               </div>
@@ -135,10 +140,10 @@ export const RejectedAttachments = React.memo(function RejectedAttachments({
                 type="button"
                 variant="link"
                 size="sm"
-                className="h-auto min-h-8 max-w-full wrap-anywhere whitespace-normal"
+                className="min-w-0 max-w-full"
                 onClick={() => setVisible(visible + 20)}
               >
-                {uiText("显示更多")}
+                <ActionLabel icon={ChevronDown}>{uiText("显示更多")}</ActionLabel>
               </Button>
             </div>
           )}
@@ -197,7 +202,7 @@ export function ComposeField({
 const recipientLabels = { to: "收件人", cc: "抄送", bcc: "密送" }
 
 export const recipientToggleClass =
-  "max-w-full px-2 aria-pressed:border-brand/30 aria-pressed:bg-brand-soft aria-pressed:text-brand-strong aria-pressed:hover:bg-brand-soft aria-pressed:hover:text-brand-strong forced-colors:aria-pressed:underline"
+  "min-w-0 max-w-full px-2 forced-colors:aria-pressed:border-[ButtonText] forced-colors:aria-pressed:underline"
 
 export function RecipientReview({
   to,
@@ -319,11 +324,11 @@ export function RecipientReview({
               type="button"
               size="sm"
               className={recipientToggleClass}
-              variant="outline"
+              variant={duplicatesOnly ? "secondary" : "outline"}
               aria-pressed={duplicatesOnly}
               onClick={() => updateFilter(query, !duplicatesOnly)}
             >
-              <span className="truncate">{uiText("只看重复")}</span>
+              <ActionLabel icon={Copy}>{uiText("只看重复")}</ActionLabel>
             </Button>
           )}
           <span
@@ -342,13 +347,13 @@ export function RecipientReview({
               type="button"
               size="sm"
               variant="ghost"
-              className="ml-auto max-w-full px-2"
+              className="ml-auto min-w-0 max-w-full px-2"
               onClick={() => {
                 updateFilter("", false)
                 searchRef.current?.focus()
               }}
             >
-              <span className="truncate">{uiText("清除筛选")}</span>
+              <ActionLabel icon={X}>{uiText("清除筛选")}</ActionLabel>
             </Button>
           )}
         </div>
@@ -381,10 +386,12 @@ export function RecipientReview({
               type="button"
               variant="link"
               size="sm"
-              className="h-auto min-h-8 max-w-full wrap-anywhere whitespace-normal"
+              className="min-w-0 max-w-full"
               onClick={() => setLimit(limit + 50)}
             >
-              {uiText("显示更多（剩余 {0} 项）", [visible.length - limit])}
+              <ActionLabel icon={ChevronDown}>
+                {uiText("显示更多（剩余 {0} 项）", [visible.length - limit])}
+              </ActionLabel>
             </Button>
           )}
         </div>
@@ -433,32 +440,34 @@ const RecipientReviewRow = React.memo(function RecipientReviewRow({
           {!valid && <span className="text-destructive">{uiText("格式不完整")}</span>}
           {duplicate && <span className="text-warning-strong">{uiText("重复")}</span>}
         </Button>
-        <div className="flex max-w-full flex-wrap justify-end gap-1">
+        <div className="flex min-w-0 max-w-full flex-wrap justify-end gap-1">
           {canMove && (
             <Button
               type="button"
               variant="outline"
               size="sm"
-              className="max-w-full px-2"
+              className="min-w-0 max-w-full px-2"
               aria-expanded={moving}
               aria-label={uiText("移动{0}中的 {1}", [uiText(recipientLabels[range.name]), address])}
               onClick={() => setMoving(moving ? undefined : item)}
             >
-              <span className="truncate">{uiText(moving ? "取消" : "移动")}</span>
+              <ActionLabel icon={moving ? X : MoveRight}>
+                {uiText(moving ? "取消" : "移动")}
+              </ActionLabel>
             </Button>
           )}
           <Button
             type="button"
             variant="destructive"
             size="sm"
-            className="max-w-full px-2"
+            className="min-w-0 max-w-full px-2"
             aria-label={uiText("从{0}移除 {1}", [uiText(recipientLabels[range.name]), address])}
             onClick={() => {
               setMoving(undefined)
               onRemove(item)
             }}
           >
-            <span className="truncate">{uiText("移除")}</span>
+            <ActionLabel icon={Trash2}>{uiText("移除")}</ActionLabel>
           </Button>
         </div>
       </div>
@@ -471,7 +480,7 @@ const RecipientReviewRow = React.memo(function RecipientReviewRow({
               {uiText("移出密送后，普通群发时其他收件人可见此地址。")}
             </p>
           )}
-          <div className="flex flex-wrap gap-1">
+          <div className="flex min-w-0 flex-wrap gap-1">
             {(["to", "cc", "bcc"] as const).map(
               (target) =>
                 target !== range.name && (
@@ -480,16 +489,16 @@ const RecipientReviewRow = React.memo(function RecipientReviewRow({
                     type="button"
                     variant="ghost"
                     size="sm"
-                    className="max-w-full px-2"
+                    className="min-w-0 max-w-full px-2"
                     onClick={() => {
                       setMoving(undefined)
                       setOpen(false)
                       onMove(item, target)
                     }}
                   >
-                    <span className="truncate">
+                    <ActionLabel icon={MoveRight}>
                       {uiText("移至{0}", [uiText(recipientLabels[target])])}
-                    </span>
+                    </ActionLabel>
                   </Button>
                 )
             )}
@@ -547,7 +556,7 @@ export function RenameAttachmentDialog({
           }}
         >
           <form
-            className="grid gap-4"
+            className="grid min-w-0 gap-4"
             onSubmit={(event) => {
               event.preventDefault()
               event.stopPropagation()
@@ -577,11 +586,20 @@ export function RenameAttachmentDialog({
               </p>
             </div>
             <DialogFooter>
-              <Button type="button" variant="outline" onClick={() => setEditing(undefined)}>
-                {uiText("取消")}
+              <Button
+                type="button"
+                variant="outline"
+                className="min-w-0"
+                onClick={() => setEditing(undefined)}
+              >
+                <ActionLabel icon={X}>{uiText("取消")}</ActionLabel>
               </Button>
-              <Button type="submit" disabled={!!error || value.trim() === file.name}>
-                {uiText("重命名")}
+              <Button
+                type="submit"
+                className="min-w-0"
+                disabled={!!error || value.trim() === file.name}
+              >
+                <ActionLabel icon={Save}>{uiText("重命名")}</ActionLabel>
               </Button>
             </DialogFooter>
           </form>
@@ -714,11 +732,10 @@ function DeferredScheduleForm(props: React.ComponentProps<ScheduleModule["defaul
   return <loaded.default {...props} />
 }
 
-export const activeToolClass =
-  "border-brand/35 bg-brand-soft text-icon-selected shadow-[var(--control-shadow)] hover:bg-brand-soft hover:text-icon-selected"
+export const activeToolClass = "forced-colors:border-current forced-colors:underline"
 
 export const toolbarTextClass =
-  "w-8 shrink-0 px-0 text-icon-muted hover:text-icon-hover focus-visible:text-icon-hover @xl/composer:w-auto @xl/composer:px-2"
+  "w-8 min-w-0 max-w-full shrink-0 px-0 @xl/composer:w-auto @xl/composer:px-2"
 
 export function ToolbarTextButton({
   label,
@@ -738,9 +755,14 @@ export function ToolbarTextButton({
   return (
     <Button
       type="button"
-      variant="ghost"
+      variant={active ? "secondary" : "ghost"}
       size="sm"
-      className={cn(toolbarTextClass, active && activeToolClass)}
+      className={cn(
+        toolbarTextClass,
+        active
+          ? activeToolClass
+          : "text-icon-muted hover:text-icon-hover focus-visible:text-icon-hover"
+      )}
       title={uiText(label)}
       aria-label={uiText(label)}
       aria-pressed={active || undefined}
@@ -749,7 +771,7 @@ export function ToolbarTextButton({
       disabled={disabled}
     >
       {icon}
-      <span className="hidden @xl/composer:inline">{uiText(label)}</span>
+      <span className="hidden truncate @xl/composer:inline">{uiText(label)}</span>
     </Button>
   )
 }
@@ -851,11 +873,20 @@ export function InsertContentDialog({
               />
             </div>
           )}
-          <DialogFooter className="flex-row justify-end border-t pt-3 [&>button]:flex-1 sm:[&>button]:flex-none">
-            <Button type="button" variant="outline" onClick={() => onOpenChange(false)}>
-              {uiText("取消")}
+          <DialogFooter className="flex-row flex-wrap justify-end border-t pt-3 [&>button]:flex-1 sm:[&>button]:flex-none">
+            <Button
+              type="button"
+              variant="outline"
+              className="min-w-0"
+              onClick={() => onOpenChange(false)}
+            >
+              <ActionLabel icon={X}>{uiText("取消")}</ActionLabel>
             </Button>
-            <Button type="submit">{state?.editing ? uiText("更新") : uiText("插入")}</Button>
+            <Button type="submit" className="min-w-0">
+              <ActionLabel icon={state?.editing ? Save : kind === "link" ? Link : Image}>
+                {state?.editing ? uiText("更新") : uiText("插入")}
+              </ActionLabel>
+            </Button>
           </DialogFooter>
         </form>
       </DialogContent>
@@ -881,7 +912,7 @@ export function ToolbarButton({
   return (
     <Button
       type="button"
-      variant="ghost"
+      variant={active ? "secondary" : "ghost"}
       size="icon"
       className={cn("size-8", active && activeToolClass)}
       title={uiText(label)}

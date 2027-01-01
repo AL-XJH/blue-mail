@@ -141,7 +141,7 @@ export function ProfileRuleList({
       </CardHeader>
       <CardContent className="space-y-3">
         {failed && (
-          <ProfileRetryAlert disabled={retrying} onRetry={onRetry}>
+          <ProfileRetryAlert aria-busy={retrying} disabled={retrying} onRetry={onRetry}>
             {items.length ? uiText("刷新失败，以下为上次加载的规则。") : uiText("无法加载收件规则")}
           </ProfileRetryAlert>
         )}

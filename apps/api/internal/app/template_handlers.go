@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"html"
 	"io"
 	"net/http"
@@ -16,6 +17,7 @@ import (
 )
 
 const smtpTestTemplateKey = "smtp_test"
+const maxMailTemplateBytes = 256 << 10
 
 type MailTemplate struct {
 	Key       string     `json:"key"`
@@ -268,6 +270,14 @@ func (a *App) normalizeMailTemplate(key string, req mailTemplateUpdate) (MailTem
 	return MailTemplate{Key: key, Subject: subject, BodyText: bodyText, BodyHTML: bodyHTML}, nil
 }
 
+func validateMailTemplateSize(tpl MailTemplate) error {
+	size := len(tpl.Subject) + len(tpl.BodyText) + len(tpl.BodyHTML)
+	if size > maxMailTemplateBytes {
+		return fmt.Errorf("template too large: %d bytes (limit %d bytes)", size, maxMailTemplateBytes)
+	}
+	return nil
+}
+
 // Keep plainMailHTML's direction and wrapping in a scoped stylesheet too.
 // Preview and incoming mail strip those two inline properties. An explicit
 // body also keeps the reader from dropping the stylesheet as a fragment.
@@ -343,10 +353,9 @@ func (a *App) handlePreviewMailTemplate(w http.ResponseWriter, r *http.Request) 
 			return
 		}
 	}
-	// Stored templates predate the preview size limit. Bound placeholder
-	// expansion for those templates too, without changing the save limit.
-	if len(tpl.Subject)+len(tpl.BodyText)+len(tpl.BodyHTML) > 256<<10 {
-		respondError(w, http.StatusRequestEntityTooLarge, "template too large to preview")
+	// Include templates saved before normalized content sizes were checked.
+	if err := validateMailTemplateSize(tpl); err != nil {
+		respondError(w, http.StatusRequestEntityTooLarge, err.Error())
 		return
 	}
 	cfg := a.config()
@@ -406,6 +415,10 @@ func (a *App) saveMailTemplate(w http.ResponseWriter, r *http.Request, tpl MailT
 	}
 	if revision != nil && *revision != templateView(current).Revision {
 		respondError(w, http.StatusConflict, "邮件模板已更改，请刷新后重试")
+		return
+	}
+	if err := validateMailTemplateSize(tpl); err != nil {
+		respondError(w, http.StatusRequestEntityTooLarge, err.Error())
 		return
 	}
 	tpl.Key = current.Key

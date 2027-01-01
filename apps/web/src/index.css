@@ -17,7 +17,9 @@
 }
 
 @theme inline {
-  --font-sans: "MiSans VF", system-ui, "PingFang SC", "Microsoft YaHei", sans-serif;
+  --font-sans:
+    "Segoe UI Variable Text", "Segoe UI Variable", "Segoe UI", "Microsoft YaHei UI",
+    "Microsoft YaHei", system-ui, -apple-system, "PingFang SC", sans-serif;
   --color-border: hsl(var(--border));
   --color-input: hsl(var(--input));
   --color-ring: hsl(var(--ring));
@@ -184,6 +186,10 @@
   .ui-badge:focus-visible {
     outline: 2px solid CanvasText;
     outline-offset: 2px;
+  }
+  .mail-star-hover[aria-pressed="true"] {
+    --star-outline: 1px solid ButtonText;
+    border-color: ButtonText;
   }
 
   .stats-bar-grow,
@@ -362,6 +368,9 @@ html.theme-transition::before {
 /* 悬停与已加星使用不同的颜色，增强对比度时再用轮廓标记已加星。 */
 .mail-star-hover:is(:hover, :focus-visible) {
   color: hsl(var(--icon-hover));
+}
+.mail-star-hover > .lucide {
+  transition: color var(--motion-feedback) var(--ease-out-quart);
 }
 .mail-star-active {
   color: hsl(var(--star));

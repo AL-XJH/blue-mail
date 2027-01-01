@@ -173,6 +173,7 @@ type backupRetentionCandidate struct {
 	ArtifactID         string
 	PublishedAt        time.Time
 	CompletedAt        time.Time
+	LastAttemptAt      time.Time
 	Pending            bool
 }
 
@@ -240,7 +241,7 @@ func (a *App) backupRetentionCandidates(ctx context.Context, current backupJob, 
 				items = append(items, backupRetentionCandidate{
 					RowDigest: sha256.Sum256([]byte(raw)), backupAttempt: job.attempt(), Object: r.ObjectKey, SHA256: job.Artifact.SHA256,
 					ArtifactID: job.Artifact.ID, PublishedAt: job.Artifact.PublishedAt, Bytes: job.Artifact.Bytes,
-					CompletedAt: *r.CompletedAt, Pending: pruned.State != "",
+					CompletedAt: *r.CompletedAt, LastAttemptAt: pruned.At, Pending: pruned.State != "",
 					RecoveryIndexState: r.RecoveryIndexState,
 				})
 			}
@@ -562,9 +563,24 @@ func planBackupRetention(items []backupRetentionCandidate, keep int, artifact ca
 		return nil, protected
 	}
 
-	// 先处理没有历史删除意图的候选，pending 复核排在最后：否则一个永久失败的
-	// 候选每轮都排在最前，更旧的副本永远轮不到，保留策略不收敛。
-	sort.SliceStable(candidates, func(i, j int) bool { return !candidates[i].Pending && candidates[j].Pending })
+	// Prefer fresh deletion work, then retry pending items least recently
+	// attempted first. Legacy receipts without an attempt time come first.
+	sort.SliceStable(candidates, func(i, j int) bool {
+		x, y := &candidates[i], &candidates[j]
+		if x.Pending != y.Pending {
+			return !x.Pending
+		}
+		return x.Pending && x.LastAttemptAt.Before(y.LastAttemptAt)
+	})
+	// Reserve one slot in the bounded batch for retries even when fresh
+	// candidates alone fill the batch. Preserve the order of the other items.
+	retrySlot := backupRetentionBatchSize - 1
+	firstPending := sort.Search(len(candidates), func(i int) bool { return candidates[i].Pending })
+	if firstPending > retrySlot && firstPending < len(candidates) {
+		retry := candidates[firstPending]
+		copy(candidates[retrySlot+1:firstPending+1], candidates[retrySlot:firstPending])
+		candidates[retrySlot] = retry
+	}
 	return candidates, protected
 }
 

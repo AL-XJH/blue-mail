@@ -27,16 +27,18 @@ import {
   Plus,
   Redo2,
   Replace,
+  RotateCcw,
   Signature,
   Smile,
+  Trash2,
   Type,
   Undo2,
-  X,
 } from "lucide-react"
 import { uiText, useLanguage as useUiLanguage } from "@/lib/language"
 import type { Mailbox } from "@/lib/api"
 import { MAX_ATTACHMENT_COUNT, MAX_TOTAL_ATTACHMENT_BYTES } from "@/lib/mail-size"
 import { cn, formatBytes } from "@/lib/utils"
+import { ActionLabel } from "@/components/action-label"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { Badge } from "@/components/ui/badge"
@@ -556,8 +558,14 @@ export const MailBodyComposer = React.memo(function MailBodyComposer({
     <div className="bg-card">
       <ComposerAlert>
         {uiText("邮件预览加载失败。")}
-        <Button type="button" variant="link" size="sm" onClick={() => setFrameFailed(false)}>
-          {uiText("重试")}
+        <Button
+          type="button"
+          variant="outline"
+          size="sm"
+          className="min-w-0 max-w-full"
+          onClick={() => setFrameFailed(false)}
+        >
+          <ActionLabel icon={RotateCcw}>{uiText("重试")}</ActionLabel>
         </Button>
       </ComposerAlert>
     </div>
@@ -644,15 +652,20 @@ export const MailBodyComposer = React.memo(function MailBodyComposer({
           <DropdownMenuTrigger asChild>
             <Button
               type="button"
-              variant="ghost"
+              variant={emojiOpen ? "secondary" : "ghost"}
               size="sm"
-              className={cn(toolbarTextClass, emojiOpen && activeToolClass)}
+              className={cn(
+                toolbarTextClass,
+                emojiOpen
+                  ? activeToolClass
+                  : "text-icon-muted hover:text-icon-hover focus-visible:text-icon-hover"
+              )}
               onMouseDown={(event) => event.preventDefault()}
               title={uiText("表情")}
               aria-label={uiText("表情")}
             >
               <Smile />
-              <span className="hidden @xl/composer:inline">{uiText("表情")}</span>
+              <span className="hidden truncate @xl/composer:inline">{uiText("表情")}</span>
             </Button>
           </DropdownMenuTrigger>
           <DropdownMenuContent align="start" className="w-[min(94vw,19rem)] p-2">
@@ -745,17 +758,19 @@ export const MailBodyComposer = React.memo(function MailBodyComposer({
       </div>
       {quotedHtml && (
         <div className="border-b border-border/70 bg-muted/40">
-          <div className="flex items-center justify-between gap-2 px-3 py-1.5 text-xs leading-5 text-muted-foreground sm:px-6">
-            <span>{uiText("以下是原邮件，发送时原样附带（只读）")}</span>
+          <div className="flex min-w-0 flex-wrap items-center justify-between gap-2 px-3 py-1.5 text-xs leading-5 text-muted-foreground sm:px-6">
+            <span className="min-w-0 flex-1 wrap-anywhere">
+              {uiText("以下是原邮件，发送时原样附带（只读）")}
+            </span>
             {onRemoveQuote && (
               <Button
                 size="sm"
                 type="button"
                 variant="destructive"
-                className="shrink-0 px-2"
+                className="min-w-0 max-w-full shrink-0 px-2"
                 onClick={onRemoveQuote}
               >
-                {uiText("删除")}
+                <ActionLabel icon={Trash2}>{uiText("删除")}</ActionLabel>
               </Button>
             )}
           </div>
@@ -943,7 +958,7 @@ const ComposeAttachments = React.memo(function ComposeAttachments({
           }}
         />
       )}
-      <div className="mb-2 flex flex-wrap items-center justify-between gap-x-2 gap-y-1 text-xs">
+      <div className="mb-2 flex min-w-0 max-w-full flex-wrap items-center justify-between gap-x-2 gap-y-1 text-xs">
         <p
           role="status"
           className="flex min-w-0 items-center gap-1.5 font-medium wrap-anywhere tabular-nums text-muted-foreground"
@@ -961,10 +976,10 @@ const ComposeAttachments = React.memo(function ComposeAttachments({
             type="button"
             size="sm"
             variant="destructive"
-            className="ml-auto max-w-full px-2"
+            className="ml-auto min-w-0 max-w-full px-2"
             onClick={() => removeFiles("all")}
           >
-            <span className="truncate">{uiText("移除全部附件")}</span>
+            <ActionLabel icon={Trash2}>{uiText("移除全部附件")}</ActionLabel>
           </Button>
         )}
       </div>
@@ -974,7 +989,7 @@ const ComposeAttachments = React.memo(function ComposeAttachments({
         </p>
       )}
       {removedFiles && (
-        <div className="mb-2 flex flex-wrap items-center gap-x-2 gap-y-1 rounded-md border border-brand/15 bg-brand-soft px-2 py-1 text-xs">
+        <div className="mb-2 flex min-w-0 max-w-full flex-wrap items-center gap-x-2 gap-y-1 rounded-md border border-brand/15 bg-brand-soft px-2 py-1 text-xs">
           <span className="min-w-0 flex-1 basis-40 truncate text-muted-foreground" role="status">
             {removedFiles.length === 1 ? (
               <>
@@ -996,14 +1011,13 @@ const ComposeAttachments = React.memo(function ComposeAttachments({
             type="button"
             variant="link"
             size="sm"
-            className="ml-auto max-w-full px-1"
+            className="ml-auto min-w-0 max-w-full px-1"
             onClick={() => {
               restoreFocus.current = true
               onUndoFileRemoval()
             }}
           >
-            <Undo2 aria-hidden="true" />
-            <span className="truncate">{uiText(replacement ? "撤销替换" : "撤销移除")}</span>
+            <ActionLabel icon={Undo2}>{uiText(replacement ? "撤销替换" : "撤销移除")}</ActionLabel>
           </Button>
         </div>
       )}
@@ -1045,7 +1059,7 @@ const ComposeAttachments = React.memo(function ComposeAttachments({
                   picker.current?.click()
                 }}
               >
-                <Replace />
+                <Replace aria-hidden="true" />
               </Button>
             )}
             <Button
@@ -1056,7 +1070,7 @@ const ComposeAttachments = React.memo(function ComposeAttachments({
               aria-label={uiText("移除附件 {0}", [file.name])}
               onClick={() => removeFiles(index)}
             >
-              <X />
+              <Trash2 aria-hidden="true" />
             </Button>
           </Badge>
         ))}

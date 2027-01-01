@@ -237,6 +237,20 @@ func (a *App) publishMaildirFileLocked(ctx context.Context, messageID, folderID 
 	if strings.EqualFold(folderName, "Inbox") && !state.IsRead {
 		subdir = "new"
 	}
+	var flags, extra string
+	if folderID == state.FolderID && state.RawPath != "" {
+		// Client flags and filename extensions belong to this folder's copy.
+		_, _, flags, extra = splitMaildirName(filepath.Base(state.RawPath))
+		if filepath.Base(filepath.Dir(state.RawPath)) == "cur" {
+			subdir = "cur"
+		}
+	}
+	if strings.EqualFold(folderName, "Drafts") {
+		flags += "D"
+	}
+	if flags != "" || extra != "" {
+		subdir = "cur"
+	}
 	if err := a.ensureMaildirFolderDirs(base, folderBase); err != nil {
 		return err
 	}
@@ -263,6 +277,9 @@ func (a *App) publishMaildirFileLocked(ctx context.Context, messageID, folderID 
 	}
 	// 不能覆盖已发布的文件，否则事务失败时会连原件一起清掉。
 	destination := func(name string) string {
+		if flags != "" || extra != "" {
+			name += maildirFlagSeparator() + flags + extra
+		}
 		return maildirPathWithFlags(filepath.Join(folderBase, subdir, name), state.IsRead, state.IsStarred)
 	}
 	finalPath := destination(filename)
@@ -1131,42 +1148,52 @@ func (a *App) attachmentInputsForMessageRaw(ctx context.Context, messageID strin
 
 // 转发和 Maildir 重建必须使用相同的附件元数据，尤其是正文引用的 Content-ID。
 func (a *App) readMessageAttachments(ctx context.Context, messageID string, raw bool) ([]AttachmentInput, error) {
-	rows, err := a.db.QueryContext(ctx, `SELECT filename,content_type,storage_path,COALESCE(content_id,'') FROM attachments WHERE message_id=? ORDER BY filename`, messageID)
+	rows, err := a.db.QueryContext(ctx, `SELECT filename,content_type,storage_path,COALESCE(content_id,''),size_bytes FROM attachments WHERE message_id=? ORDER BY filename`, messageID)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 	var out []AttachmentInput
-	var paths []string
+	type attachmentFile struct {
+		path string
+		size int64
+	}
+	var files []attachmentFile
 	for rows.Next() {
 		var input AttachmentInput
-		var path string
-		if err := rows.Scan(&input.Filename, &input.ContentType, &path, &input.ContentID); err != nil {
+		var stored attachmentFile
+		if err := rows.Scan(&input.Filename, &input.ContentType, &stored.path, &input.ContentID, &stored.size); err != nil {
 			return nil, err
 		}
 		out = append(out, input)
-		paths = append(paths, path)
+		files = append(files, stored)
 	}
 	// 先耗尽游标释放数据库连接，再执行文件读取和编码。
 	if err := rows.Err(); err != nil {
 		return nil, err
 	}
 	root := filepath.Join(a.config().DataDir, "attachments")
-	for i, path := range paths {
+	for i, stored := range files {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		file, info, err := openRegularMailFile(root, path)
+		file, info, err := openRegularMailFile(root, stored.path)
 		if err != nil {
 			return nil, err
 		}
-		// Bound the read by the open file's size and reject a short read.
-		data, err := readMaildirRawBytes(file, info.Size(), info.Size())
+		// A file may already have changed before it was opened. Rebuilding MIME
+		// must not replace an intact original with incomplete attachment data.
+		if info.Size() != stored.size {
+			file.Close()
+			return nil, fmt.Errorf("attachment size mismatch: expected %d bytes, got %d", stored.size, info.Size())
+		}
+		// Keep the recorded size as the limit and also detect changes while reading.
+		data, err := readMaildirRawBytes(file, stored.size, stored.size)
 		file.Close()
 		if err != nil {
 			return nil, err
 		}
-		if int64(len(data)) != info.Size() {
+		if int64(len(data)) != stored.size {
 			return nil, io.ErrUnexpectedEOF
 		}
 		if raw {

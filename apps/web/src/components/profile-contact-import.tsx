@@ -248,7 +248,7 @@ export default function ContactImport({
           {error}
         </p>
       )}
-      <DialogFooter>
+      <DialogFooter className="[&>button]:min-w-0">
         {busy ? (
           <Button
             type="button"
@@ -266,7 +266,7 @@ export default function ContactImport({
         ) : (
           <>
             <Button type="button" variant="outline" onClick={onClose}>
-              {uiText("关闭")}
+              <ActionLabel icon={X}>{uiText("关闭")}</ActionLabel>
             </Button>
             <Button type="button" disabled={disabled || reading || !chosen.length} onClick={start}>
               <ActionLabel

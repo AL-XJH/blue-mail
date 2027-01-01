@@ -1,7 +1,8 @@
 import * as React from "react"
 import { calendarTimeProblem } from "@/lib/compose-calendar"
-import { CalendarDays } from "lucide-react"
+import { CalendarDays, X } from "lucide-react"
 import { cn } from "@/lib/utils"
+import { ActionLabel } from "@/components/action-label"
 import { ComposerDialogHeading } from "@/components/mail-composer-parts"
 import {
   type ScheduleDraft,
@@ -246,11 +247,18 @@ export default function ScheduleDialog({
               <Input name="description" placeholder={uiText("输入描述")} />
             </ScheduleRow>
           </div>
-          <DialogFooter className="flex-row justify-end border-t pt-3 [&>button]:flex-1 sm:[&>button]:flex-none">
-            <Button type="button" variant="outline" onClick={() => onOpenChange(false)}>
-              {uiText("取消")}
+          <DialogFooter className="flex-row flex-wrap justify-end border-t pt-3 [&>button]:flex-1 sm:[&>button]:flex-none">
+            <Button
+              type="button"
+              variant="outline"
+              className="min-w-0"
+              onClick={() => onOpenChange(false)}
+            >
+              <ActionLabel icon={X}>{uiText("取消")}</ActionLabel>
             </Button>
-            <Button type="submit">{uiText("确定")}</Button>
+            <Button type="submit" className="min-w-0">
+              <ActionLabel icon={CalendarDays}>{uiText("确定")}</ActionLabel>
+            </Button>
           </DialogFooter>
         </form>
       </DialogContent>

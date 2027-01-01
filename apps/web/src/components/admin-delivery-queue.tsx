@@ -3,7 +3,7 @@ import { StartupReady } from "@/components/route-startup"
 import * as React from "react"
 import { useIsMutating, useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
 import { useSearchParams } from "react-router-dom"
-import { Copy } from "lucide-react"
+import { ArrowLeft, ChevronLeft, ChevronRight, Copy, RotateCcw, Search, X } from "lucide-react"
 import type { AdminDeliveryQueueItem } from "@/lib/api-types"
 import { uiMessage, uiText, useLanguage as useUiLanguage } from "@/lib/language"
 import { authSessionGeneration, useAuthSession } from "@/lib/auth-session"
@@ -18,6 +18,7 @@ import { ConfirmDialog } from "@/components/confirm-dialog"
 import { StatusBadge, type StatusTone } from "@/components/status-badge"
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog"
 import { Switch } from "@/components/ui/switch"
+import { ActionLabel } from "@/components/action-label"
 import { RefreshIcon } from "@/components/refresh-icon"
 import { Button } from "@/components/ui/button"
 import { Card, CardContent } from "@/components/ui/card"
@@ -39,6 +40,9 @@ import {
 import { useIsMobile } from "@/hooks/use-mobile"
 import { usePageVisible } from "@/hooks/use-page-visible"
 import { toast } from "@/hooks/use-toast"
+
+const queueNavigationButtonClassName =
+  "min-w-0 max-w-full @max-[14rem]/queue-pagination:size-8 @max-[14rem]/queue-pagination:p-0 @max-[14rem]/queue-pagination:[&>span]:hidden"
 
 // 队列操作直接跟后端的取消/重试守卫保持一致，桌面端与移动端共用同一条件，
 // 避免视图自己推导 status 后渲染出必然被服务端拒绝的按钮。
@@ -139,7 +143,7 @@ function TaskDetail({ item }: { item: AdminDeliveryQueueItem }) {
             })
           }}
         >
-          <Copy />
+          <Copy aria-hidden="true" />
         </Button>
       </dd>
       <dt>{uiText("类型")}</dt>
@@ -240,7 +244,7 @@ function QueueSearch({
   React.useEffect(() => setIdDraft(queueId), [queueId])
   return (
     <form
-      className="flex flex-wrap items-center gap-2"
+      className="flex min-w-0 max-w-full flex-wrap items-center gap-2"
       role="search"
       onSubmit={(event) => {
         event.preventDefault()
@@ -249,27 +253,33 @@ function QueueSearch({
       }}
     >
       <Input
-        className="h-8 min-w-36 flex-1"
+        className="h-8 w-36 min-w-0 max-w-full flex-auto"
         aria-label={uiText("任务 ID")}
         placeholder={uiText("输入完整任务 ID，查询所有类型和状态")}
         autoComplete="off"
         value={idDraft}
         onChange={(event) => setIdDraft(event.target.value)}
       />
-      <Button size="sm" type="submit" disabled={!idDraft.trim() || !enabled}>
-        {uiText("查询任务")}
+      <Button
+        size="sm"
+        type="submit"
+        className="min-w-0 max-w-full"
+        disabled={!idDraft.trim() || !enabled}
+      >
+        <ActionLabel icon={Search}>{uiText("查询任务")}</ActionLabel>
       </Button>
       {queueId && (
         <Button
           variant="outline"
           size="sm"
           type="button"
+          className="min-w-0 max-w-full"
           onClick={() => {
             setIdDraft("")
             onSearch("")
           }}
         >
-          {uiText("返回筛选列表")}
+          <ActionLabel icon={ArrowLeft}>{uiText("返回筛选列表")}</ActionLabel>
         </Button>
       )}
     </form>
@@ -419,28 +429,41 @@ function QueueView({ canUpdate, enabled, generation }: QueueProps & { generation
     )
   }
   function taskActions(item: AdminDeliveryQueueItem) {
+    const retrying =
+      write.isPending &&
+      write.variables.retry &&
+      write.variables.item.queueType === item.queueType &&
+      write.variables.item.id === item.id
     return (
-      <div className={cn("flex flex-wrap", isMobile ? "mt-3 gap-2" : "justify-end gap-1")}>
+      <div
+        className={cn(
+          "flex min-w-0 max-w-full flex-wrap items-center",
+          isMobile ? "mt-3 gap-2" : "justify-end gap-1"
+        )}
+      >
         {canUpdate && retryable(item) && (
           <Button
             size="sm"
             variant="outline"
-            className="max-w-full"
+            className="min-w-0 max-w-full"
+            aria-busy={retrying}
             onClick={() => submit(item, true)}
             disabled={pending || unavailable}
           >
-            <span className="truncate">{uiText("重试")}</span>
+            <ActionLabel icon={RotateCcw} pendingText={retrying ? uiText("重试") : undefined}>
+              {uiText("重试")}
+            </ActionLabel>
           </Button>
         )}
         {canUpdate && cancellable(item) && (
           <Button
             size="sm"
             variant="destructive"
-            className="max-w-full"
+            className="min-w-0 max-w-full"
             onClick={() => setConfirmCancel(item)}
             disabled={pending || unavailable}
           >
-            <span className="truncate">{uiText("取消")}</span>
+            <ActionLabel icon={X}>{uiText("取消")}</ActionLabel>
           </Button>
         )}
       </div>
@@ -524,6 +547,7 @@ function QueueView({ canUpdate, enabled, generation }: QueueProps & { generation
             className="min-w-0 max-w-full"
             onClick={() => void queue.refetch()}
             disabled={queue.isFetching}
+            aria-busy={queue.isFetching}
           >
             <RefreshIcon active={queue.isFetching} />
             <span className="truncate">
@@ -662,17 +686,20 @@ function QueueView({ canUpdate, enabled, generation }: QueueProps & { generation
             onPageChange={setPage}
           />
         ) : (
-          <div className="@container mt-4 flex flex-wrap items-center justify-center gap-2">
+          <div className="@container/queue-pagination mt-4 flex min-w-0 max-w-full flex-wrap items-center justify-center gap-2">
             <Button
               type="button"
               variant="outline"
               size="sm"
+              className={queueNavigationButtonClassName}
+              aria-label={uiText("上一页")}
+              title={uiText("上一页")}
               disabled={page <= 1}
               onClick={() => setPage((current) => current - 1)}
             >
-              {uiText("上一页")}
+              <ActionLabel icon={ChevronLeft}>{uiText("上一页")}</ActionLabel>
             </Button>
-            <span className="min-w-0 text-center text-xs wrap-anywhere tabular-nums text-muted-foreground @max-[14rem]:order-first @max-[14rem]:w-full @min-[16rem]:min-w-28">
+            <span className="min-w-0 max-w-full text-center text-xs wrap-anywhere tabular-nums text-muted-foreground @max-[14rem]/queue-pagination:order-first @max-[14rem]/queue-pagination:w-full @min-[16rem]/queue-pagination:min-w-28">
               {lastPage === undefined
                 ? uiText("第 {0} 页", [page])
                 : uiText("共 {0} 条，第 {1}/{2} 页", [total, page, lastPage])}
@@ -681,10 +708,13 @@ function QueueView({ canUpdate, enabled, generation }: QueueProps & { generation
               type="button"
               variant="outline"
               size="sm"
+              className={queueNavigationButtonClassName}
+              aria-label={uiText("下一页")}
+              title={uiText("下一页")}
               disabled={!hasNextPage}
               onClick={() => setPage((current) => current + 1)}
             >
-              {uiText("下一页")}
+              <ActionLabel icon={ChevronRight}>{uiText("下一页")}</ActionLabel>
             </Button>
           </div>
         )}

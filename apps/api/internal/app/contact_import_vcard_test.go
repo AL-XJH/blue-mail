@@ -55,14 +55,14 @@ func TestContactImportVCardRejectsInvalidBatch(t *testing.T) {
 	const path = "/api/me/contacts"
 	const start = "BEGIN:VCARD\nVERSION:4.0\n"
 	const end = "END:VCARD\n"
-	const good = start + "EMAIL:a@example.org\n" + end
+	const good = start + "FN;LANGUAGE=zh:原名\nFN;LANGUAGE=en:Name\nEMAIL:a@example.org\n" + end
 	const second = "EMAIL:b@example.org\n"
 	for i, tail := range []string{
 		"text", "BEGIN:VCARD\n" + second + end, start + second, start + end, start + "VERSION:4.0\n" + second + end,
 		start + "BEGIN:VCARD\n" + second + end, start + "EMAIL:A@example.org\n" + end,
 		start + "EMAIL:bad\n" + end, start + "EMAIL:a@example.org\\nextra\n" + end,
 		start + "FN:bad\\nname\n" + second + end, start + "NOTE:bad\\x\n" + second + end,
-		start + "FN:one\nFN:two\n" + second + end, start + "NOTE:one\nNOTE:two\n" + second + end,
+		start + "NOTE:one\nNOTE:two\n" + second + end,
 		start + "FN;ENCODING=QUOTED-PRINTABLE:Name\n" + second + end,
 		start + "NOTE;CHARSET=ISO-8859-1:text\n" + second + end,
 		start + "NOTE;VALUE=uri:https://example.org/\n" + second + end,
@@ -166,5 +166,110 @@ func TestContactImportVCardStructuredNameFallback(t *testing.T) {
 	delete(req, "previewRevision")
 	if status := client.do("POST", path, req, &applied); status != 200 || applied.Skipped != len(wantNames) {
 		t.Fatalf("repeat status=%d result=%+v", status, applied)
+	}
+}
+
+func TestContactImportVCardPreferredNamePreviewApplyAndReplay(t *testing.T) {
+	_, client, _ := newAdminPaginationTest(t)
+	const path = "/api/me/contacts"
+	var original Contact
+	if status := client.do("POST", path, map[string]string{"email": "preferred@example.org", "name": "Original", "note": "keep"}, &original); status != 201 {
+		t.Fatal(status)
+	}
+	data := strings.Join([]string{
+		"BEGIN:VCARD", "VERSION:4.0",
+		"item1.FN;LANGUAGE=zh;pref=1:首选", "FN;PREF=2;LANGUAGE=en:Other",
+		"EMAIL:preferred@example.org", "EMAIL:alternate@example.org", "END:VCARD",
+		"BEGIN:VCARD", "VERSION:4.0",
+		"FN;PREF=2;LANGUAGE=en:Other", "FN;PRE", " F=1;LANGUAGE=zh:后选",
+		"EMAIL:later@example.org", "END:VCARD",
+		"BEGIN:VCARD", "VERSION:4.0", "FN;PREF=100:Next card",
+		"EMAIL:next@example.org", "END:VCARD",
+		"BEGIN:VCARD", "VERSION:3.0", "FN:Single name",
+		"EMAIL:single@example.org", "END:VCARD",
+	}, "\r\n")
+	wantEmails := []string{"preferred@example.org", "alternate@example.org", "later@example.org", "next@example.org", "single@example.org"}
+	wantActions := []string{"update", "create", "create", "create", "create"}
+	list := func() []Contact {
+		t.Helper()
+		var out struct{ Items []Contact }
+		if status := client.do("GET", path+"?sortBy=email", nil, &out); status != 200 {
+			t.Fatal(status)
+		}
+		return out.Items
+	}
+	req := map[string]any{"vCard": data, "dryRun": true, "onConflict": "update"}
+	var preview contactImportResult
+	if status := client.do("POST", path, req, &preview); status != 200 || !preview.DryRun || preview.PreviewRevision == "" || !slices.Equal(preview.Emails, wantEmails) || !slices.Equal(preview.Actions, wantActions) {
+		t.Fatalf("preview status=%d result=%+v", status, preview)
+	}
+	if got := list(); len(got) != 1 || got[0] != original {
+		t.Fatal("preview changed contacts")
+	}
+	delete(req, "dryRun")
+	req["previewRevision"] = preview.PreviewRevision
+	var applied contactImportResult
+	if status := client.do("POST", path, req, &applied); status != 200 || applied.Created != 4 || applied.Updated != 1 || !slices.Equal(applied.Actions, wantActions) || !slices.Equal(applied.Emails, wantEmails) {
+		t.Fatalf("apply status=%d result=%+v", status, applied)
+	}
+	wantNames := map[string]string{
+		"preferred@example.org": "首选",
+		"alternate@example.org": "首选",
+		"later@example.org":     "后选",
+		"next@example.org":      "Next card",
+		"single@example.org":    "Single name",
+	}
+	saved := list()
+	if len(saved) != len(wantNames) {
+		t.Fatalf("saved %d contacts, want %d", len(saved), len(wantNames))
+	}
+	for _, item := range saved {
+		if want, ok := wantNames[item.Email]; !ok || item.Name != want {
+			t.Errorf("contact %s name=%q want=%q", item.Email, item.Name, want)
+		}
+		if item.Email == original.Email && (item.ID != original.ID || item.Note != original.Note) {
+			t.Error("updating the name changed identity or the omitted note")
+		}
+	}
+	delete(req, "previewRevision")
+	if status := client.do("POST", path, req, &applied); status != 200 || applied.Created != 0 || applied.Updated != 0 || applied.Skipped != len(saved) {
+		t.Fatalf("replay status=%d result=%+v", status, applied)
+	}
+	if !slices.Equal(list(), saved) {
+		t.Error("replay changed contacts")
+	}
+}
+
+func TestContactImportVCardNamePreferenceBounds(t *testing.T) {
+	for _, tc := range []struct{ label, fields, want string }{
+		{"no preference", "FN:First\nFN:Last", "First"},
+		{"equal rank", "FN;PREF=9:First\nFN;PREF=9:Last", "First"},
+		{"preferred first", "FN;PREF=1:First\nFN;PREF=2:Last", "First"},
+		{"preferred last", "FN;PREF=2:First\nFN;PREF=1:Last", "Last"},
+		{"invalid ranks", "FN;PREF=0:Zero\nFN;PREF=101:High\nFN;PREF=x:Text\nFN;PREF=100:Valid\nFN:Last", "Valid"},
+		{"all invalid ranks", "FN;PREF=-1:First\nFN;PREF=001:Last", "First"},
+		{"empty preferred", "FN;PREF=1:  \nFN;PREF=2: Second \nFN;PREF=1:", "Second"},
+		{"empty later", "FN;PREF=2:First\nFN;PREF=1:", "First"},
+		{"explicit empty", "N:Family;Given;;;\nFN:", ""},
+		{"quoted text", "FN;ALTREP=\"cid:name;PREF=1;lang=en\":Other\nFN;PREF=2:Chosen", "Chosen"},
+		{"folded parameter", "FN;PRE\n F=3:First\nFN;PREF=5:Other", "First"},
+		{"group and case", "item1.fn;pref=1;language=zh:首选\nFN;PREF=2:Other", "首选"},
+		{"quoted preference", "FN;PREF=\"1\":First\nFN;PREF=2:Last", "First"},
+	} {
+		t.Run(tc.label, func(t *testing.T) {
+			data := "BEGIN:VCARD\nVERSION:4.0\n" + tc.fields + "\nEMAIL:one@example.org\nEMAIL:two@example.org\nEND:VCARD"
+			items, err := parseContactVCards(data)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(items) != 2 {
+				t.Fatalf("parsed %d contacts, want 2", len(items))
+			}
+			for i, item := range items {
+				if item.Name == nil || *item.Name != tc.want {
+					t.Errorf("contact %d name=%v want=%q", i, item.Name, tc.want)
+				}
+			}
+		})
 	}
 }

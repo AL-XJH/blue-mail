@@ -106,6 +106,59 @@ class SenderLogosTest(unittest.TestCase):
         self.assertEqual({p.name for p in self.assets.iterdir()},
                          {"gb-tmall.svg", "gb-trip-com.svg", "vlz-ctrip.svg"})
 
+    def test_vlz_quoted_websites_match_unquoted_domains(self):
+        brand = self.root / "vlz" / "sample-brand"
+        brand.mkdir(parents=True)
+        svg = '<svg viewBox="0 0 32 32"/>'
+        (brand / "sample-brand-icon.svg").write_text(svg)
+        websites = (
+            "https://www.sample.test/",
+            "'https://www.sample.test/'",
+            '"https://www.sample.test/"',
+            "https://www.sample.test/ # official website",
+            "'https://www.sample.test/' # official website",
+            '"https://www.sample.test/" # official website',
+            r'"https:\/\/www.sample.test/"',
+            "'https://www.sample.test/it''s-official'",
+        )
+        for website in websites:
+            with self.subTest(website=website):
+                (brand / "index.md").write_text(
+                    f"---\ntitle: Sample Brand\nwebsite: {website}\n---\n"
+                )
+                subprocess.run([sys.executable, "-B", MERGE, "--base-map", "base.json",
+                                "--vlz", "vlz", "--assets", "assets", "--out", "map.json", "--apply"],
+                               cwd=self.root, check=True, stdout=subprocess.PIPE, timeout=10)
+                result = json.loads((self.root / "map.json").read_text())
+                self.assertEqual(result["domains"], {"tmall.hk": "original",
+                                                     "sample.test": "vlz-sample-brand"})
+                self.assertEqual(result["names"], {"sample brand": "vlz-sample-brand"})
+                self.assertEqual((self.assets / "vlz-sample-brand.svg").read_text(), svg)
+
+    def test_vlz_incomplete_website_does_not_block_other_brands(self):
+        root = self.root / "vlz"
+        for slug in ("sample-brand", "incomplete"):
+            brand = root / slug
+            brand.mkdir(parents=True)
+            (brand / f"{slug}-icon.svg").write_text('<svg viewBox="0 0 32 32"/>')
+        (root / "sample-brand" / "index.md").write_text(
+            "---\ntitle: Sample Brand\nwebsite: https://sample.test/\n---\n"
+        )
+        for website in ("", "'https://incomplete.test/", '"https://incomplete.test/',
+                        r'"https:\q\qincomplete.test/"'):
+            with self.subTest(website=website):
+                (root / "incomplete" / "index.md").write_text(
+                    f"---\ntitle: Incomplete\nwebsite: {website}\nnext: https://other.test/\n---\n"
+                )
+                subprocess.run([sys.executable, "-B", MERGE, "--base-map", "base.json",
+                                "--vlz", "vlz", "--assets", "assets", "--out", "map.json", "--apply"],
+                               cwd=self.root, check=True, stdout=subprocess.PIPE, timeout=10)
+                result = json.loads((self.root / "map.json").read_text())
+                self.assertEqual(result["domains"], {"tmall.hk": "original",
+                                                     "sample.test": "vlz-sample-brand"})
+                self.assertEqual(result["names"], {"sample brand": "vlz-sample-brand"})
+                self.assertFalse((self.assets / "vlz-incomplete.svg").exists())
+
     def test_public_suffixes_and_invalid_hosts_cannot_claim_sender_domains(self):
         (self.logos / "sample.svg").write_bytes(b"<svg/>")
         hosts = ("co.uk", "edu.cn", "192.0.2.1", ".invalid.test", "mail.bad.test..",

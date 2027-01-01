@@ -227,6 +227,7 @@ function ShareScopePicker({
       {enabled && (folders.isError || labels.isError) && (
         <ProfileRetryAlert
           className="justify-start text-destructive"
+          aria-busy={folders.isFetching || labels.isFetching}
           onRetry={() => {
             if (folders.isError) void folders.refetch()
             if (labels.isError) void labels.refetch()
@@ -724,7 +725,11 @@ export function MailboxSharingSection({ mailboxes }: { mailboxes: Mailbox[] }) {
             {uiText("加载中...")}
           </div>
         ) : shares.isError ? (
-          <ProfileRetryAlert className="justify-center py-12" onRetry={() => void shares.refetch()}>
+          <ProfileRetryAlert
+            className="justify-center py-12"
+            aria-busy={shares.isFetching}
+            onRetry={() => void shares.refetch()}
+          >
             {uiText("共享记录加载失败")}
           </ProfileRetryAlert>
         ) : displayedShares.length === 0 ? (
@@ -1303,6 +1308,7 @@ function MailboxShareAuditDialog({
           ) : audit.isError ? (
             <ProfileRetryAlert
               className="justify-center py-8"
+              aria-busy={audit.isFetching}
               disabled={audit.isFetching}
               onRetry={() => void audit.refetch()}
             >

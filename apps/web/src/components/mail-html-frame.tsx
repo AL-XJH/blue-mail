@@ -12,7 +12,7 @@ import { rebuildSrcsetWithoutRemote } from "@/lib/srcset"
 import { prefersReducedMotion } from "@/lib/theme"
 import { translateUiText, uiText, useLanguage } from "@/lib/language"
 import { Button } from "@/components/ui/button"
-import { ImageOff, Search } from "lucide-react"
+import { ImageOff, Search, X } from "lucide-react"
 import { cn } from "@/lib/utils"
 import { useMe } from "@/hooks/use-me"
 
@@ -37,12 +37,19 @@ function DeferredBodyFind(props: React.ComponentProps<FindModule["default"]>) {
   }, [])
   if (loaded) return <loaded.default {...props} />
   return (
-    <div className="mb-3 flex items-center gap-2 text-sm text-muted-foreground">
-      <span role="status">
+    <div className="mb-3 flex min-w-0 flex-wrap items-center gap-2 text-sm text-muted-foreground">
+      <span role="status" className="min-w-0 max-w-full wrap-anywhere">
         {uiText(loaded === null ? "查找正文加载失败，请关闭后重试。" : "加载中...")}
       </span>
-      <Button type="button" variant="ghost" size="sm" onClick={props.onClose}>
-        {uiText("关闭查找")}
+      <Button
+        type="button"
+        variant="ghost"
+        size="sm"
+        className="min-w-0 max-w-full"
+        onClick={props.onClose}
+      >
+        <X aria-hidden="true" />
+        <span className="truncate">{uiText("关闭查找")}</span>
       </Button>
     </div>
   )
@@ -465,17 +472,18 @@ export function MailHtmlFrame({
       {(toolbarStatus || toolbarActions || showFindButton || showImagesButton) && (
         <div data-reader-toolbar className="mb-3 flex flex-wrap items-center gap-2 text-sm">
           {toolbarStatus}
-          <div className="ml-auto flex min-w-0 flex-wrap items-center justify-end gap-2">
+          <div className="ml-auto flex min-w-0 max-w-full flex-wrap items-center justify-end gap-2">
             {toolbarActions}
             {showImagesButton && (
               <Button
                 type="button"
                 variant="outline"
                 size="sm"
+                className="min-w-0 max-w-full"
                 onClick={remoteImageConsent?.allow ?? (() => setAllowedHtml(bodyHtml))}
               >
-                <ImageOff />
-                {uiText("显示远程图片")}
+                <ImageOff aria-hidden="true" />
+                <span className="truncate">{uiText("显示远程图片")}</span>
               </Button>
             )}
             {showFindButton && (
@@ -484,10 +492,11 @@ export function MailHtmlFrame({
                 type="button"
                 variant="outline"
                 size="sm"
+                className="min-w-0 max-w-full"
                 onClick={() => toggleFind(true)}
               >
-                <Search />
-                {uiText("查找正文")}
+                <Search aria-hidden="true" />
+                <span className="truncate">{uiText("查找正文")}</span>
               </Button>
             )}
           </div>

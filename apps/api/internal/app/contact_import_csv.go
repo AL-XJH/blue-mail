@@ -96,15 +96,16 @@ func contactCSVColumn(header string) string {
 // Honor a spreadsheet's optional first-line separator declaration. Otherwise
 // choose from the header alone, since other delimiters may be literal characters
 // in custom column names. Prefer comma when multiple delimited headers match.
-func readContactCSVHeader(data string) (*csv.Reader, []string, error) {
+func readContactCSVHeader(data string, column func(string) string) (*csv.Reader, []string, error) {
 	delimiters := []rune{',', ';', '\t'}
-	if line, rest, ok := strings.Cut(data, "\n"); ok {
-		line = strings.TrimSuffix(line, "\r")
+	if lineEnd := strings.IndexByte(data, '\n'); lineEnd >= 0 {
+		line := strings.TrimSuffix(data[:lineEnd], "\r")
 		if len(line) == 5 && strings.EqualFold(line[:4], "sep=") {
 			switch line[4] {
 			case ',', ';', '\t':
 				delimiters = []rune{rune(line[4])}
-				data = rest
+				// Preserve the physical line count for file-upload diagnostics.
+				data = data[lineEnd:]
 			default:
 				return nil, nil, errors.New("unsupported CSV separator declaration")
 			}
@@ -126,7 +127,7 @@ func readContactCSVHeader(data string) (*csv.Reader, []string, error) {
 		}
 		validHeader = validHeader || len(header) <= maxContactCSVColumns
 		for _, field := range header {
-			if strings.HasPrefix(contactCSVColumn(field), "email") {
+			if strings.HasPrefix(column(field), "email") {
 				if len(header) > 1 {
 					return reader, header, nil
 				}
@@ -150,7 +151,7 @@ func readContactCSVHeader(data string) (*csv.Reader, []string, error) {
 // so importing a sparse spreadsheet cannot erase it.
 func parseContactCSV(data string) ([]contactFields, error) {
 	data = strings.TrimPrefix(data, "\ufeff")
-	reader, header, err := readContactCSVHeader(data)
+	reader, header, err := readContactCSVHeader(data, contactCSVColumn)
 	if err != nil {
 		return nil, err
 	}

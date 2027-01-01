@@ -1,6 +1,6 @@
 import { uiText, useLanguage as useUiLanguage } from "@/lib/language"
 import * as React from "react"
-import { Check, Copy, PencilLine, Plus, Save, Trash2 } from "lucide-react"
+import { Check, Copy, PencilLine, Plus, Save, Trash2, X } from "lucide-react"
 import type { Mailbox, MailSignature, SignaturePayload } from "@/lib/api"
 import {
   signatureChanges,
@@ -249,7 +249,7 @@ export default function SignaturesSection({
               />
               <span>{uiText("设为当前范围默认签名")}</span>
             </label>
-            <Button className="max-w-full" disabled={pending || (isDefault && unavailable)}>
+            <Button className="min-w-0 max-w-full" disabled={pending || (isDefault && unavailable)}>
               <ActionLabel
                 icon={Plus}
                 pendingText={creating && !copying ? uiText("保存中...") : undefined}
@@ -291,6 +291,7 @@ export default function SignaturesSection({
           {failed && (
             <ProfileRetryAlert
               className="justify-start text-destructive"
+              aria-busy={retrying}
               disabled={retrying}
               onRetry={onRetry}
             >
@@ -446,6 +447,7 @@ export default function SignaturesSection({
               {(!copying || editingIsDefault) && failed && (
                 <ProfileRetryAlert
                   className="justify-start text-destructive"
+                  aria-busy={retrying}
                   disabled={retrying}
                   onRetry={onRetry}
                 >
@@ -464,7 +466,7 @@ export default function SignaturesSection({
                   disabled={pending}
                   onClick={() => setEditor(null)}
                 >
-                  <span className="truncate">{uiText("取消")}</span>
+                  <ActionLabel icon={X}>{uiText("取消")}</ActionLabel>
                 </Button>
                 <Button disabled={pending || editDisabled}>
                   <ActionLabel

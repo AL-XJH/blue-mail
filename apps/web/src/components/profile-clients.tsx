@@ -73,6 +73,7 @@ export default function ClientSettingsSection({
         {failed ? (
           <ProfileRetryAlert
             className="gap-3 rounded-lg border border-destructive/30 bg-destructive/5 p-3"
+            aria-busy={retrying}
             disabled={retrying}
             onRetry={onRetry}
           >

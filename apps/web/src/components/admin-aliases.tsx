@@ -3,6 +3,7 @@ import * as React from "react"
 import { useIsMutating } from "@tanstack/react-query"
 import { Ellipsis, Plus } from "lucide-react"
 import type { Alias, Domain } from "@/lib/api"
+import { ActionLabel } from "@/components/action-label"
 import { Button } from "@/components/ui/button"
 import { Badge } from "@/components/ui/badge"
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
@@ -260,9 +261,8 @@ function CreateAliasDialog({ domains, disabled }: { domains: Domain[]; disabled:
       }}
     >
       <DialogTrigger asChild>
-        <Button size="sm" disabled={disabled}>
-          <Plus className="h-4 w-4" />
-          {uiText("添加别名")}
+        <Button size="sm" className="min-w-0 max-w-full" disabled={disabled}>
+          <ActionLabel icon={Plus}>{uiText("添加别名")}</ActionLabel>
         </Button>
       </DialogTrigger>
       <DialogContent closeDisabled={mut.isPending} aria-describedby={undefined}>
@@ -298,8 +298,13 @@ function CreateAliasDialog({ domains, disabled }: { domains: Domain[]; disabled:
             </p>
           )}
           <DialogFooter>
-            <Button disabled={disabled || mut.isPending || !domain}>
-              {mut.isPending ? uiText("创建中...") : uiText("创建")}
+            <Button className="min-w-0" disabled={disabled || mut.isPending || !domain}>
+              <ActionLabel
+                icon={Plus}
+                pendingText={mut.isPending ? uiText("创建中...") : undefined}
+              >
+                {uiText("创建")}
+              </ActionLabel>
             </Button>
           </DialogFooter>
         </form>

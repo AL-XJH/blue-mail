@@ -30,14 +30,15 @@ func mailHTMLText(source string, includeLinks bool) string {
 	return renderMailText(doc, includeLinks, true)
 }
 
-// 邮件模板常用 display:none 放预览文案。只处理节点自身的明确隐藏声明，
-// 不解析外部或嵌入样式表。相同优先级取最后一条 display 声明。
-func mailTextHidden(n *html.Node) bool {
-	var hidden, important bool
+// 只处理节点自身的 display 和 hidden，不解析外部或嵌入样式表。
+// 相同优先级取最后一条 display 声明，供隐藏和块级分隔共用。
+func mailTextDisplay(n *html.Node) string {
+	var display string
+	var important bool
 	for _, attr := range n.Attr {
 		switch attr.Key {
 		case "hidden":
-			return true
+			return "none"
 		case "style":
 			for declaration := range strings.SplitSeq(attr.Val, ";") {
 				key, value, ok := strings.Cut(declaration, ":")
@@ -48,12 +49,16 @@ func mailTextHidden(n *html.Node) bool {
 				if marked && !strings.EqualFold(strings.TrimSpace(priority), "important") || important && !marked {
 					continue
 				}
-				hidden = strings.EqualFold(strings.TrimSpace(value), "none")
+				display = strings.TrimSpace(value)
 				important = marked
 			}
 		}
 	}
-	return hidden
+	return display
+}
+
+func mailTextHidden(n *html.Node) bool {
+	return strings.EqualFold(mailTextDisplay(n), "none")
 }
 
 func renderMailText(doc *html.Node, includeLinks, numberLists bool) string {
@@ -70,10 +75,13 @@ func renderMailText(doc *html.Node, includeLinks, numberLists bool) string {
 		var anchorStart int
 		var childList *mailOrderedList
 		orderedItem := false
+		block := false
 		if n.Type == html.ElementNode {
-			if mailTextHidden(n) {
+			display := mailTextDisplay(n)
+			if strings.EqualFold(display, "none") {
 				return
 			}
+			block = strings.EqualFold(display, "block")
 			tag := strings.ToLower(n.Data)
 			switch tag {
 			case "script", "style", "head", "title", "noscript", "template", "svg":
@@ -124,6 +132,9 @@ func renderMailText(doc *html.Node, includeLinks, numberLists bool) string {
 				if markerEnd != b.Len() {
 					b.WriteByte('\n')
 				}
+			}
+			if block && markerEnd != b.Len() {
+				lineBreak()
 			}
 			if includeLinks && tag == "a" {
 				for _, attr := range n.Attr {
@@ -179,6 +190,9 @@ func renderMailText(doc *html.Node, includeLinks, numberLists bool) string {
 			case "p", "div", "center", "tr", "blockquote", "section", "article", "table",
 				"dl", "dt", "dd", "h1", "h2", "h3", "h4", "h5", "h6":
 				b.WriteByte('\n')
+			}
+			if block && markerEnd != b.Len() {
+				lineBreak()
 			}
 		}
 	}
@@ -390,6 +404,8 @@ func telegramChunkHTML(chunk string) string {
 // decodeFlowedText 按 RFC 3676 在传输编码和字符集解码后合并软换行。
 // 延迟写入行尾，直到确认下一行仍在同一引用层级和段落内。
 func decodeFlowedText(text string, delSp bool) string {
+	// BOM 是正文起始标记，不能参与首行引用深度和填充空格的识别。
+	text = strings.TrimPrefix(text, "\ufeff")
 	var out strings.Builder
 	out.Grow(len(text))
 	var pending string

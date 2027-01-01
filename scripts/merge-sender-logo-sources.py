@@ -383,6 +383,25 @@ def si_slug(title: str) -> str:
     return re.sub(r"[^a-z0-9]+", "-", title.casefold()).strip("-")
 
 
+def vlz_website(text: str) -> str | None:
+    """Decode the single-line website scalars used by VectorLogoZone."""
+    field = re.search(r"(?m)^website:[ \t]*([^\r\n]*)", text)
+    if not field:
+        return None
+    value = field.group(1).strip()
+    if value.startswith('"'):
+        try:
+            website, end = json.JSONDecoder().raw_decode(value)
+        except json.JSONDecodeError:
+            return None
+        trailing = value[end:].strip()
+        return website if not trailing or trailing.startswith("#") else None
+    if value.startswith("'"):
+        quoted = re.fullmatch(r"'((?:[^']|'')*)'[ \t]*(?:#.*)?", value)
+        return quoted.group(1).replace("''", "'") if quoted else None
+    return re.split(r"[ \t]+#", value, maxsplit=1)[0].strip()
+
+
 def ts_field(block: str, key: str) -> str | None:
     m = re.search(rf'(?m)^\s*{key}:\s*("(?:[^"\\]|\\.)*")', block)
     return json.loads(m.group(1)) if m else None
@@ -504,7 +523,7 @@ def merge(args: argparse.Namespace, incoming: Path) -> None:
             vlz_stats["brands"] += 1
             text = md.read_text(encoding="utf-8", errors="replace")
             title = re.search(r"(?m)^title:\s*(.+?)\s*$", text)
-            site = re.search(r"(?m)^website:\s*(\S+)", text)
+            site = vlz_website(text)
             title = title.group(1).strip() if title else brand_dir.name
             if not site:
                 vlz_stats["no_website"] += 1
@@ -526,7 +545,7 @@ def merge(args: argparse.Namespace, incoming: Path) -> None:
             vlz_stats["square"] += 1
             slug = f"vlz-{brand_dir.name}"
             asset_plan[slug] = cand
-            for dom in host_suffixes(site.group(1)):
+            for dom in host_suffixes(site):
                 claims[dom].append({"source": "vlz", "slug": slug, "brand": title, "asset": cand})
             names_claims[norm(title)].add(slug)
 

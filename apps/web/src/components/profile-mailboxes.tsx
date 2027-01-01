@@ -18,6 +18,7 @@ import {
   Save,
   Search,
   Trash2,
+  Undo2,
   X,
 } from "lucide-react"
 import {
@@ -283,6 +284,7 @@ export function MailboxManagement({
         {applyOptionsFailed && (
           <ProfileRetryAlert
             retryLabel={uiText("重试加载申请选项")}
+            aria-busy={applyOptionsLoading}
             onRetry={onRetryApplyOptions}
             disabled={applyOptionsLoading}
           >
@@ -290,7 +292,7 @@ export function MailboxManagement({
           </ProfileRetryAlert>
         )}
         {failed && (
-          <ProfileRetryAlert onRetry={onRetry} disabled={loading}>
+          <ProfileRetryAlert aria-busy={loading} onRetry={onRetry} disabled={loading}>
             {uiText("邮箱账号加载失败")}
           </ProfileRetryAlert>
         )}
@@ -570,6 +572,7 @@ export function MailboxManagement({
         <ProfileRetryAlert
           className="p-4 sm:p-5"
           retryLabel={uiText("重试加载外部账号")}
+          aria-busy={externalLoading}
           onRetry={onRetryExternal}
           disabled={externalLoading}
         >
@@ -680,7 +683,7 @@ function OwnedMailboxList({
             className="min-w-0 max-w-full"
             onClick={() => changeSearch("")}
           >
-            <span className="truncate">{uiText("定位当前邮箱")}</span>
+            <ActionLabel icon={Mail}>{uiText("定位当前邮箱")}</ActionLabel>
           </Button>
         </div>
       )}
@@ -855,14 +858,14 @@ function ApplyMailboxDialog({
           <Field label={uiText("显示名称")}>
             <Input name="displayName" disabled={pending} placeholder={uiText("可选")} />
           </Field>
-          <DialogFooter className="gap-2 [&>button]:w-full sm:[&>button]:w-auto">
+          <DialogFooter className="gap-2 [&>button]:min-w-0 [&>button]:w-full sm:[&>button]:w-auto">
             <Button
               type="button"
               variant="outline"
               disabled={pending}
               onClick={() => setOpen(false)}
             >
-              {uiText("取消")}
+              <ActionLabel icon={X}>{uiText("取消")}</ActionLabel>
             </Button>
             <Button disabled={pending || !selected}>
               <ActionLabel icon={Plus} pendingText={pending ? uiText("申请中...") : undefined}>
@@ -1454,7 +1457,7 @@ function ExternalFolderVisibilityDialog({
                 disabled={saving || !changed}
                 onClick={() => setDraft(null)}
               >
-                <span className="truncate">{uiText("撤销全部更改")}</span>
+                <ActionLabel icon={Undo2}>{uiText("撤销全部更改")}</ActionLabel>
               </Button>
             </div>
             {(items.length > 8 || search) && (
@@ -1593,9 +1596,9 @@ function ExternalFolderVisibilityDialog({
             )
           })}
         </div>
-        <DialogFooter>
+        <DialogFooter className="[&>button]:min-w-0">
           <Button type="button" variant="outline" disabled={saving} onClick={onClose}>
-            {uiText("取消")}
+            <ActionLabel icon={X}>{uiText("取消")}</ActionLabel>
           </Button>
           <Button
             type="button"

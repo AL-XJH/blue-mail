@@ -248,6 +248,7 @@ function SenderRulesList({
           <ProfileRetryAlert
             className="text-destructive"
             retryLabel={uiText(status.isFetching ? "重试中…" : "重试")}
+            aria-busy={status.isFetching}
             disabled={status.isFetching}
             onRetry={() => void status.refetch()}
           >

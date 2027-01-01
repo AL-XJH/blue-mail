@@ -28,6 +28,9 @@ class CrawlTest(unittest.TestCase):
         self.out = Path(temp.name) / "state.json"
         self.routes = {}
         self.hits = []
+        self.stdout = io.StringIO()
+        self.stderr = io.StringIO()
+        self.on_request = None
         self.late = threading.Event()
         routes, hits, late = self.routes, self.hits, self.late
 
@@ -55,6 +58,8 @@ class CrawlTest(unittest.TestCase):
         get = requests.Session.get
 
         def local(session, url, **kwargs):
+            if self.on_request:
+                self.on_request()
             session.trust_env = False
             return get(session, f"http://127.0.0.1:{server.server_port}" + urlsplit(url).path, **kwargs)
 
@@ -65,8 +70,100 @@ class CrawlTest(unittest.TestCase):
     def crawl(self):
         self.hits.clear()
         with patch.object(sys, "argv", [str(SCRIPT), "--out", str(self.out)]), \
-                patch.object(crawler.time, "sleep"), redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                patch.object(crawler.time, "sleep"), redirect_stdout(self.stdout), redirect_stderr(self.stderr):
             return crawler.main()
+
+    def test_new_output_directory_saves_checkpoints_and_resumes(self):
+        root = self.out.parent
+        publish = crawler.checkpoint
+        for count in (2, 251):
+            with self.subTest(pages=count):
+                self.out = root / str(count) / "nested" / "state.json"
+                pages = [f"/logo/brand{i:03}/" for i in range(count)]
+                self.routes["/sitemap.xml"] = (
+                    200, "".join(f"<loc>https://logotyp.us{p}</loc>" for p in pages))
+
+                def fetch(session, path):
+                    slug = path.split("/")[2]
+                    return {"slug": slug, "domain": slug + ".test", "brand": slug, "svg": ""}
+
+                snapshots = []
+
+                def record(out, state):
+                    publish(out, state)
+                    snapshots.append(json.loads(out.read_text()))
+
+                prepared_at_request = []
+
+                def check_prepared_directory():
+                    prepared_at_request.append(
+                        self.out.parent.is_dir() and not any(self.out.parent.iterdir()))
+
+                self.on_request = check_prepared_directory
+                with patch.object(crawler, "fetch_page", fetch), \
+                        patch.object(crawler, "checkpoint", record):
+                    self.assertEqual(self.crawl(), 0)
+                self.on_request = None
+                self.assertEqual(prepared_at_request, [True])
+                self.assertEqual([len(state["done"]) for state in snapshots],
+                                 [2] if count == 2 else [250, 251])
+                state = json.loads(self.out.read_text())
+                self.assertEqual(state["done"], pages)
+                self.assertEqual(state["failed"], [])
+                self.assertEqual(set(state["cands"]), set(state["rows"]))
+                self.assertEqual(len(state["rows"]), count)
+                original = self.out.read_bytes()
+                with patch.object(crawler, "fetch_page") as fetch_again:
+                    self.assertEqual(self.crawl(), 0)
+                fetch_again.assert_not_called()
+                self.assertEqual(self.hits, ["/sitemap.xml"])
+                self.assertEqual(self.out.read_bytes(), original)
+                self.assertEqual(list(self.out.parent.iterdir()), [self.out])
+
+    def assert_output_preparation_aborts(self):
+        with self.assertRaises(SystemExit) as error:
+            self.crawl()
+        self.assertEqual(error.exception.code, 2)
+        self.assertIn("cannot prepare output checkpoint", self.stderr.getvalue())
+        self.assertEqual(self.hits, [])
+
+    def test_output_parent_file_aborts_before_requests(self):
+        blocked = self.out.parent / "blocked"
+        blocked.write_bytes(b"keep parent file")
+        self.out = blocked / "state.json"
+        self.assert_output_preparation_aborts()
+        self.assertEqual(blocked.read_bytes(), b"keep parent file")
+
+    def test_output_directory_aborts_before_requests(self):
+        self.out.mkdir()
+        marker = self.out / "keep.txt"
+        marker.write_bytes(b"keep directory")
+        self.assert_output_preparation_aborts()
+        self.assertEqual(list(self.out.iterdir()), [marker])
+        self.assertEqual(marker.read_bytes(), b"keep directory")
+
+    def test_checkpoint_preparation_failure_aborts_before_requests(self):
+        original = b'{"rows":{},"cands":{},"done":[],"failed":[]}'
+        for existing in (False, True):
+            with self.subTest(existing=existing):
+                if existing:
+                    self.out.write_bytes(original)
+                with patch.object(crawler.tempfile, "NamedTemporaryFile",
+                                  side_effect=OSError("injected checkpoint preparation failure")):
+                    self.assert_output_preparation_aborts()
+                if existing:
+                    self.assertEqual(self.out.read_bytes(), original)
+                else:
+                    self.assertFalse(self.out.exists())
+                self.assertEqual(list(self.out.parent.iterdir()), [self.out] if existing else [])
+
+    def test_bad_sitemap_cleans_preparation_file_in_new_directory(self):
+        self.out = self.out.parent / "new" / "nested" / "state.json"
+        self.routes["/sitemap.xml"] = (503, "temporarily unavailable")
+        self.assertEqual(self.crawl(), 1)
+        self.assertEqual(self.hits, ["/sitemap.xml"])
+        self.assertTrue(self.out.parent.is_dir())
+        self.assertEqual(list(self.out.parent.iterdir()), [])
 
     def test_retry_only_transient_failures_and_keep_candidate_order(self):
         paths = ["/logo/a/", "/logo/b/", "/logo/down/", "/logo/gone/"]

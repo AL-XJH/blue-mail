@@ -13,6 +13,7 @@ import * as React from "react"
 import { useIsMutating, useMutation, useQuery } from "@tanstack/react-query"
 import { Ellipsis, Plus } from "lucide-react"
 import type { Mailbox as MailboxType } from "@/lib/api-types"
+import { ActionLabel } from "@/components/action-label"
 import { Button } from "@/components/ui/button"
 import { Label } from "@/components/ui/label"
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
@@ -501,9 +502,8 @@ function CreateMailboxDialog({ disabled }: { disabled: boolean }) {
       }}
     >
       <DialogTrigger asChild>
-        <Button disabled={disabled}>
-          <Plus className="h-4 w-4" />
-          {uiText("添加邮箱")}
+        <Button size="sm" className="min-w-0 max-w-full" disabled={disabled}>
+          <ActionLabel icon={Plus}>{uiText("添加邮箱")}</ActionLabel>
         </Button>
       </DialogTrigger>
       <DialogContent aria-describedby={undefined} data-blue-mail-i18n-ignore>
@@ -581,8 +581,13 @@ function CreateMailboxDialog({ disabled }: { disabled: boolean }) {
             />
           </fieldset>
           <DialogFooter>
-            <Button disabled={blocked}>
-              {mut.isPending ? uiText("创建中...") : uiText("添加邮箱")}
+            <Button className="min-w-0" disabled={blocked}>
+              <ActionLabel
+                icon={Plus}
+                pendingText={mut.isPending ? uiText("创建中...") : undefined}
+              >
+                {uiText("添加邮箱")}
+              </ActionLabel>
             </Button>
           </DialogFooter>
         </form>

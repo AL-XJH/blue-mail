@@ -1,4 +1,5 @@
 import * as React from "react"
+import { Plus, Save } from "lucide-react"
 import type { Mailbox } from "@/lib/api"
 import { uiText } from "@/lib/language"
 import {
@@ -8,6 +9,7 @@ import {
   type SenderRulePlan,
 } from "@/lib/sender-rule-change"
 import { ConfirmDialog } from "@/components/confirm-dialog"
+import { ActionLabel } from "@/components/action-label"
 import { Field, MailboxSelect } from "@/components/profile-fields"
 import { Button } from "@/components/ui/button"
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
@@ -55,6 +57,7 @@ export function SenderRuleForm({
   const stale = !!review && !sameSenderRulePlan(review, plan)
   const disabled = busy || checking || plan.unchanged
   const noteLabel = uiText(allow ? "备注" : "原因")
+  const updatingNote = !!plan.existing && !plan.opposite && !plan.globalOpposite
   const action = uiText(allow ? "加入白名单" : "加入拦截")
   const oppositeLabel = uiText(allow ? "拦截名单" : "白名单")
 
@@ -153,14 +156,19 @@ export function SenderRuleForm({
               </>
             )}
           </div>
-          <Button className="w-full" disabled={disabled}>
-            {busy
-              ? uiText("处理中...")
-              : checking
-                ? uiText("正在核对名单…")
-                : plan.existing && !plan.opposite && !plan.globalOpposite
-                  ? uiText("更新{0}", [noteLabel])
-                  : action}
+          <Button
+            className="w-full min-w-0 max-w-full"
+            aria-busy={busy || checking}
+            disabled={disabled}
+          >
+            <ActionLabel
+              icon={updatingNote ? Save : Plus}
+              pendingText={
+                busy ? uiText("处理中...") : checking ? uiText("正在核对名单…") : undefined
+              }
+            >
+              {updatingNote ? uiText("更新{0}", [noteLabel]) : action}
+            </ActionLabel>
           </Button>
         </form>
         <ConfirmDialog

@@ -2,9 +2,14 @@
 :root {
   color-scheme: light;
   font:
-    1rem/1.5 system-ui,
-    "PingFang SC",
+    1rem/1.5 "Segoe UI Variable Text",
+    "Segoe UI Variable",
+    "Segoe UI",
+    "Microsoft YaHei UI",
     "Microsoft YaHei",
+    system-ui,
+    -apple-system,
+    "PingFang SC",
     sans-serif;
 }
 

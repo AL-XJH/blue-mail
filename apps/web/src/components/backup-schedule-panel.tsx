@@ -1,6 +1,6 @@
 import * as React from "react"
 import { useQuery, useQueryClient } from "@tanstack/react-query"
-import { CalendarClock } from "lucide-react"
+import { CalendarClock, Save, Settings } from "lucide-react"
 import { backupApi } from "@/lib/backup-api"
 import type {
   BackupDestination,
@@ -18,6 +18,7 @@ import { uiText, useLanguage } from "@/lib/language"
 import { errorMessage } from "@/lib/ui-errors"
 import { formatDateTime } from "@/lib/utils"
 import { StatusBadge } from "@/components/status-badge"
+import { ActionLabel } from "@/components/action-label"
 import { RefreshIcon } from "@/components/refresh-icon"
 import { Button } from "@/components/ui/button"
 import {
@@ -263,13 +264,16 @@ export function BackupSchedulePanel({
       data-blue-mail-i18n-ignore
     >
       <header className="flex flex-wrap items-center justify-between gap-3">
-        <h3 className="flex items-center gap-2 text-sm font-medium">
-          <CalendarClock className="h-4 w-4" aria-hidden="true" />
-          {uiText("备份计划")}
+        <h3 className="flex min-w-0 items-center gap-2 text-sm font-medium">
+          <CalendarClock className="size-4 shrink-0 text-icon-muted" aria-hidden="true" />
+          <span className="wrap-anywhere">{uiText("备份计划")}</span>
         </h3>
-        <div className="flex flex-wrap items-center gap-2">
+        <div className="flex min-w-0 max-w-full flex-wrap items-center gap-2">
           {schedules.data && !schedules.isError && (
-            <StatusBadge tone={schedule?.enabled ? "success" : "muted"}>
+            <StatusBadge
+              tone={schedule?.enabled ? "success" : "muted"}
+              className="max-w-full wrap-anywhere"
+            >
               {uiText(schedule?.enabled ? "计划已启用" : "未启用计划")}
             </StatusBadge>
           )}
@@ -302,7 +306,7 @@ export function BackupSchedulePanel({
             }
             onClick={openEditor}
           >
-            <span className="truncate">{uiText("设置计划")}</span>
+            <ActionLabel icon={Settings}>{uiText("设置计划")}</ActionLabel>
           </Button>
         </div>
       </header>
@@ -607,16 +611,23 @@ export function BackupSchedulePanel({
               <Button
                 type="button"
                 variant="outline"
+                className="min-w-0"
                 disabled={pending}
                 onClick={() => {
                   setEditor(null)
                   setError("")
                 }}
               >
-                {uiText("取消")}
+                <span className="truncate">{uiText("取消")}</span>
               </Button>
-              <Button type="submit" disabled={pending || (!!editor?.enabled && !canEnable)}>
-                {uiText(pending ? "处理中..." : "保存")}
+              <Button
+                type="submit"
+                className="min-w-0"
+                disabled={pending || (!!editor?.enabled && !canEnable)}
+              >
+                <ActionLabel icon={Save} pendingText={pending ? uiText("处理中...") : undefined}>
+                  {uiText("保存")}
+                </ActionLabel>
               </Button>
             </DialogFooter>
           </form>

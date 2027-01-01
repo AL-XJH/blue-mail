@@ -15,7 +15,7 @@ func externalIMAPTextSearch(query string) *imap.SearchCriteria {
 		for token := range messageSearchTokens(query) {
 			term, exclude := strings.CutPrefix(token, "-")
 			field, raw, _ := strings.Cut(term, ":")
-			value := strings.TrimSpace(strings.ReplaceAll(raw, `"`, ""))
+			value := strings.TrimSpace(unquoteMessageSearchField(raw))
 			if part, ok := externalIMAPFieldSearch(strings.ToLower(field), value); ok {
 				structured = true
 				if exclude {

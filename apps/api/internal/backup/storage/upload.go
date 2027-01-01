@@ -70,8 +70,9 @@ type recoveryIndexPublisher interface {
 }
 
 type uploadError struct {
-	code  string
-	retry bool
+	code       string
+	retry      bool
+	retryAfter time.Duration
 }
 
 func (e *uploadError) Error() string { return e.code }
@@ -293,8 +294,11 @@ func uploadDestination(ctx context.Context, d Destination, data *artifact, opts 
 		if !classified.retry || attempt == opts.Attempts {
 			return result
 		}
-		// Bounded exponential backoff with jitter, cancellable during shutdown.
+		// Keep the backoff floor when the provider requests a longer wait.
+		// Provider delays are bounded when parsing the response and remain
+		// cancellable independently of the completed attempt's timeout.
 		wait := time.Duration(1<<(attempt-1))*time.Second + time.Duration(nonce[0])*time.Millisecond
+		wait = max(wait, classified.retryAfter)
 		timer := time.NewTimer(wait)
 		select {
 		case <-ctx.Done():

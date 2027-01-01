@@ -3,7 +3,7 @@ import { StartupReady } from "@/components/route-startup"
 import * as React from "react"
 import { useInfiniteQuery } from "@tanstack/react-query"
 import { Link } from "react-router-dom"
-import { Copy, Search } from "lucide-react"
+import { Copy, Eye, ListOrdered, Search } from "lucide-react"
 import type { ListResponse, SendQueueAuditEvent } from "@/lib/api-types"
 import { copyToClipboard } from "@/lib/clipboard"
 import { uiText, useLanguage as useUiLanguage } from "@/lib/language"
@@ -11,6 +11,7 @@ import { errorMessage } from "@/lib/ui-errors"
 import { formatDate, formatDateTime } from "@/lib/utils"
 import { useIsMobile } from "@/hooks/use-mobile"
 import { toast } from "@/hooks/use-toast"
+import { ActionLabel } from "@/components/action-label"
 import { StatusBadge, type StatusTone } from "@/components/status-badge"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
@@ -251,7 +252,7 @@ function SendAuditDetail({
                 </Button>
               </div>
               {canViewQueue && isQueueId && (
-                <Button asChild variant="outline" size="sm">
+                <Button asChild variant="outline" size="sm" className="min-w-0 max-w-full">
                   <Link
                     to={{
                       pathname: "/admin",
@@ -262,7 +263,7 @@ function SendAuditDetail({
                       }).toString(),
                     }}
                   >
-                    {uiText("在投递队列中查看")}
+                    <ActionLabel icon={ListOrdered}>{uiText("在投递队列中查看")}</ActionLabel>
                   </Link>
                 </Button>
               )}
@@ -309,7 +310,7 @@ const AdminSendAuditList = React.memo(function AdminSendAuditList({
           <TableHead className="hidden lg:table-cell">Message-ID</TableHead>
           <TableHead>{uiText("错误")}</TableHead>
           <TableHead className="w-[13%]">{uiText("时间")}</TableHead>
-          <TableHead className="w-16 text-center">{uiText("操作")}</TableHead>
+          <TableHead className="w-24 text-center">{uiText("操作")}</TableHead>
         </TableRow>
       </TableHeader>
       <TableBody>{rows}</TableBody>
@@ -332,12 +333,12 @@ const AdminSendAuditPage = React.memo(function AdminSendAuditPage({
         type="button"
         size="sm"
         variant="ghost"
-        className="ml-auto shrink-0 px-2 text-foreground"
+        className="ml-auto min-w-0 max-w-full shrink-0 px-2"
         aria-haspopup="dialog"
         aria-label={uiText("查看发送审计详情：{0}", [item.id])}
         onClick={(event) => onView(item, event.currentTarget)}
       >
-        {uiText("详情")}
+        <ActionLabel icon={Eye}>{uiText("详情")}</ActionLabel>
       </Button>
     )
   }
@@ -368,7 +369,7 @@ const AdminSendAuditPage = React.memo(function AdminSendAuditPage({
             </div>
           )}
         </div>
-        <div className="mt-2 flex items-center gap-1.5 text-xs tabular-nums text-muted-foreground">
+        <div className="mt-2 flex min-w-0 flex-wrap items-center gap-1.5 text-xs tabular-nums text-muted-foreground">
           <span>{formatDate(item.createdAt)}</span>
           {(item.recipients || []).length > 1 && (
             <>

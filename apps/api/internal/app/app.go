@@ -282,6 +282,7 @@ func New(cfg Config, logger *slog.Logger) (*App, error) {
 	a.startWorker(func() { a.localDeliveryWorker(workerCtx) })
 	a.startWorker(func() { a.externalIMAPWorker(workerCtx) })
 	a.startWorker(func() { a.smtpEventsCleanupWorker(workerCtx) })
+	a.startWorker(func() { a.notificationRetentionWorker(workerCtx) })
 	a.startWorker(func() { a.sessionCleanupWorker(workerCtx) })
 	a.startWorker(func() { a.domainCertificateWorker(workerCtx) })
 	if _, err := a.backupCipher(); err != nil {
@@ -2635,6 +2636,9 @@ func (a *App) createMailboxWithPasswordHashTx(ctx context.Context, tx *sql.Tx, u
 	}
 	if quotaMB < 0 {
 		quotaMB = 1024
+	}
+	if err := validateMailboxStorageQuotaMB(quotaMB); err != nil {
+		return "", err
 	}
 	if status == "" {
 		status = "active"

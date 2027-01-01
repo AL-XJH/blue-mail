@@ -271,7 +271,7 @@ func TestMailPlainTextInlineDisplayPrecedence(t *testing.T) {
 	for _, tc := range []struct{ attrs, want string }{
 		{`hidden`, "AB"}, {`style="DISPLAY : None !important; display:block"`, "AB"},
 		{`style="display:none; display:inline"`, "AXB"},
-		{`style="display:block!important;display:none"`, "AXB"},
+		{`style="display:block!important;display:none"`, "A\nX\nB"},
 		{`style="font-family:'display:none'"`, "AXB"},
 		{`style="--display:none"`, "AXB"},
 		{`style="display : none ! important"`, "AB"},

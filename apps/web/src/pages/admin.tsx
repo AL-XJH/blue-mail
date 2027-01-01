@@ -157,6 +157,7 @@ export function AdminPage() {
             >
               {uiText(section === "overview" ? "部分概览数据加载失败" : "系统设置加载失败")}
               <AdminRetryButton
+                aria-busy={failed.some((query) => query.isFetching)}
                 disabled={failed.some((query) => query.isFetching)}
                 onClick={() => failed.forEach((query) => void query.refetch())}
               />

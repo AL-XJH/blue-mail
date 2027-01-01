@@ -31,6 +31,7 @@ import hashlib
 import io
 import json
 import re
+import tempfile
 import urllib3
 from collections import Counter
 from pathlib import Path
@@ -131,6 +132,19 @@ def main() -> None:
         payload = json.loads(Path(args.existing).read_text(encoding="utf-8"))
         existing_slugs = {d: s for d, s in (payload.get("domains") or {}).items() if s.startswith("fav-")}
 
+    output = Path(args.out_json)
+    try:
+        output.parent.mkdir(parents=True, exist_ok=True)
+        if output.exists():
+            # Check the existing file without truncating its previous mapping.
+            with output.open("a", encoding="utf-8"):
+                pass
+        else:
+            with tempfile.TemporaryFile(dir=output.parent):
+                pass
+    except OSError as error:
+        ap.error(f"cannot prepare output manifest: {error}")
+
     results = {}
     done = 0
     with futures.ThreadPoolExecutor(max_workers=args.workers) as pool:
@@ -171,7 +185,7 @@ def main() -> None:
         mapping[domain] = slug
         written[kind] += 1
 
-    Path(args.out_json).write_text(json.dumps(mapping, ensure_ascii=False, indent=0), encoding="utf-8")
+    output.write_text(json.dumps(mapping, ensure_ascii=False, indent=0), encoding="utf-8")
     print(json.dumps({
         "candidates": len(domains),
         "usable": len(results),

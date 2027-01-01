@@ -3,6 +3,7 @@ package app
 import (
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 )
 
@@ -14,6 +15,7 @@ func parseContactVCards(data string) ([]contactFields, error) {
 	var fields contactFields
 	var emails []string
 	var structuredName string
+	var namePref int
 	var inCard, version bool
 	number := 0
 	consume := func(line string) error {
@@ -28,6 +30,7 @@ func parseContactVCards(data string) ([]contactFields, error) {
 			inCard, version = true, false
 			fields, emails = contactFields{}, nil
 			structuredName = ""
+			namePref = 0
 			return nil
 		}
 		if !inCard {
@@ -48,7 +51,7 @@ func parseContactVCards(data string) ([]contactFields, error) {
 			inCard = false
 			return nil
 		}
-		key, value, err := contactVCardProperty(line)
+		key, value, pref, err := contactVCardProperty(line)
 		if err != nil {
 			// N was previously ignored. Unsupported N parameters must not
 			// prevent otherwise valid cards from importing.
@@ -64,10 +67,11 @@ func parseContactVCards(data string) ([]contactFields, error) {
 			}
 			version = true
 		case "FN":
-			if fields.Name != nil {
-				return errors.New("multiple FN properties")
+			if fields.Name == nil {
+				// An explicit empty FN still suppresses the N fallback.
+				fields.Name = new(string)
 			}
-			fields.Name = &value
+			*fields.Name, namePref = contactVCardPreferredName(*fields.Name, namePref, value, pref)
 		case "N":
 			if fields.Name == nil && structuredName == "" {
 				structuredName = contactVCardStructuredName(value)
@@ -141,13 +145,34 @@ func (h *contactVCardHeader) next(line string) (string, byte) {
 	return "", 0
 }
 
-func contactVCardProperty(line string) (string, string, error) {
+// RFC 6350 ranks 1 through 100 ahead of an unspecified preference.
+func contactVCardNamePreference(value string) int {
+	value = strings.Trim(value, "\"")
+	if len(value) <= 2 || value == "100" {
+		if rank, err := strconv.ParseUint(value, 10, 8); err == nil && rank >= 1 && rank <= 100 {
+			return int(rank)
+		}
+	}
+	return 101
+}
+
+// Both import paths keep the first nonempty name at the best rank.
+func contactVCardPreferredName(name string, pref int, candidate string, candidatePref int) (string, int) {
+	candidate = strings.TrimSpace(candidate)
+	if candidate != "" && (name == "" || candidatePref < pref) {
+		return candidate, candidatePref
+	}
+	return name, pref
+}
+
+func contactVCardProperty(line string) (string, string, int, error) {
 	var key string
 	var header contactVCardHeader
+	pref := 101
 	for {
 		part, sep := header.next(line)
 		if sep == 0 {
-			return key, "", errors.New("invalid property")
+			return key, "", pref, errors.New("invalid property")
 		}
 		if key == "" {
 			if _, name, grouped := strings.Cut(part, "."); grouped {
@@ -156,36 +181,40 @@ func contactVCardProperty(line string) (string, string, error) {
 			key = strings.ToUpper(part)
 			switch key {
 			case "", "BEGIN", "END":
-				return "", "", errors.New("invalid property")
+				return "", "", pref, errors.New("invalid property")
 			case "VERSION", "FN", "N", "EMAIL", "NOTE":
 			default:
-				return "", "", nil
+				return "", "", pref, nil
 			}
 		} else {
 			name, value, ok := strings.Cut(part, "=")
 			if !ok || name == "" {
-				return key, "", errors.New("invalid property parameter")
+				return key, "", pref, errors.New("invalid property parameter")
 			}
 			value = strings.Trim(value, "\"")
 			switch strings.ToUpper(name) {
 			case "ENCODING":
-				return key, "", errors.New("encoded contact fields are unsupported")
+				return key, "", pref, errors.New("encoded contact fields are unsupported")
 			case "CHARSET":
 				if !strings.EqualFold(value, "UTF-8") {
-					return key, "", errors.New("expected UTF-8")
+					return key, "", pref, errors.New("expected UTF-8")
 				}
 			case "VALUE":
 				if !strings.EqualFold(value, "text") {
-					return key, "", errors.New("expected a text property")
+					return key, "", pref, errors.New("expected a text property")
+				}
+			case "PREF":
+				if key == "FN" {
+					pref = contactVCardNamePreference(value)
 				}
 			}
 		}
 		if sep == ':' {
 			if key == "N" {
-				return key, line[header.pos:], nil
+				return key, line[header.pos:], pref, nil
 			}
 			value, err := unescapeContactVCard(line[header.pos:])
-			return key, value, err
+			return key, value, pref, err
 		}
 	}
 }

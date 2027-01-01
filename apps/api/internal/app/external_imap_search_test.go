@@ -206,7 +206,7 @@ func TestExternalIMAPSearchWithoutUIDNext(t *testing.T) {
 					fmt.Fprintf(peer, "* SEARCH 17\r\n%s OK searched\r\n", tag)
 				}
 			case strings.HasPrefix(cmd, "UID FETCH "):
-				if strings.HasPrefix(cmd, "UID FETCH 17 ") && !strings.Contains(cmd, "BODY") {
+				if strings.HasPrefix(cmd, "UID FETCH 17 ") && !strings.Contains(cmd, "BODY.PEEK[") && !strings.Contains(cmd, "BODY[") {
 					fmt.Fprintf(peer, "* 1 FETCH (UID 17 RFC822.SIZE 3000000 FLAGS ())\r\n%s OK fetched\r\n", tag)
 				} else {
 					fmt.Fprintf(peer, "%s BAD unexpected fetch\r\n", tag)

@@ -1729,8 +1729,8 @@ func (a *App) handleCreateMailbox(w http.ResponseWriter, r *http.Request) {
 	// 省略 = 默认 1024；显式 0 = 不限（前端表单标注的「0 为不限」）。
 	quotaMB := 1024
 	if req.QuotaMB != nil {
-		if *req.QuotaMB < 0 {
-			badRequest(w, errors.New("quotaMb must not be negative"))
+		if err := validateMailboxStorageQuotaMB(*req.QuotaMB); err != nil {
+			badRequest(w, err)
 			return
 		}
 		quotaMB = *req.QuotaMB
@@ -1861,8 +1861,8 @@ func (a *App) updateMailbox(w http.ResponseWriter, r *http.Request, openAPI bool
 	if req.QuotaMB != nil {
 		// 0 = 不限（配额校验与 Dovecot 的 0M 都按「不限额」解释）。以前只接受
 		// >0，管理员把配额改成 0 时接口 200、库里没变，界面却显示已保存。
-		if *req.QuotaMB < 0 {
-			badRequest(w, errors.New("quotaMb must not be negative"))
+		if err := validateMailboxStorageQuotaMB(*req.QuotaMB); err != nil {
+			badRequest(w, err)
 			return
 		}
 	}

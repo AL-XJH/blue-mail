@@ -334,6 +334,14 @@ func contactEmail(raw string) (string, error) {
 	return email, nil
 }
 
+// The fallback must fit every valid address, including an explicit vCard FN.
+func contactNameLimit(name, email string) int {
+	if name == email {
+		return 320
+	}
+	return 120
+}
+
 func (f contactFields) apply(item Contact) (Contact, error) {
 	if f.Email != nil {
 		email, err := contactEmail(*f.Email)
@@ -354,13 +362,7 @@ func (f contactFields) apply(item Contact) (Contact, error) {
 	if item.Name == "" {
 		item.Name = item.Email
 	}
-	nameLimit := 120
-	if item.Name == item.Email {
-		// The fallback must fit every valid address, including when a vCard
-		// export supplies it explicitly as FN.
-		nameLimit = 320
-	}
-	if err := validateDisplayText(item.Name, nameLimit, false); err != nil {
+	if err := validateDisplayText(item.Name, contactNameLimit(item.Name, item.Email), false); err != nil {
 		return Contact{}, errors.New("name contains disallowed characters or is too long")
 	}
 	if f.Note != nil {
@@ -542,7 +544,7 @@ func (a *App) handleDeleteContact(w http.ResponseWriter, r *http.Request) {
 
 func (a *App) handleListSignatures(w http.ResponseWriter, r *http.Request) {
 	user := currentUser(r)
-	rows, err := a.db.QueryContext(r.Context(), `SELECT id,user_id,mailbox_id,name,content,is_default,created_at,updated_at FROM mail_signatures WHERE user_id=? ORDER BY is_default DESC, updated_at DESC, created_at DESC`, user.ID)
+	rows, err := a.db.QueryContext(r.Context(), `SELECT id,user_id,mailbox_id,name,content,is_default,created_at,updated_at FROM mail_signatures WHERE user_id=?`, user.ID)
 	if err != nil {
 		respondError(w, http.StatusInternalServerError, "failed to load signatures")
 		return
@@ -561,6 +563,19 @@ func (a *App) handleListSignatures(w http.ResponseWriter, r *http.Request) {
 		respondError(w, http.StatusInternalServerError, "failed to load items")
 		return
 	}
+	// RFC3339Nano text can use different fractional widths and time zones.
+	slices.SortFunc(items, func(left, right MailSignature) int {
+		if left.IsDefault != right.IsDefault {
+			if left.IsDefault {
+				return -1
+			}
+			return 1
+		}
+		if order := right.UpdatedAt.Compare(left.UpdatedAt); order != 0 {
+			return order
+		}
+		return right.CreatedAt.Compare(left.CreatedAt)
+	})
 	respondJSON(w, http.StatusOK, map[string]any{"items": items})
 }
 
@@ -1171,7 +1186,7 @@ func (a *App) mailStatsSummary(ctx context.Context, userID, mailboxID string) (M
 	if err != nil {
 		return out, err
 	}
-	out.QuotaBytes = quotaMB * 1024 * 1024
+	out.QuotaBytes = mailboxStorageQuotaBytes(quotaMB)
 	if out.QuotaBytes > 0 {
 		out.QuotaUsedPct = float64(out.StorageBytes) / float64(out.QuotaBytes) * 100
 	}
@@ -1237,7 +1252,7 @@ func (a *App) mailStats(ctx context.Context, db mailStatsQueryer, userID, mailbo
 		if err != nil {
 			return stats, err
 		}
-		stats.QuotaBytes = quotaMB * 1024 * 1024
+		stats.QuotaBytes = mailboxStorageQuotaBytes(quotaMB)
 		if stats.QuotaBytes > 0 {
 			stats.QuotaUsedPct = float64(stats.StorageBytes) / float64(stats.QuotaBytes) * 100
 		}

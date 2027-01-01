@@ -8,6 +8,7 @@ import {
   RotateCcw,
   Save,
   Search,
+  SlidersHorizontal,
   Trash2,
   Upload,
   X,
@@ -188,7 +189,7 @@ export default function ContactsSection({
                   type="button"
                   size="sm"
                   variant="outline"
-                  className="max-w-full"
+                  className="min-w-0 max-w-full"
                   disabled={actionsDisabled}
                 >
                   <ActionLabel icon={Upload}>{uiText("导入 vCard")}</ActionLabel>
@@ -226,9 +227,12 @@ export default function ContactsSection({
       </Card>
       <Card className="min-w-0">
         <CardHeader>
-          <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex min-w-0 max-w-full flex-wrap items-center justify-between gap-2">
             <CardTitle>{uiText("联系人列表")}</CardTitle>
-            <span role="status" className="ml-auto text-xs tabular-nums text-muted-foreground">
+            <span
+              role="status"
+              className="ml-auto min-w-0 max-w-full wrap-anywhere text-xs tabular-nums text-muted-foreground"
+            >
               {loading
                 ? uiText("加载中...")
                 : !failed &&
@@ -281,15 +285,15 @@ export default function ContactsSection({
         </CardHeader>
         <CardContent className="space-y-2">
           {failed && (
-            <ProfileRetryAlert disabled={loading} onRetry={onRetry}>
+            <ProfileRetryAlert aria-busy={loading} disabled={loading} onRetry={onRetry}>
               {uiText("联系人加载失败")}
             </ProfileRetryAlert>
           )}
           {(pageItems.length > 0 || selected.length > 0) && (
-            <div className="flex flex-wrap items-center gap-2 px-3">
+            <div className="flex min-w-0 max-w-full flex-wrap items-center gap-2 px-3">
               {pageItems.length > 0 && (
                 <>
-                  <div className="flex min-w-0 items-center gap-2">
+                  <div className="flex min-w-0 max-w-full items-center gap-2">
                     <Checkbox
                       id={selectPageId}
                       disabled={actionsDisabled}
@@ -302,7 +306,7 @@ export default function ContactsSection({
                       }
                       onCheckedChange={(value) => selectContacts(pageItems, value === true)}
                     />
-                    <Label htmlFor={selectPageId} className="text-xs">
+                    <Label htmlFor={selectPageId} className="min-w-0 wrap-anywhere text-xs">
                       {uiText(reviewing ? "取消选择本页" : "全选本页")}
                     </Label>
                   </div>
@@ -311,15 +315,15 @@ export default function ContactsSection({
                       type="button"
                       size="sm"
                       variant="ghost"
-                      className="max-w-full"
+                      className="min-w-0 max-w-full"
                       disabled={actionsDisabled}
                       onClick={() => selectContacts(matches, !allMatched)}
                     >
-                      <span className="truncate">
+                      <ActionLabel icon={allMatched ? X : Check}>
                         {uiText(allMatched ? "取消选择全部匹配（{0}）" : "选择全部匹配（{0}）", [
                           matches.length,
                         ])}
-                      </span>
+                      </ActionLabel>
                     </Button>
                   )}
                 </>
@@ -330,20 +334,20 @@ export default function ContactsSection({
                     type="button"
                     size="sm"
                     variant={reviewing ? "secondary" : "ghost"}
-                    className="max-w-full forced-colors:aria-pressed:underline"
+                    className="min-w-0 max-w-full forced-colors:aria-pressed:underline"
                     aria-pressed={reviewing}
                     onClick={() => {
                       setOnlySelected(!reviewing)
                       setPage(1)
                     }}
                   >
-                    <span className="truncate">{uiText("只看已选")}</span>
+                    <ActionLabel icon={SlidersHorizontal}>{uiText("只看已选")}</ActionLabel>
                   </Button>
                   <Button
                     type="button"
                     variant="outline"
                     size="sm"
-                    className="ml-auto max-w-full"
+                    className="ml-auto min-w-0 max-w-full"
                     disabled={actionsDisabled}
                     onClick={() => onCopy(selectedEmails)}
                   >
@@ -355,13 +359,13 @@ export default function ContactsSection({
                     type="button"
                     variant="ghost"
                     size="sm"
-                    className="max-w-full"
+                    className="min-w-0 max-w-full"
                     onClick={() => setSelectedIds(new Set())}
                   >
                     <ActionLabel icon={X}>{uiText("清空选择")}</ActionLabel>
                   </Button>
                   {selected.length > selectedMatches.length && (
-                    <p role="status" className="w-full text-xs text-muted-foreground">
+                    <p role="status" className="w-full wrap-anywhere text-xs text-muted-foreground">
                       {uiText("复制和导出将包含搜索结果之外的 {0} 位已选联系人。", [
                         selected.length - selectedMatches.length,
                       ])}
@@ -675,10 +679,10 @@ function ContactForm({
             {uiText(problems.note)}
           </p>
         )}
-        <div className="flex flex-wrap justify-end gap-2 [&>button]:max-w-full">
+        <div className="flex min-w-0 flex-wrap justify-end gap-2 [&>button]:min-w-0 [&>button]:max-w-full">
           {onCancel && (
             <Button type="button" variant="outline" onClick={onCancel}>
-              <span className="truncate">{uiText("取消")}</span>
+              <ActionLabel icon={X}>{uiText("取消")}</ActionLabel>
             </Button>
           )}
           {checkFailed && !checking ? (
@@ -761,7 +765,7 @@ function ExportContacts({
           type="button"
           variant="outline"
           size="sm"
-          className="max-w-full"
+          className="min-w-0 max-w-full"
           disabled={disabled}
         >
           <ActionLabel icon={Download}>{uiText(selected ? "导出已选" : "导出")}</ActionLabel>
@@ -807,9 +811,9 @@ function ExportContacts({
             {uiText("导出失败，请重试")}
           </p>
         )}
-        <DialogFooter>
+        <DialogFooter className="[&>button]:min-w-0">
           <Button type="button" variant="outline" onClick={() => review(false)}>
-            {uiText("取消")}
+            <ActionLabel icon={X}>{uiText("取消")}</ActionLabel>
           </Button>
           {changed ? (
             <Button type="button" disabled={disabled} onClick={() => review(true)}>

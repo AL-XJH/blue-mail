@@ -110,8 +110,8 @@ export default function FormatToolbar({ editor }: { editor: Editor }) {
   }
 
   return (
-    <div className="grid min-h-12 shrink-0 gap-1 border-b bg-muted/45 px-3 py-2 min-[520px]:grid-cols-2 sm:px-6 lg:flex lg:gap-3">
-      <div className="flex items-center gap-1">
+    <div className="grid min-h-12 min-w-0 shrink-0 gap-1 border-b bg-muted/45 px-3 py-2 min-[520px]:grid-cols-2 sm:px-6 lg:flex lg:gap-3">
+      <div className="flex min-w-0 flex-wrap items-center gap-1">
         <ToolbarButton
           label={uiText("清除格式")}
           onClick={() => editor.chain().focus().unsetAllMarks().clearNodes().run()}
@@ -122,13 +122,11 @@ export default function FormatToolbar({ editor }: { editor: Editor }) {
           <DropdownMenuTrigger asChild>
             <Button
               type="button"
-              variant="ghost"
+              variant={activeFont ? "secondary" : "outline"}
               size="sm"
               className={cn(
-                "h-8 w-28 justify-between px-2 font-normal",
-                activeFont
-                  ? activeToolClass
-                  : "border-border bg-card text-foreground hover:border-brand/40 data-[state=open]:border-brand/50"
+                "w-28 min-w-0 max-w-full justify-between px-2 font-normal",
+                activeFont && activeToolClass
               )}
               onMouseDown={(event) => event.preventDefault()}
             >
@@ -155,17 +153,15 @@ export default function FormatToolbar({ editor }: { editor: Editor }) {
           <DropdownMenuTrigger asChild>
             <Button
               type="button"
-              variant="ghost"
+              variant={activeFontSize !== "3" ? "secondary" : "outline"}
               size="sm"
               className={cn(
-                "h-8 w-20 justify-between px-2 font-normal",
-                activeFontSize !== "3"
-                  ? activeToolClass
-                  : "border-border bg-card text-foreground hover:border-brand/40 data-[state=open]:border-brand/50"
+                "w-20 min-w-0 max-w-full justify-between px-2 font-normal",
+                activeFontSize !== "3" && activeToolClass
               )}
               onMouseDown={(event) => event.preventDefault()}
             >
-              {uiText(fontSizeLabel(activeFontSize))}
+              <span className="truncate">{uiText(fontSizeLabel(activeFontSize))}</span>
               <ChevronDown className="h-3.5 w-3.5" />
             </Button>
           </DropdownMenuTrigger>
@@ -185,7 +181,7 @@ export default function FormatToolbar({ editor }: { editor: Editor }) {
           </DropdownMenuContent>
         </DropdownMenu>
       </div>
-      <div className="flex items-center gap-1 lg:border-l lg:pl-3">
+      <div className="flex min-w-0 flex-wrap items-center gap-1 lg:border-l lg:pl-3">
         <ToolbarButton
           label={uiText("加粗")}
           active={format.bold}
@@ -218,12 +214,9 @@ export default function FormatToolbar({ editor }: { editor: Editor }) {
           <DropdownMenuTrigger asChild>
             <Button
               type="button"
-              variant="ghost"
+              variant={activeColor ? "secondary" : "ghost"}
               size="icon"
-              className={cn(
-                "relative size-8 data-[state=open]:border-brand/40 data-[state=open]:bg-brand-soft",
-                activeColor && activeToolClass
-              )}
+              className={cn("relative size-8", activeColor && activeToolClass)}
               title={uiText("文字颜色")}
               aria-label={uiText("文字颜色")}
               onMouseDown={(event) => event.preventDefault()}
@@ -265,12 +258,9 @@ export default function FormatToolbar({ editor }: { editor: Editor }) {
           <DropdownMenuTrigger asChild>
             <Button
               type="button"
-              variant="ghost"
+              variant={activeHighlight ? "secondary" : "ghost"}
               size="icon"
-              className={cn(
-                "relative size-8 data-[state=open]:border-brand/40 data-[state=open]:bg-brand-soft",
-                activeHighlight && activeToolClass
-              )}
+              className={cn("relative size-8", activeHighlight && activeToolClass)}
               title={uiText("高亮")}
               aria-label={uiText("高亮")}
               onMouseDown={(event) => event.preventDefault()}
@@ -309,7 +299,7 @@ export default function FormatToolbar({ editor }: { editor: Editor }) {
           </DropdownMenuContent>
         </DropdownMenu>
       </div>
-      <div className="flex items-center gap-1 lg:border-l lg:pl-3">
+      <div className="flex min-w-0 flex-wrap items-center gap-1 lg:border-l lg:pl-3">
         <ToolbarButton
           label={uiText("无序列表")}
           active={format.bulletList}
@@ -339,7 +329,7 @@ export default function FormatToolbar({ editor }: { editor: Editor }) {
           <IndentIncrease className="h-4 w-4" />
         </ToolbarButton>
       </div>
-      <div className="flex items-center gap-1 lg:border-l lg:pl-3">
+      <div className="flex min-w-0 flex-wrap items-center gap-1 lg:border-l lg:pl-3">
         <ToolbarButton
           label={uiText("左对齐")}
           active={format.left}

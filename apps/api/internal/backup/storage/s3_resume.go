@@ -122,6 +122,7 @@ func (s *s3Uploader) resume(ctx context.Context, a *artifact, store CheckpointSt
 	}
 	sort.Slice(state.Parts, func(i, j int) bool { return state.Parts[i].Number < state.Parts[j].Number })
 	completed := []types.CompletedPart{}
+	reusingPrefix := true
 	for number := int32(1); number <= maxParts; number++ {
 		start := int64(number-1) * transferPartBytes
 		size := min(transferPartBytes, a.size-start)
@@ -133,6 +134,15 @@ func (s *s3Uploader) resume(ctx context.Context, a *artifact, store CheckpointSt
 		part, ok := known[number]
 		r, exists := remote[number]
 		if !ok || !exists || part.Bytes != size || part.MD5 != checksum || aws.ToString(r.ETag) != part.ETag || aws.ToInt64(r.Size) != size {
+			if reusingPrefix {
+				// Save the whole verified prefix before attempting a new part.
+				// Rechecking old parts must not persist smaller intermediate offsets.
+				state.Phase, state.Offset = "uploading", start
+				if err := saveTransfer(ctx, store, s.destination.ID, *state); err != nil {
+					return "", err
+				}
+				reusingPrefix = false
+			}
 			// A lost acknowledgement may leave an unrecorded part. Re-PUT that
 			// same part number with the pinned source, rather than guessing bytes.
 			uploaded, err := api.UploadPart(ctx, &s3.UploadPartInput{Bucket: aws.String(s.bucket), Key: aws.String(key), UploadId: aws.String(state.UploadID), PartNumber: aws.Int32(number), Body: io.NewSectionReader(a.file, start, size), ContentLength: aws.Int64(size), ContentMD5: aws.String(checksum)})
@@ -155,8 +165,10 @@ func (s *s3Uploader) resume(ctx context.Context, a *artifact, store CheckpointSt
 		}
 		state.Phase = "uploading"
 		state.Offset = start + size
-		if err := saveTransfer(ctx, store, s.destination.ID, *state); err != nil {
-			return "", err
+		if !reusingPrefix {
+			if err := saveTransfer(ctx, store, s.destination.ID, *state); err != nil {
+				return "", err
+			}
 		}
 		completed = append(completed, types.CompletedPart{PartNumber: aws.Int32(number), ETag: aws.String(part.ETag)})
 	}

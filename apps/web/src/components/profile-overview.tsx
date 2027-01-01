@@ -16,7 +16,9 @@ import {
   Link2,
   LockKeyhole,
   Monitor,
+  Save,
   ShieldCheck,
+  Trash2,
   TriangleAlert,
 } from "lucide-react"
 import { api, type User } from "@/lib/api"
@@ -24,6 +26,7 @@ import { cn } from "@/lib/utils"
 import { DisplayMode, useDisplayMode } from "@/lib/display-mode"
 import { useShowSenderAvatars } from "@/lib/sender-avatars"
 import { patchMe } from "@/hooks/use-me"
+import { ActionLabel } from "@/components/action-label"
 import { Button } from "@/components/ui/button"
 import { PasswordInput } from "@/components/ui/password-input"
 import { Input } from "@/components/ui/input"
@@ -215,11 +218,17 @@ export default function ProfileOverview({
                   type="button"
                   variant="outline"
                   size="sm"
+                  className="min-w-0 max-w-full"
+                  aria-busy={uploadAvatar.isPending}
                   onClick={() => avatarInputRef.current?.click()}
                   disabled={avatarPending}
                 >
-                  <Camera aria-hidden="true" />
-                  {uploadAvatar.isPending ? uiText("上传中...") : uiText("上传头像")}
+                  <ActionLabel
+                    icon={Camera}
+                    pendingText={uploadAvatar.isPending ? uiText("上传中...") : undefined}
+                  >
+                    {uiText("上传头像")}
+                  </ActionLabel>
                 </Button>
                 {user.avatarUrl && (
                   <>
@@ -227,10 +236,17 @@ export default function ProfileOverview({
                       type="button"
                       variant="destructive"
                       size="sm"
+                      className="min-w-0 max-w-full"
+                      aria-busy={removeAvatar.isPending}
                       onClick={() => setConfirmRemoveAvatar(true)}
                       disabled={avatarPending}
                     >
-                      {removeAvatar.isPending ? uiText("移除中...") : uiText("移除头像")}
+                      <ActionLabel
+                        icon={Trash2}
+                        pendingText={removeAvatar.isPending ? uiText("移除中...") : undefined}
+                      >
+                        {uiText("移除头像")}
+                      </ActionLabel>
                     </Button>
                     <ConfirmDialog
                       open={confirmRemoveAvatar}
@@ -286,8 +302,17 @@ export default function ProfileOverview({
               </Field>
             </div>
             <div className="flex justify-end">
-              <Button className="h-10 w-full @sm:h-9 @sm:w-auto" disabled={profile.isPending}>
-                {profile.isPending ? uiText("保存中...") : uiText("保存资料")}
+              <Button
+                className="h-10 w-full min-w-0 max-w-full @sm:h-9 @sm:w-auto"
+                aria-busy={profile.isPending}
+                disabled={profile.isPending}
+              >
+                <ActionLabel
+                  icon={Save}
+                  pendingText={profile.isPending ? uiText("保存中...") : undefined}
+                >
+                  {uiText("保存资料")}
+                </ActionLabel>
               </Button>
             </div>
           </form>

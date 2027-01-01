@@ -40,6 +40,7 @@ import {
   Forward,
   History,
   Inbox,
+  LoaderCircle,
   Mail,
   MailCheck,
   MailOpen,
@@ -49,6 +50,7 @@ import {
   Reply,
   ReplyAll,
   RotateCcw,
+  Save,
   Search,
   Send,
   Settings,
@@ -78,6 +80,7 @@ import { isMailOffline } from "@/lib/use-online"
 import { SidebarCollapse, SidebarAccountActions } from "@/components/sidebar-account-actions"
 import { useDisplayMode } from "@/lib/display-mode"
 import { SELECTED_MAILBOX_STORAGE_KEY } from "@/lib/mail-storage"
+import { ActionLabel } from "@/components/action-label"
 import { Button } from "@/components/ui/button"
 import type { ComposeToAddress } from "@/lib/mail-mailto"
 import { useMailListPage } from "@/lib/mail-list-page"
@@ -4791,14 +4794,18 @@ export function MailPage() {
         </div>
         {canComposeMail && (
           <Button
-            className="mt-2 w-full"
+            className="mt-2 min-w-0 w-full max-w-full"
             size={sidebarCollapsed ? "icon" : "lg"}
-            aria-label={sidebarCollapsed ? uiText("写邮件") : undefined}
+            aria-label={uiText("写邮件")}
+            title={uiText("写邮件")}
             onClick={() => openCompose()}
             disabled={!selectedMailbox && !allMailboxesView}
           >
-            <PencilLine className="h-4 w-4" />
-            {!sidebarCollapsed && <span>{uiText("写邮件")}</span>}
+            {sidebarCollapsed ? (
+              <PencilLine aria-hidden="true" />
+            ) : (
+              <ActionLabel icon={PencilLine}>{uiText("写邮件")}</ActionLabel>
+            )}
           </Button>
         )}
       </SidebarHeader>
@@ -4911,6 +4918,7 @@ export function MailPage() {
                               <MailStateButton
                                 type="button"
                                 icon={RotateCcw}
+                                aria-busy={sidebarFolders.isFetching}
                                 disabled={sidebarFolders.isFetching}
                                 onClick={() =>
                                   void sidebarFolders.refetch({ cancelRefetch: false })
@@ -4946,13 +4954,20 @@ export function MailPage() {
                       variant="ghost"
                       size="sm"
                       className="min-w-0 max-w-full"
+                      aria-busy={externalMailAccounts.isFetching}
                       disabled={externalMailAccounts.isFetching}
                       onClick={() => void externalMailAccounts.refetch()}
                     >
-                      <RotateCcw aria-hidden="true" />
-                      <span className="truncate">
-                        {uiText("外部邮箱")} · {uiText("重试")}
-                      </span>
+                      <ActionLabel
+                        icon={RotateCcw}
+                        pendingText={
+                          externalMailAccounts.isFetching
+                            ? `${uiText("外部邮箱")} · ${uiText("重试")}`
+                            : undefined
+                        }
+                      >
+                        {`${uiText("外部邮箱")} · ${uiText("重试")}`}
+                      </ActionLabel>
                     </Button>
                   )}
                   {!sidebarCollapsed &&
@@ -5144,7 +5159,11 @@ export function MailPage() {
         text={errorMessage(messageList.error)}
         icon={<TriangleAlert className="h-6 w-6" />}
         action={
-          <MailStateButton icon={RotateCcw} onClick={() => void messageList.refetch()}>
+          <MailStateButton
+            icon={RotateCcw}
+            aria-busy={messageList.isFetching}
+            onClick={() => void messageList.refetch()}
+          >
             {uiText("重试")}
           </MailStateButton>
         }
@@ -5201,8 +5220,8 @@ export function MailPage() {
           {listSearch}
         </div>
         <div className="shrink-0 border-b border-border/80 px-2 py-2 @xs/tools:px-3 @sm/tools:px-4">
-          <div className="flex items-center justify-between gap-2">
-            <div className="flex min-w-0 flex-1 flex-wrap items-center gap-x-1 gap-y-1 @xs/tools:gap-x-2">
+          <div className="flex min-w-0 max-w-full items-center justify-between gap-2">
+            <div className="flex min-w-0 max-w-full flex-1 flex-wrap items-center gap-x-1 gap-y-1 @xs/tools:gap-x-2">
               {pageSelection}
               <MailListTitle
                 title={mailView === "label" && selectedLabel ? selectedLabel.name : viewTitle}
@@ -5222,7 +5241,7 @@ export function MailPage() {
                 />
               )}
               {selectedCountOnPage > 0 && (
-                <span className="shrink-0 rounded bg-brand-soft px-1.5 py-1 text-xs font-medium text-brand-strong tabular-nums">
+                <span className="min-w-0 max-w-full rounded bg-brand-soft px-1.5 py-1 text-xs font-medium text-brand-strong tabular-nums [overflow-wrap:anywhere]">
                   {uiText("已选 {0} 封", [selectedCountOnPage])}
                 </span>
               )}
@@ -5232,14 +5251,17 @@ export function MailPage() {
                   variant="ghost"
                   size="icon"
                   className="size-8"
+                  aria-busy={markReadPending}
                   aria-label={markAllReadTitle}
                   onClick={confirmMarkAllRead}
                   disabled={markAllReadDisabled}
                   title={markAllReadTitle}
                 >
-                  <MailCheck
-                    className={markReadPending ? "motion-safe:animate-pulse" : undefined}
-                  />
+                  {markReadPending ? (
+                    <LoaderCircle aria-hidden="true" className="motion-safe:animate-spin" />
+                  ) : (
+                    <MailCheck aria-hidden="true" />
+                  )}
                 </Button>
               )}
               {selectedCountOnPage === 0 && clearableFolderTarget && (
@@ -5248,12 +5270,17 @@ export function MailPage() {
                   variant="destructive"
                   size="icon"
                   className="size-8"
+                  aria-busy={clearFolder.isPending}
                   onClick={confirmClearCurrentFolder}
                   disabled={folderActionPending || (messageTotalCount ?? 0) === 0}
                   title={clearableFolderTarget.label}
                   aria-label={clearableFolderTarget.label}
                 >
-                  <Trash2 className="h-4 w-4" />
+                  {clearFolder.isPending ? (
+                    <LoaderCircle aria-hidden="true" className="motion-safe:animate-spin" />
+                  ) : (
+                    <Trash2 aria-hidden="true" />
+                  )}
                 </Button>
               )}
             </div>
@@ -5371,7 +5398,7 @@ export function MailPage() {
                   <h2 className="min-w-0 grow shrink basis-full text-xl leading-snug font-semibold tracking-tight [overflow-wrap:anywhere] @xl/reader:basis-[14rem] @4xl/reader:text-2xl">
                     {selected.subject || uiText("(无主题)")}
                   </h2>
-                  <div className="flex max-w-full shrink-0 flex-wrap items-center gap-1.5 @4xl/reader:gap-2 @max-xl/reader:[&>button:not(.size-8)]:px-2">
+                  <div className="flex min-w-0 max-w-full shrink-0 flex-wrap items-center gap-1.5 [&>button]:min-w-0 [&>button]:max-w-full @4xl/reader:gap-2 @max-xl/reader:[&>button:not(.size-8)]:px-2">
                     <MailReaderNavigation
                       layout="desktop"
                       previousMessage={previousMessage}
@@ -5381,20 +5408,17 @@ export function MailPage() {
                     />
                     {canComposeMail && (
                       <Button variant="default" size="sm" onClick={() => openReply(selected)}>
-                        <Reply className="h-4 w-4" />
-                        {uiText("回复")}
+                        <ActionLabel icon={Reply}>{uiText("回复")}</ActionLabel>
                       </Button>
                     )}
                     {canComposeMail && (
                       <Button variant="outline" size="sm" onClick={() => openReplyAll(selected)}>
-                        <ReplyAll className="h-4 w-4" />
-                        {uiText("全部回复")}
+                        <ActionLabel icon={ReplyAll}>{uiText("全部回复")}</ActionLabel>
                       </Button>
                     )}
                     {canComposeMail && (
                       <Button variant="outline" size="sm" onClick={() => openForward(selected)}>
-                        <Forward className="h-4 w-4" />
-                        {uiText("转发")}
+                        <ActionLabel icon={Forward}>{uiText("转发")}</ActionLabel>
                       </Button>
                     )}
                     {canViewAudit && selected.sendQueueId && (
@@ -5403,8 +5427,7 @@ export function MailPage() {
                         size="sm"
                         onClick={() => openMessageSendTimeline(selected)}
                       >
-                        <History className="h-4 w-4" />
-                        {uiText("投递时间线")}
+                        <ActionLabel icon={History}>{uiText("投递时间线")}</ActionLabel>
                       </Button>
                     )}
                     {canSendSelectedMailbox &&
@@ -5425,8 +5448,7 @@ export function MailPage() {
                           size="sm"
                           onClick={() => moveMessageToFolder(selected, "Inbox")}
                         >
-                          <ArchiveRestore className="h-4 w-4" />
-                          {uiText("取消归档")}
+                          <ActionLabel icon={ArchiveRestore}>{uiText("取消归档")}</ActionLabel>
                         </Button>
                       ) : (
                         <Button
@@ -5434,8 +5456,7 @@ export function MailPage() {
                           size="sm"
                           onClick={() => moveMessageToFolder(selected, "Archive")}
                         >
-                          <Archive className="h-4 w-4" />
-                          {uiText("归档")}
+                          <ActionLabel icon={Archive}>{uiText("归档")}</ActionLabel>
                         </Button>
                       ))}
                     {canSendSelectedMailbox &&
@@ -5582,6 +5603,7 @@ export function MailPage() {
           <div className="flex max-w-full flex-wrap justify-center gap-2">
             <MailStateButton
               icon={RotateCcw}
+              aria-busy={lookupFailure.isFetching}
               disabled={lookupFailure.isFetching || openingPaused}
               onClick={() => void lookupFailure.refetch()}
             >
@@ -5678,6 +5700,7 @@ export function MailPage() {
       onClearFolder={confirmClearCurrentFolder}
       clearFolderLabel={clearableFolderTarget?.label}
       clearFolderPending={folderActionPending}
+      clearingFolder={clearFolder.isPending}
       markAllReadDisabled={markAllReadDisabled}
       markAllReadTitle={markAllReadTitle}
       onSelect={openMessage}
@@ -6239,9 +6262,8 @@ function NoMailboxState({ onOpenSettings }: { onOpenSettings: () => void }) {
         <div className="mt-2 text-sm text-muted-foreground">
           {uiText("请在个人中心申请邮箱，或联系管理员为当前账号分配邮箱。")}
         </div>
-        <Button className="mt-5" onClick={onOpenSettings}>
-          <Settings className="h-4 w-4" />
-          {uiText("前往个人中心")}
+        <Button className="mt-5 min-w-0 max-w-full" onClick={onOpenSettings}>
+          <ActionLabel icon={Settings}>{uiText("前往个人中心")}</ActionLabel>
         </Button>
       </div>
     </div>
@@ -6312,56 +6334,75 @@ function BulkActionMenu({
   const inTrash = isTrashFolder(currentFolder ?? "")
   const inSpam = isSpamFolder(currentFolder ?? "")
   const inArchive = isArchiveFolder(currentFolder ?? "")
+  const TrashIcon = inTrash ? Inbox : Trash2
+  const SpamIcon = inSpam ? Inbox : Ban
 
   return (
     <DropdownMenu>
       <DropdownMenuTrigger asChild>
-        <Button variant="outline" size="sm" disabled={pending}>
-          {uiText("批量操作")}
+        <Button variant="outline" size="sm" className="min-w-0 max-w-full" disabled={pending}>
+          <span className="truncate">{uiText("批量操作")}</span>
+          <ChevronDown aria-hidden="true" />
         </Button>
       </DropdownMenuTrigger>
       <DropdownMenuContent align="end">
         {onComposeSenders && (
           <>
             <DropdownMenuItem onSelect={onComposeSenders}>
-              <Mail className="size-4" />
+              <Mail aria-hidden="true" />
               {uiText("密送给所选发件人")}
             </DropdownMenuItem>
             <DropdownMenuSeparator />
           </>
         )}
-        <DropdownMenuItem onSelect={() => onAction("read")}>{uiText("标为已读")}</DropdownMenuItem>
+        <DropdownMenuItem onSelect={() => onAction("read")}>
+          <MailCheck aria-hidden="true" />
+          {uiText("标为已读")}
+        </DropdownMenuItem>
         <DropdownMenuItem onSelect={() => onAction("unread")}>
+          <Mail aria-hidden="true" />
           {uiText("标为未读")}
         </DropdownMenuItem>
-        <DropdownMenuItem onSelect={() => onAction("star")}>{uiText("添加星标")}</DropdownMenuItem>
+        <DropdownMenuItem onSelect={() => onAction("star")}>
+          <Star aria-hidden="true" />
+          {uiText("添加星标")}
+        </DropdownMenuItem>
         <DropdownMenuItem onSelect={() => onAction("unstar")}>
+          <Star aria-hidden="true" className="mail-star-active" />
           {uiText("取消星标")}
         </DropdownMenuItem>
         {currentFolder === undefined ? (
-          <DropdownMenuItem disabled>{uiText("无法确认当前文件夹，暂不能移动")}</DropdownMenuItem>
+          <DropdownMenuItem disabled>
+            <TriangleAlert aria-hidden="true" />
+            {uiText("无法确认当前文件夹，暂不能移动")}
+          </DropdownMenuItem>
         ) : (
           <>
             {inArchive ? (
               <DropdownMenuItem onSelect={() => onAction("unarchive")}>
+                <ArchiveRestore aria-hidden="true" />
                 {uiText("取消归档")}
               </DropdownMenuItem>
             ) : (
               archiveAvailable && (
                 <DropdownMenuItem onSelect={() => onAction("archive")}>
+                  <Archive aria-hidden="true" />
                   {uiText("归档")}
                 </DropdownMenuItem>
               )
             )}
             <DropdownMenuItem onSelect={() => onAction(inTrash ? "untrash" : "trash")}>
+              <TrashIcon aria-hidden="true" />
               {inTrash ? uiText("移出回收站") : uiText("移入回收站")}
             </DropdownMenuItem>
             <DropdownMenuItem onSelect={() => onAction(inSpam ? "notspam" : "spam")}>
+              <SpamIcon aria-hidden="true" />
               {inSpam ? uiText("移出垃圾邮件") : uiText("移入垃圾邮件")}
             </DropdownMenuItem>
           </>
         )}
         <DropdownMenuItem onSelect={() => onAction("delete")} variant="destructive">
+          <Trash2 aria-hidden="true" />
           {uiText("删除")}
         </DropdownMenuItem>
       </DropdownMenuContent>
@@ -6409,11 +6450,18 @@ const RenameDialog = React.memo(
               placeholder={uiText(kind === "folder" ? "文件夹名称" : "标签名称")}
             />
             <DialogFooter className="mt-4">
-              <Button type="button" variant="outline" onClick={() => onOpenChange(false)}>
-                {uiText("取消")}
+              <Button
+                type="button"
+                variant="outline"
+                className="min-w-0"
+                onClick={() => onOpenChange(false)}
+              >
+                <ActionLabel icon={X}>{uiText("取消")}</ActionLabel>
               </Button>
-              <Button type="submit" disabled={pending || !state?.name.trim()}>
-                {uiText("保存")}
+              <Button type="submit" className="min-w-0" disabled={pending || !state?.name.trim()}>
+                <ActionLabel icon={Save} pendingText={pending ? uiText("保存中...") : undefined}>
+                  {uiText("保存")}
+                </ActionLabel>
               </Button>
             </DialogFooter>
           </form>
@@ -6610,11 +6658,18 @@ const CreateSidebarItemDialog = React.memo(
               />
             </div>
             <DialogFooter className="gap-2">
-              <Button type="button" variant="outline" onClick={() => onOpenChange(false)}>
-                {uiText("取消")}
+              <Button
+                type="button"
+                variant="outline"
+                className="min-w-0"
+                onClick={() => onOpenChange(false)}
+              >
+                <ActionLabel icon={X}>{uiText("取消")}</ActionLabel>
               </Button>
-              <Button disabled={!trimmed || pending}>
-                {pending ? uiText("创建中...") : uiText("创建")}
+              <Button className="min-w-0" disabled={!trimmed || pending}>
+                <ActionLabel icon={Plus} pendingText={pending ? uiText("创建中...") : undefined}>
+                  {uiText("创建")}
+                </ActionLabel>
               </Button>
             </DialogFooter>
           </form>
@@ -6672,6 +6727,7 @@ function CompactMailView({
   onClearFolder,
   clearFolderLabel,
   clearFolderPending,
+  clearingFolder,
   markAllReadDisabled,
   markAllReadTitle,
   onSelect,
@@ -6752,6 +6808,7 @@ function CompactMailView({
   onClearFolder: () => void
   clearFolderLabel?: string
   clearFolderPending: boolean
+  clearingFolder: boolean
   markAllReadDisabled: boolean
   markAllReadTitle: string
   onSelect: (id: string | null, message?: MailMessage) => void
@@ -6885,10 +6942,10 @@ function CompactMailView({
           )}
           {listSearch}
         </div>
-        <div className="ml-auto flex shrink-0 items-center gap-1">
+        <div className="ml-auto flex min-w-0 max-w-full flex-wrap items-center justify-end gap-1">
           {selectedIds.length > 0 ? (
             <>
-              <span className="rounded bg-brand-soft px-2 py-1 text-xs font-medium text-brand-strong tabular-nums">
+              <span className="min-w-0 max-w-full rounded bg-brand-soft px-2 py-1 text-xs font-medium text-brand-strong tabular-nums [overflow-wrap:anywhere]">
                 {uiText("已选 {0} 封", [selectedIds.length])}
               </span>
               {canOrganize && (
@@ -6913,14 +6970,17 @@ function CompactMailView({
                   variant="ghost"
                   size="icon"
                   className="size-8"
+                  aria-busy={markAllReadPending}
                   aria-label={markAllReadTitle}
                   onClick={onMarkAllRead}
                   disabled={markAllReadDisabled || markAllReadPending}
                   title={markAllReadTitle}
                 >
-                  <MailCheck
-                    className={markAllReadPending ? "motion-safe:animate-pulse" : undefined}
-                  />
+                  {markAllReadPending ? (
+                    <LoaderCircle aria-hidden="true" className="motion-safe:animate-spin" />
+                  ) : (
+                    <MailCheck aria-hidden="true" />
+                  )}
                 </Button>
               )}
               {canOrganize && clearFolderLabel && (
@@ -6929,16 +6989,21 @@ function CompactMailView({
                   variant="destructive"
                   size="icon"
                   className="size-8"
+                  aria-busy={clearingFolder}
                   onClick={onClearFolder}
                   disabled={clearFolderPending || total === 0}
                   title={clearFolderLabel}
                   aria-label={clearFolderLabel}
                 >
-                  <Trash2 className="h-4 w-4" />
+                  {clearingFolder ? (
+                    <LoaderCircle aria-hidden="true" className="motion-safe:animate-spin" />
+                  ) : (
+                    <Trash2 aria-hidden="true" />
+                  )}
                 </Button>
               )}
               {hasPage && (
-                <div className="ml-1 rounded bg-muted/70 px-2 py-1 text-xs text-muted-foreground tabular-nums">
+                <div className="ml-1 min-w-0 max-w-full rounded bg-muted/70 px-2 py-1 text-xs text-muted-foreground tabular-nums [overflow-wrap:anywhere]">
                   {typeof total === "number"
                     ? uiText("{0} / {1} 封", [messages.length, total])
                     : uiText("{0} 封", [messages.length])}

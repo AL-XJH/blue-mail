@@ -358,6 +358,7 @@ function MessageStarButton({
       variant="ghost"
       size="icon"
       aria-label={starred ? uiText("取消星标") : uiText("添加星标")}
+      aria-pressed={starred}
       className={cn(
         "mail-star-hover size-7 transition focus-visible:ring-inset focus-visible:ring-offset-0",
         // 普通行的时间栏高 20px，使用上下各 4px 留白，保持与骨架行对齐。
@@ -371,7 +372,7 @@ function MessageStarButton({
         onStar()
       }}
     >
-      <Star className={cn("transition-colors", starred && "mail-star-active")} />
+      <Star aria-hidden="true" className={starred ? "mail-star-active" : undefined} />
     </Button>
   )
 }
@@ -587,16 +588,13 @@ const VerificationCodeChip = React.memo(function VerificationCodeChip({
   return (
     <Button
       type="button"
-      variant="ghost"
+      variant={copied ? "secondary" : "outline"}
       size="sm"
       data-copied={copied ? "true" : undefined}
       aria-label={copied ? uiText("已复制") : uiText("复制验证码")}
       className={cn(
-        "verification-code-chip group/code h-[22px] min-w-0 max-w-full shrink-0 cursor-pointer px-2 text-[13px] active:bg-accent/70",
-        compact && "@xl/mail:h-7",
-        copied
-          ? "border-success-border bg-success-soft text-success-strong hover:bg-success-soft hover:text-success-strong dark:text-success"
-          : "border-brand/20 bg-brand-soft/70 text-brand-strong hover:border-brand/40 hover:bg-brand-soft hover:text-brand-strong"
+        "verification-code-chip h-[22px] min-w-0 max-w-full shrink-0 cursor-pointer px-2 text-[13px]",
+        compact && "@xl/mail:h-7"
       )}
       title={copied ? uiText("已复制") : uiText("点击复制验证码")}
       onClick={async (event) => {
@@ -619,9 +617,9 @@ const VerificationCodeChip = React.memo(function VerificationCodeChip({
         {code}
       </code>
       {copied ? (
-        <Check className="text-success-strong dark:text-success" />
+        <Check aria-hidden="true" className="text-success-strong dark:text-success" />
       ) : (
-        <Copy className="text-icon-muted transition-colors group-hover/code:text-icon-hover group-focus-visible/code:text-icon-hover" />
+        <Copy aria-hidden="true" />
       )}
     </Button>
   )

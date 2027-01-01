@@ -129,6 +129,13 @@ python3 /usr/local/bin/blue-mail-backup.py verify --backup-dir "$SET"
 (cd "$SET" && sha256sum -c SHA256SUMS)
 ```
 
+备份命令也接受 `--app-dir` 和 `--backup-dir`：命令行选项分别优先于 `APP_DIR`、`BACKUP_DIR` 环境变量；未提供选项及对应环境变量时，分别使用 `/opt/blue-mail`、`/root/blue-mail-backups`。两个目录可独立指定，例如：
+
+```bash
+CONTAINER="$CONTAINER" /usr/local/bin/blue-mail-backup \
+  --app-dir /opt/blue-mail --backup-dir /root/blue-mail-backups
+```
+
 默认目录为 `/root/blue-mail-backups/YYYYmmdd-HHMMSS/`、保留 14 天。滚动清理只删除本格式校验通过的旧集合；旧版集合和其他文件不会被清理。备份根目录必须在应用目录外，目录权限 `0700`、恢复集内全部文件 `0600`。它包含明文密钥与全部邮件，应把**整个集合**复制到受保护的异机位置；同机副本不能防宿主磁盘丢失。SHA256 用于检测损坏，不提供加密或来源认证，只恢复自己保存且可信的集合。
 
 以下 cron 每天 04:10 运行，适用于默认目录 `/opt/blue-mail` 和默认容器名 `blue-mail-blue-mail-1`。若修改了目录、Compose 项目名或文件组合，在 cron 中设置实际 `APP_DIR` 和 `CONTAINER`。用原部署的 `-p`、`-f` 等参数查询容器，cron 中优先填稳定的实际容器名。

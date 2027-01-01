@@ -206,11 +206,8 @@ export const MailListSearch = React.memo(function MailListSearch({
       {taskFilter ?? (
         <div
           className={cn(
-            "flex max-w-full shrink-0 items-center rounded-lg border shadow-[var(--control-shadow)] transition-colors hover:border-brand/45 focus-within:border-brand @max-[11rem]/search:w-full @max-[11rem]/search:[&>button:first-child]:flex-1 @min-[16rem]/search:max-w-1/2",
-            compact ? "h-8" : "h-9",
-            active
-              ? "border-brand/30 bg-brand-soft text-icon-selected"
-              : "border-input bg-card text-icon-muted"
+            "flex min-w-0 max-w-full shrink-0 items-center @max-[11rem]/search:w-full @max-[11rem]/search:[&>button:first-child]:flex-1 @min-[16rem]/search:max-w-1/2",
+            compact ? "h-8" : "h-9"
           )}
         >
           <DropdownMenu>
@@ -218,17 +215,18 @@ export const MailListSearch = React.memo(function MailListSearch({
               <Button
                 ref={trigger}
                 type="button"
-                variant="ghost"
+                variant={active ? "secondary" : "outline"}
                 size="sm"
                 title={menuLabel}
                 aria-label={menuLabel}
                 className={cn(
-                  "h-full min-w-0 rounded-[inherit] hover:text-icon-hover focus-visible:text-icon-hover focus-visible:ring-inset focus-visible:ring-offset-0 data-[state=open]:bg-brand-soft data-[state=open]:text-icon-selected",
+                  "h-full min-w-0 max-w-full focus-visible:ring-inset focus-visible:ring-offset-0",
                   compact ? "px-1.5" : "px-2",
-                  active && "rounded-r-none pr-1.5 hover:bg-brand/10"
+                  active &&
+                    "rounded-r-none pr-1.5 forced-colors:border-[ButtonText] forced-colors:underline"
                 )}
               >
-                <FilterIcon />
+                <FilterIcon aria-hidden="true" />
                 <span
                   className={cn(
                     "hidden truncate @max-[11rem]/search:inline",
@@ -286,15 +284,15 @@ export const MailListSearch = React.memo(function MailListSearch({
             <Button
               type="button"
               size="icon"
-              variant="ghost"
+              variant="secondary"
               aria-label={uiText("清除筛选 {0}", [label])}
-              className="relative aspect-square h-full w-auto rounded-l-none before:absolute before:left-0 before:h-4 before:w-px before:bg-brand/30 hover:bg-brand/10 focus-visible:ring-inset focus-visible:ring-offset-0"
+              className="relative aspect-square h-full w-auto rounded-l-none before:absolute before:left-0 before:h-4 before:w-px before:bg-border focus-visible:ring-inset focus-visible:ring-offset-0"
               onClick={() => {
                 onFilterChange("all")
                 trigger.current?.focus()
               }}
             >
-              <X />
+              <X aria-hidden="true" />
             </Button>
           )}
         </div>

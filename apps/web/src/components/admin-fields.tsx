@@ -13,14 +13,29 @@ export const adminActionAlertClass =
   "flex flex-wrap items-center gap-2 text-sm wrap-anywhere text-destructive"
 
 type RetryAction = {
+  "aria-busy"?: boolean
   disabled?: boolean
   onClick: () => void
 }
 
-export function AdminRetryButton({ children, ...action }: RetryAction & { children?: string }) {
+export function AdminRetryButton({
+  children,
+  "aria-busy": busy,
+  ...action
+}: RetryAction & { children?: string }) {
+  const label = children ?? uiText("重试")
   return (
-    <Button type="button" variant="outline" size="sm" className="min-w-0 max-w-full" {...action}>
-      <ActionLabel icon={RotateCcw}>{children ?? uiText("重试")}</ActionLabel>
+    <Button
+      type="button"
+      variant="outline"
+      size="sm"
+      className="min-w-0 max-w-full"
+      aria-busy={busy}
+      {...action}
+    >
+      <ActionLabel icon={RotateCcw} pendingText={busy ? label : undefined}>
+        {label}
+      </ActionLabel>
     </Button>
   )
 }

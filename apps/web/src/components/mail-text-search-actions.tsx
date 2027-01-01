@@ -22,9 +22,9 @@ export function MailTextSearchActions({
     <div className="flex max-w-full items-center gap-1 @max-[20rem]/find:w-full">
       <Button
         type="button"
-        variant="ghost"
+        variant={caseSensitive ? "secondary" : "ghost"}
         size="icon"
-        className="size-8 aria-pressed:border-brand/30 aria-pressed:bg-brand-soft aria-pressed:hover:bg-brand/15 forced-colors:aria-pressed:border-[ButtonText]"
+        className="size-8 forced-colors:aria-pressed:border-[ButtonText]"
         aria-pressed={caseSensitive}
         aria-label={uiText("区分大小写")}
         title={uiText("区分大小写")}

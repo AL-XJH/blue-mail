@@ -1293,7 +1293,7 @@
             "description": "10–72 UTF-8 bytes, including a letter and a digit. Weak passwords and passwords too similar to the account name are rejected."
           },
           "displayName": {"type": "string"},
-          "quotaMb": {"type": "integer", "minimum": 0, "default": 1024, "description": "0 means unlimited."},
+          "quotaMb": {"type": "integer", "minimum": 0, "maximum": 8796093022207, "default": 1024, "description": "0 means unlimited. Values above the maximum return 400."},
           "ownerEmail": {"type": "string", "format": "email"},
           "userId": {"type": "string"}
         }
@@ -1303,7 +1303,7 @@
         "properties": {
           "displayName": {"type": "string", "maxLength": 80},
           "status": {"type": "string", "enum": ["active", "disabled", ""], "description": "Omit or pass an empty string to keep the current status."},
-          "quotaMb": {"type": "integer", "minimum": 0, "description": "0 means unlimited."},
+          "quotaMb": {"type": "integer", "minimum": 0, "maximum": 8796093022207, "description": "0 means unlimited. Values above the maximum return 400."},
           "userId": {"type": "string"}
         }
       },

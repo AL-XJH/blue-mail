@@ -111,7 +111,8 @@ type externalIMAPRemoteMessage struct {
 	Snippet     string
 	IsRead      bool
 	// IsStarred 只对远端直连列表有意义：来自 FETCH FLAGS 的 \\Flagged。
-	IsStarred bool
+	IsStarred      bool
+	HasAttachments bool
 	// HEADER、ENVELOPE 和完整 MIME 解析均已处理编码词，结果本身也可能长得像编码词。
 	subjectDecoded bool
 	SizeBytes      int64
@@ -4541,7 +4542,7 @@ func externalRemoteMessageToMailMessage(account externalIMAPAccountRecord, msg e
 		IsRead:            msg.IsRead,
 		IsStarred:         msg.IsStarred,
 		SizeBytes:         msg.SizeBytes,
-		HasAttachments:    includeBody,
+		HasAttachments:    msg.HasAttachments,
 		ExternalAccountID: account.ID,
 	}
 	if includeBody && msg.parsed != nil {
@@ -4569,6 +4570,9 @@ func safeExternalEMLFilename(subject string) string {
 }
 
 func externalIMAPAttachmentPartsFromBodyStructure(body imap.BodyStructure) []externalIMAPAttachmentPart {
+	if body == nil {
+		return nil
+	}
 	now := time.Now().UTC()
 	items := []externalIMAPAttachmentPart{}
 	body.Walk(func(path []int, part imap.BodyStructure) bool {
@@ -4998,7 +5002,10 @@ func (c *goExternalIMAPClient) FetchSummaries(ctx context.Context, folder string
 	// 这里和 FetchNew/FetchRaw 一样改取 HEADER.FIELDS，并且把抓回的 header
 	// 交给解析器，别再丢掉。
 	headerSection := &imap.FetchItemBodySection{Peek: true, Specifier: imap.PartSpecifierHeader, HeaderFields: []string{"From", "To", "Cc", "Subject", "Date", "Message-ID"}}
-	fetchOptions := &imap.FetchOptions{UID: true, Flags: true, InternalDate: true, RFC822Size: true}
+	fetchOptions := &imap.FetchOptions{
+		UID: true, Flags: true, InternalDate: true, RFC822Size: true,
+		BodyStructure: &imap.FetchItemBodyStructure{Extended: true},
+	}
 	if c.headerOnly {
 		fetchOptions.BodySection = []*imap.FetchItemBodySection{headerSection}
 	} else {
@@ -5737,6 +5744,7 @@ func fetchBufferHeadersToExternalMessage(folder string, uidValidity uint32, msg 
 	}
 	out.SizeBytes = msg.RFC822Size
 	out.IsRead, out.IsStarred = externalIMAPMessageFlags(msg.Flags)
+	out.HasAttachments = len(externalIMAPAttachmentPartsFromBodyStructure(msg.BodyStructure)) > 0
 	if len(header) > 0 {
 		if parsed, err := mail.ReadMessage(bytes.NewReader(header)); err == nil {
 			out.Subject = decodeMIMEHeader(parsed.Header.Get("Subject"))
@@ -5772,9 +5780,11 @@ func fetchBufferToExternalMessage(folder string, uidValidity uint32, msg *imapcl
 	}
 	out.SizeBytes = msg.RFC822Size
 	out.IsRead, out.IsStarred = externalIMAPMessageFlags(msg.Flags)
+	out.HasAttachments = len(externalIMAPAttachmentPartsFromBodyStructure(msg.BodyStructure)) > 0
 	if len(raw) > 0 {
 		if stored, attachments, err := parseExternalIMAPRawForSnippet(raw); err == nil {
 			out.parsed = &externalIMAPParsedMessage{stored: stored, attachments: attachments}
+			out.HasAttachments = len(attachments) > 0
 			// 兼容模式的 FetchRaw 不请求 ENVELOPE，详情必须从原信恢复地址与日期。
 			if msg.Envelope == nil {
 				out.From, out.FromName = stored.From, stored.FromName

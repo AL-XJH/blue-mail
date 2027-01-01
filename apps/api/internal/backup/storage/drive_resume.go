@@ -82,13 +82,15 @@ func (d *driveUploader) resume(ctx context.Context, a *artifact, store Checkpoin
 			return "", err
 		}
 		if r.StatusCode != http.StatusOK {
-			r.Body.Close()
-			return "", statusError(r.StatusCode)
+			return "", driveResponseError(r)
 		}
 		var ids struct {
 			IDs []string `json:"ids"`
 		}
-		if err := driveJSON(r, &ids); err != nil || len(ids.IDs) != 1 || !ValidDriveID(ids.IDs[0]) {
+		if err := driveJSON(r, &ids); err != nil {
+			return "", err
+		}
+		if len(ids.IDs) != 1 || !ValidDriveID(ids.IDs[0]) {
 			return "", &uploadError{code: "invalid_provider_response"}
 		}
 		state.FileID = ids.IDs[0]
@@ -115,10 +117,10 @@ func (d *driveUploader) resume(ctx context.Context, a *artifact, store Checkpoin
 			return "", classify(err)
 		}
 		location := r.Header.Get("Location")
-		r.Body.Close()
 		if r.StatusCode != http.StatusOK {
-			return "", statusError(r.StatusCode)
+			return "", driveResponseError(r)
 		}
+		r.Body.Close()
 		if !validDriveSession(location) {
 			return "", &uploadError{code: "invalid_upload_session"}
 		}
@@ -155,8 +157,7 @@ func (d *driveUploader) resume(ctx context.Context, a *artifact, store Checkpoin
 		return "", &uploadError{code: "upload_session_expired", retry: true}
 	}
 	if status.StatusCode != 308 {
-		status.Body.Close()
-		return "", statusError(status.StatusCode)
+		return "", driveResponseError(status)
 	}
 	offset, err := driveAcknowledgedOffset(status, a.size)
 	status.Body.Close()
@@ -190,10 +191,10 @@ func (d *driveUploader) resume(ctx context.Context, a *artifact, store Checkpoin
 			}
 			return "", &uploadError{code: "upload_session_expired", retry: true}
 		}
-		r.Body.Close()
 		if r.StatusCode != 308 {
-			return "", statusError(r.StatusCode)
+			return "", driveResponseError(r)
 		}
+		r.Body.Close()
 		return "", &uploadError{code: "upload_completion_uncertain", retry: true}
 	}
 	maxRequests := (a.size+transferPartBytes-1)/transferPartBytes + 8
@@ -212,9 +213,18 @@ func (d *driveUploader) resume(ctx context.Context, a *artifact, store Checkpoin
 		if r.StatusCode == http.StatusOK || r.StatusCode == http.StatusCreated {
 			return d.finishResumable(ctx, r, state, a, store)
 		}
-		if r.StatusCode != 308 {
+		if r.StatusCode == http.StatusNotFound || r.StatusCode == http.StatusGone {
 			r.Body.Close()
-			return "", statusError(r.StatusCode)
+			// A session may expire after the progress probe. Preserve the file ID
+			// so the next attempt verifies completion before recreating it.
+			state.Session, state.Phase, state.Offset = "", "creating", 0
+			if err := saveTransfer(ctx, store, d.destination, *state); err != nil {
+				return "", err
+			}
+			return "", &uploadError{code: "upload_session_expired", retry: true}
+		}
+		if r.StatusCode != 308 {
+			return "", driveResponseError(r)
 		}
 		next, err := driveAcknowledgedOffset(r, a.size)
 		r.Body.Close()
@@ -298,8 +308,7 @@ func (d *driveUploader) verifyTransferObject(ctx context.Context, state *Checkpo
 		return false, nil
 	}
 	if r.StatusCode != http.StatusOK {
-		r.Body.Close()
-		return false, statusError(r.StatusCode)
+		return false, driveResponseError(r)
 	}
 	var result driveTransferResult
 	if err := driveJSON(r, &result); err != nil {
@@ -328,8 +337,7 @@ func (d *driveUploader) verifyTransferObject(ctx context.Context, state *Checkpo
 		return false, err
 	}
 	if r.StatusCode != http.StatusOK {
-		r.Body.Close()
-		return false, statusError(r.StatusCode)
+		return false, driveResponseError(r)
 	}
 	if err := verifyTransferredBody(ctx, r.Body, a); err != nil {
 		return false, err

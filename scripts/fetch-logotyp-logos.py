@@ -94,7 +94,14 @@ def main() -> int:
     ap.add_argument("--workers", type=int, default=8)
     args = ap.parse_args()
     out = Path(args.out)
-    state = load(out)
+    try:
+        out.parent.mkdir(parents=True, exist_ok=True)
+        state = load(out)
+        # Check that a checkpoint can be staged before fetching any pages.
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=out.parent):
+            pass
+    except OSError as error:
+        ap.error(f"cannot prepare output checkpoint: {error}")
     try:
         with requests.Session() as sess:
             response = sess.get(SITEMAP, timeout=(10, 60), headers={"User-Agent": UA})

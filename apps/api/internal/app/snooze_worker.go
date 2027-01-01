@@ -58,7 +58,10 @@ func (s *snoozeService) ensureSchema(ctx context.Context) error {
 	return nil
 }
 
-const snoozeScanInterval = 5 * workerWakeInterval
+const (
+	snoozeScanInterval = 5 * workerWakeInterval
+	snoozeBatchSize    = 50
+)
 
 func (s *snoozeService) run(ctx context.Context) {
 	ticker := time.NewTicker(snoozeScanInterval)
@@ -80,6 +83,21 @@ func (s *snoozeService) run(ctx context.Context) {
 }
 
 func (a *App) processDueSnoozes(ctx context.Context) error {
+	started := time.Now()
+	for {
+		more, err := a.processDueSnoozeBatch(ctx)
+		if err != nil {
+			return err
+		}
+		// Finish each batch and publish its committed restores before yielding.
+		// An unchanged batch must wait for the next scan rather than spin.
+		if !more || time.Since(started) >= snoozeScanInterval {
+			return ctx.Err()
+		}
+	}
+}
+
+func (a *App) processDueSnoozeBatch(ctx context.Context) (bool, error) {
 	cutoff := a.now()
 	at := queueTimestamp(cutoff)
 	rows, err := a.db.QueryContext(ctx, `SELECT s.message_id,s.user_id FROM message_snoozes s
@@ -89,9 +107,9 @@ func (a *App) processDueSnoozes(ctx context.Context) error {
 	 AND NOT EXISTS (SELECT 1 FROM external_imap_folder_states fs WHERE fs.local_folder_id=s.folder_id)
 	 AND s.next_attempt_at<=? AND s.lease_until<=?
 	 AND EXISTS (SELECT 1 FROM users u WHERE u.id=s.user_id AND u.disabled=0)
-	 ORDER BY s.next_attempt_at,s.message_id LIMIT 50`, at, at)
+	 ORDER BY s.next_attempt_at,s.message_id LIMIT ?`, at, at, snoozeBatchSize)
 	if err != nil {
-		return err
+		return false, err
 	}
 	// Release the single SQLite connection before attempting any move.
 	type candidate struct{ id, userID string }
@@ -100,15 +118,15 @@ func (a *App) processDueSnoozes(ctx context.Context) error {
 		var c candidate
 		if err := rows.Scan(&c.id, &c.userID); err != nil {
 			rows.Close()
-			return err
+			return false, err
 		}
 		batch = append(batch, c)
 	}
 	if err := rows.Close(); err != nil {
-		return err
+		return false, err
 	}
 	if err := rows.Err(); err != nil {
-		return err
+		return false, err
 	}
 
 	changed := map[string]struct{}{}
@@ -136,5 +154,5 @@ func (a *App) processDueSnoozes(ctx context.Context) error {
 		defer cancel()
 		a.publishSyncEventForMailboxes(publishCtx, ids)
 	}
-	return ctx.Err()
+	return len(batch) == snoozeBatchSize && len(changed) > 0, ctx.Err()
 }

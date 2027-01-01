@@ -1,9 +1,11 @@
 import * as React from "react"
 import {
   ArrowLeft,
+  Check,
   ChevronDown,
   Clock3,
   History,
+  LoaderCircle,
   MailOpen,
   RotateCcw,
   SlidersHorizontal,
@@ -24,6 +26,7 @@ import {
   ReaderEmptyState,
 } from "@/components/mail-list-parts"
 import { MessageRows, type MessageRowData } from "@/components/mail-message-row"
+import { ActionLabel } from "@/components/action-label"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { MailListSearch } from "@/components/mail-list-search"
@@ -251,22 +254,29 @@ export function ScheduledSendView(props: {
                 </h2>
               </div>
               <div className="ml-auto flex max-w-full shrink-0 flex-wrap justify-end gap-2">
-                <Button variant="outline" size="sm" onClick={onClose}>
-                  {uiText("关闭")}
+                <Button
+                  variant="outline"
+                  size="sm"
+                  className="min-w-0 max-w-full"
+                  onClick={onClose}
+                >
+                  <ActionLabel icon={X}>{uiText("关闭")}</ActionLabel>
                 </Button>
                 {props.canMutate && canCancelItem && (
                   <Button
                     variant="destructive"
                     size="sm"
+                    className="min-w-0 max-w-full"
+                    aria-busy={props.pendingIds.has(item.id)}
                     disabled={props.pendingIds.has(item.id)}
                     onClick={() => props.onCancel(item)}
                   >
-                    <Trash2 className="h-4 w-4" />
-                    {props.pendingIds.has(item.id)
-                      ? uiText("处理中...")
-                      : item.status === "failed"
-                        ? uiText("移除记录")
-                        : uiText("取消发送")}
+                    <ActionLabel
+                      icon={item.status === "failed" ? Trash2 : X}
+                      pendingText={props.pendingIds.has(item.id) ? uiText("处理中...") : undefined}
+                    >
+                      {uiText(item.status === "failed" ? "移除记录" : "取消发送")}
+                    </ActionLabel>
                   </Button>
                 )}
               </div>
@@ -596,37 +606,44 @@ export function SendQueueView({
                 <Button
                   variant="outline"
                   size="sm"
+                  className="min-w-0 max-w-full"
                   disabled={loading}
                   onClick={() => onAudit(item)}
                 >
-                  <History className="h-4 w-4" />
-                  {uiText("时间线")}
+                  <ActionLabel icon={History}>{uiText("时间线")}</ActionLabel>
                 </Button>
                 {canMutate && canRetry && (
                   <Button
                     variant="outline"
                     size="sm"
+                    className="min-w-0 max-w-full"
+                    aria-busy={pendingIds.has(item.id)}
                     disabled={clearing || pendingIds.has(item.id)}
                     onClick={() => onRetry(item)}
                   >
-                    <RotateCcw
-                      className={cn(
-                        "h-4 w-4",
-                        pendingIds.has(item.id) && "motion-safe:animate-spin"
-                      )}
-                    />
-                    {uiText("重试任务")}
+                    <ActionLabel
+                      icon={RotateCcw}
+                      pendingText={pendingIds.has(item.id) ? uiText("重试任务") : undefined}
+                    >
+                      {uiText("重试任务")}
+                    </ActionLabel>
                   </Button>
                 )}
                 {canMutate && canCancel && (
                   <Button
                     variant="destructive"
                     size="sm"
+                    className="min-w-0 max-w-full"
+                    aria-busy={pendingIds.has(item.id)}
                     disabled={clearing || pendingIds.has(item.id)}
                     onClick={() => onCancel(item)}
                   >
-                    <X className="h-4 w-4" />
-                    {uiText("取消任务")}
+                    <ActionLabel
+                      icon={X}
+                      pendingText={pendingIds.has(item.id) ? uiText("取消任务") : undefined}
+                    >
+                      {uiText("取消任务")}
+                    </ActionLabel>
                   </Button>
                 )}
               </div>
@@ -849,7 +866,7 @@ export function SendQueueView({
               </div>
             </div>
           </div>
-          <DialogFooter>
+          <DialogFooter className="[&>button]:min-w-0">
             <Button
               type="button"
               variant="outline"
@@ -858,11 +875,10 @@ export function SendQueueView({
                 setFilterDialogOpen(false)
               }}
             >
-              <X aria-hidden="true" />
-              <span className="truncate">{uiText("重置筛选")}</span>
+              <ActionLabel icon={X}>{uiText("重置筛选")}</ActionLabel>
             </Button>
             <Button type="button" onClick={() => setFilterDialogOpen(false)}>
-              {uiText("完成")}
+              <ActionLabel icon={Check}>{uiText("完成")}</ActionLabel>
             </Button>
           </DialogFooter>
         </DialogContent>
@@ -1028,10 +1044,10 @@ function MailboxStyleListView<T extends DeliveryTask>({
             type="button"
             variant="ghost"
             size="sm"
-            className="h-8 gap-1 px-2 text-xs"
+            className="min-w-0 max-w-full gap-1 px-2"
           >
-            {uiText("批量操作")}
-            <ChevronDown className="h-3.5 w-3.5" />
+            <span className="truncate">{uiText("批量操作")}</span>
+            <ChevronDown />
           </Button>
         </DropdownMenuTrigger>
         <DropdownMenuContent align="end">
@@ -1072,16 +1088,16 @@ function MailboxStyleListView<T extends DeliveryTask>({
       <DropdownMenuTrigger asChild>
         <Button
           type="button"
-          variant="outline"
+          variant={filterActive ? "secondary" : "outline"}
           size={compactMode ? "sm" : "default"}
           aria-label={uiText(filterLabel)}
           title={uiText(filterLabel)}
           className={cn(
-            "max-w-full shrink-0 gap-1.5 px-2.5 text-xs text-icon-muted hover:text-icon-hover focus-visible:text-icon-hover data-[state=open]:bg-brand-soft data-[state=open]:text-icon-selected @min-[11rem]/search:max-w-1/2 @max-[18rem]/tools:aspect-square @max-[18rem]/tools:p-0",
-            filterActive && "border-brand/30 bg-brand-soft text-icon-selected"
+            "min-w-0 max-w-full shrink-0 gap-1.5 px-2.5 text-xs @min-[11rem]/search:max-w-1/2 @max-[18rem]/tools:aspect-square @max-[18rem]/tools:p-0",
+            filterActive && "forced-colors:border-[ButtonText] forced-colors:underline"
           )}
         >
-          <SlidersHorizontal />
+          <SlidersHorizontal aria-hidden="true" />
           <span className="hidden truncate @[18rem]/tools:block">{uiText(filterLabel)}</span>
         </Button>
       </DropdownMenuTrigger>
@@ -1140,11 +1156,16 @@ function MailboxStyleListView<T extends DeliveryTask>({
           size="icon"
           className="size-8"
           onClick={onClearAll.onClear}
+          aria-busy={clearing}
           disabled={onClearAll.disabled || pending}
           title={onClearAll.label}
           aria-label={onClearAll.label}
         >
-          <Trash2 className="h-4 w-4" />
+          {clearing ? (
+            <LoaderCircle aria-hidden="true" className="motion-safe:animate-spin" />
+          ) : (
+            <Trash2 aria-hidden="true" />
+          )}
         </Button>
       )}
     </>
@@ -1218,10 +1239,10 @@ function MailboxStyleListView<T extends DeliveryTask>({
           </span>
           {searchInput}
         </div>
-        <div className="ml-auto flex shrink-0 items-center gap-1">
+        <div className="ml-auto flex min-w-0 max-w-full flex-wrap items-center justify-end gap-1">
           {checkedCount > 0 ? (
             <>
-              <span className="text-xs tabular-nums text-muted-foreground">
+              <span className="min-w-0 max-w-full rounded bg-brand-soft px-1.5 py-1 text-xs font-medium text-brand-strong tabular-nums [overflow-wrap:anywhere]">
                 {uiText("已选 {0}", [checkedCount])}
               </span>
               {batchActionMenu}
@@ -1244,13 +1265,13 @@ function MailboxStyleListView<T extends DeliveryTask>({
         <div className="flex items-center gap-2">{searchInput}</div>
       </div>
       <div className="shrink-0 border-b border-border/80 px-2 py-2 @xs/tools:px-3 @sm/tools:px-4">
-        <div className="flex items-center justify-between gap-2">
-          <div className="flex min-w-0 flex-1 flex-wrap items-center gap-1 @xs/tools:gap-2">
+        <div className="flex min-w-0 max-w-full items-center justify-between gap-2">
+          <div className="flex min-w-0 max-w-full flex-1 flex-wrap items-center gap-1 @xs/tools:gap-2">
             {selection}
             <MailListTitle title={title} />
             {checkedCount > 0 ? (
               <>
-                <span className="text-xs tabular-nums text-muted-foreground">
+                <span className="min-w-0 max-w-full rounded bg-brand-soft px-1.5 py-1 text-xs font-medium text-brand-strong tabular-nums [overflow-wrap:anywhere]">
                   {uiText("已选 {0}", [checkedCount])}
                 </span>
                 {batchActionMenu}
@@ -1318,7 +1339,13 @@ function TaskLoadError({
   return (
     <div role="alert" className="space-y-3 p-6 text-center text-sm">
       <p className="text-destructive [overflow-wrap:anywhere]">{uiText(message)}</p>
-      <MailStateButton type="button" icon={RotateCcw} onClick={onRetry} disabled={retrying}>
+      <MailStateButton
+        type="button"
+        icon={RotateCcw}
+        aria-busy={retrying}
+        onClick={onRetry}
+        disabled={retrying}
+      >
         {uiText(retrying ? "正在重试…" : "重试")}
       </MailStateButton>
     </div>
@@ -1397,9 +1424,9 @@ export function SendQueueAuditDialog({
             </div>
           )}
         </div>
-        <DialogFooter>
+        <DialogFooter className="[&>button]:min-w-0">
           <Button type="button" variant="outline" onClick={() => onOpenChange(false)}>
-            {uiText("关闭")}
+            <ActionLabel icon={X}>{uiText("关闭")}</ActionLabel>
           </Button>
         </DialogFooter>
       </DialogContent>

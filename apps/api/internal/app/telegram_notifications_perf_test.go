@@ -163,11 +163,17 @@ func TestTelegramOutboxIndexedPollAndClaim(t *testing.T) {
 	insert("future", now.Add(100*time.Millisecond), now, nil)
 	insert("expired", now, cutoff.Truncate(time.Second), queueTimestamp(cutoff))
 	insert("boundary", now, cutoff, queueTimestamp(cutoff))
-	// 无 Telegram 设置，到期行被 worker 丢弃；未来任务和清理边界上的历史记录应保留。
+	// 无 Telegram 设置，到期行被 worker 丢弃；历史清理由独立任务处理。
 	if err := a.processDueTelegramNotifications(t.Context()); err != nil {
 		t.Fatal(err)
 	}
 	var ids string
+	if err := a.db.QueryRow("SELECT group_concat(id,',') FROM (SELECT id FROM telegram_notification_outbox ORDER BY id)").Scan(&ids); err != nil || ids != "boundary,expired,future" {
+		t.Fatalf("remaining after poll=%q err=%v", ids, err)
+	}
+	if err := a.cleanupNotificationOutboxes(t.Context()); err != nil {
+		t.Fatal(err)
+	}
 	if err := a.db.QueryRow("SELECT group_concat(id,',') FROM (SELECT id FROM telegram_notification_outbox ORDER BY id)").Scan(&ids); err != nil || ids != "boundary,future" {
 		t.Fatalf("remaining=%q err=%v", ids, err)
 	}

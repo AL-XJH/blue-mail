@@ -1,8 +1,9 @@
 import { type UiText, uiText, useLanguage as useUiLanguage } from "@/lib/language"
 import * as React from "react"
-import { Inbox, RotateCcw, X } from "lucide-react"
+import { ChevronLeft, ChevronRight, Inbox, RotateCcw, X } from "lucide-react"
 import type { Mailbox } from "@/lib/api"
 import { cn } from "@/lib/utils"
+import { ActionLabel } from "@/components/action-label"
 import { Button } from "@/components/ui/button"
 import { Label } from "@/components/ui/label"
 import { DirectorySelect } from "@/components/ui/directory-select"
@@ -64,12 +65,14 @@ export function ProfileRetryAlert({
   children,
   className,
   retryLabel = uiText("重试"),
+  "aria-busy": busy,
   disabled,
   onRetry,
 }: {
   children: React.ReactNode
   className?: string
   retryLabel?: string
+  "aria-busy"?: boolean
   disabled?: boolean
   onRetry: () => void
 }) {
@@ -87,11 +90,13 @@ export function ProfileRetryAlert({
         variant="outline"
         size="sm"
         className="min-w-0 max-w-full"
+        aria-busy={busy}
         disabled={disabled}
         onClick={onRetry}
       >
-        <RotateCcw aria-hidden="true" />
-        <span className="truncate">{retryLabel}</span>
+        <ActionLabel icon={RotateCcw} pendingText={busy ? retryLabel : undefined}>
+          {retryLabel}
+        </ActionLabel>
       </Button>
     </div>
   )
@@ -123,7 +128,7 @@ export function ProfileClearFiltersButton({
   )
 }
 
-// 外层 @container 取卡片实际可用宽度。窄栏将页码单独排在上方，两个按钮仍同排。
+// 外层 @container 取卡片实际可用宽度。窄栏将页码排在上方，翻页按钮使用 32px 图标档。
 export function ProfilePageControls({
   page,
   pages,
@@ -133,20 +138,25 @@ export function ProfilePageControls({
   pages: number
   onPageChange: (page: number) => void
 }) {
+  const navigationButtonClassName =
+    "min-w-0 max-w-full @max-[14rem]:size-8 @max-[14rem]:p-0 @max-[14rem]:[&>span]:hidden"
   return (
-    <div className="flex min-w-0 flex-wrap items-center justify-between gap-2 @min-[14rem]:flex-nowrap">
+    <div className="flex min-w-0 max-w-full flex-wrap items-center justify-between gap-2 @min-[14rem]:flex-nowrap">
       <Button
         type="button"
         size="sm"
         variant="outline"
+        className={navigationButtonClassName}
+        aria-label={uiText("上一页")}
+        title={uiText("上一页")}
         disabled={page === 1}
         onClick={() => onPageChange(page - 1)}
       >
-        {uiText("上一页")}
+        <ActionLabel icon={ChevronLeft}>{uiText("上一页")}</ActionLabel>
       </Button>
       <span
         role="status"
-        className="min-w-0 text-center text-xs wrap-anywhere tabular-nums text-muted-foreground @max-[14rem]:order-first @max-[14rem]:w-full"
+        className="min-w-0 max-w-full text-center text-xs wrap-anywhere tabular-nums text-muted-foreground @max-[14rem]:order-first @max-[14rem]:w-full"
       >
         {uiText("第 {0}/{1} 页", [page, pages])}
       </span>
@@ -154,10 +164,13 @@ export function ProfilePageControls({
         type="button"
         size="sm"
         variant="outline"
+        className={navigationButtonClassName}
+        aria-label={uiText("下一页")}
+        title={uiText("下一页")}
         disabled={page === pages}
         onClick={() => onPageChange(page + 1)}
       >
-        {uiText("下一页")}
+        <ActionLabel icon={ChevronRight}>{uiText("下一页")}</ActionLabel>
       </Button>
     </div>
   )

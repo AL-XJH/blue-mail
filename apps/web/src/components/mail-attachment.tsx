@@ -11,12 +11,14 @@ import {
   LoaderCircle,
   RotateCcw,
   Search,
+  X,
 } from "lucide-react"
 import { attachmentPreviewPolicy, prepareAttachmentPreview } from "@/lib/mail-attachment-preview"
 import { AttachmentPreviewError, checkAttachmentSession } from "@/lib/mail-attachment-blob"
 import type { Attachment, MailMessage } from "@/lib/api-types"
 import { attachmentHref, indexMailAttachments } from "@/lib/mail-format"
 import { formatBytes } from "@/lib/utils"
+import { ActionLabel } from "@/components/action-label"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { uiText, useLanguage } from "@/lib/language"
@@ -42,7 +44,7 @@ function AttachmentDownloadButton({
   icon?: boolean
 }) {
   return (
-    <Button variant="outline" size="sm" className="max-w-full" asChild>
+    <Button variant="outline" size="sm" className="min-w-0 max-w-full" asChild>
       <a href={href} download={filename}>
         {icon && <Download />}
         <span className="truncate">{label}</span>
@@ -175,10 +177,10 @@ function MessageAttachmentList({
               type="button"
               variant="outline"
               aria-label={uiText("清除附件筛选")}
-              className="ml-auto max-w-full"
+              className="ml-auto min-w-0 max-w-full"
               onClick={clearQuery}
             >
-              <span className="truncate">{uiText("清除")}</span>
+              <ActionLabel icon={X}>{uiText("清除")}</ActionLabel>
             </Button>
           )}
         </div>
@@ -325,13 +327,12 @@ export const MailAttachment = React.memo(function MailAttachment({
                 variant="outline"
                 size="sm"
                 aria-haspopup="dialog"
-                className="max-w-full"
+                className="min-w-0 max-w-full"
                 aria-expanded={!!open}
                 aria-controls={open ? dialogId : undefined}
                 onClick={() => setOpen(true)}
               >
-                <Eye />
-                <span className="truncate">{t("预览")}</span>
+                <ActionLabel icon={Eye}>{t("预览")}</ActionLabel>
               </Button>
             )}
             <AttachmentDownloadButton href={href} filename={filename} label={t("下载")} icon />
@@ -559,10 +560,10 @@ function AttachmentPreview({
               type="button"
               variant="outline"
               size="sm"
+              className="min-w-0 max-w-full"
               onClick={() => setRetryVersion((version) => version + 1)}
             >
-              <RotateCcw aria-hidden="true" />
-              {t("重试")}
+              <ActionLabel icon={RotateCcw}>{t("重试")}</ActionLabel>
             </Button>
           </div>
         ) : (

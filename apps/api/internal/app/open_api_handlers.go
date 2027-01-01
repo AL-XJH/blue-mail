@@ -172,8 +172,8 @@ func (a *App) handleOpenAPICreateMailbox(w http.ResponseWriter, r *http.Request)
 	// 省略 = 默认 1024；显式 0 = 不限（与 Dovecot 0M、配额校验同一口径）。
 	quotaMB := 1024
 	if req.QuotaMB != nil {
-		if *req.QuotaMB < 0 {
-			badRequest(w, errors.New("quotaMb must not be negative"))
+		if err := validateMailboxStorageQuotaMB(*req.QuotaMB); err != nil {
+			badRequest(w, err)
 			return
 		}
 		quotaMB = *req.QuotaMB

@@ -289,11 +289,37 @@ func aiTranslateSegment(ctx context.Context, cfg *Config, text, target string) (
 	return content, err
 }
 
+func readTranslateAIChatLine(reader *bufio.Reader, skipLF *bool) ([]byte, error) {
+	var line []byte
+	for {
+		if _, err := reader.Peek(1); err != nil {
+			return line, err
+		}
+		buffer, _ := reader.Peek(reader.Buffered())
+		// CR 已结束上一行。其后的 LF 可以稍后到达，不在上一行等待它。
+		if *skipLF {
+			*skipLF = false
+			if buffer[0] == '\n' {
+				_, _ = reader.Discard(1)
+				buffer = buffer[1:]
+			}
+		}
+		if i := bytes.IndexAny(buffer, "\r\n"); i >= 0 {
+			line = append(line, buffer[:i]...)
+			*skipLF = buffer[i] == '\r'
+			_, _ = reader.Discard(i + 1)
+			return line, nil
+		}
+		line = append(line, buffer...)
+		_, _ = reader.Discard(len(buffer))
+	}
+}
+
 // 按 SSE 事件解码。部分兼容端点忽略 stream，直接返回一个 JSON 对象。
 func parseTranslateAIChatContent(body io.Reader) (string, error) {
 	reader := bufio.NewReader(body)
 	var text strings.Builder
-	var streaming, complete bool
+	var streaming, complete, skipLF bool
 	consume := func(payload []byte) error {
 		var chunk translateAIChatResponse
 		if err := json.Unmarshal(payload, &chunk); err != nil {
@@ -325,7 +351,7 @@ func parseTranslateAIChatContent(body io.Reader) (string, error) {
 
 	var event []byte
 	for first := true; ; first = false {
-		line, err := reader.ReadBytes('\n')
+		line, err := readTranslateAIChatLine(reader, &skipLF)
 		if err != nil && err != io.EOF {
 			return "", err
 		}

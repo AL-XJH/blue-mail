@@ -1,5 +1,15 @@
 import * as React from "react"
-import { ChevronRight, Copy, FileText, FolderOpen, X } from "lucide-react"
+import {
+  ArrowLeft,
+  ChevronLeft,
+  ChevronRight,
+  Copy,
+  FileText,
+  FolderOpen,
+  RotateCcw,
+  Search,
+  X,
+} from "lucide-react"
 import { useMe } from "@/hooks/use-me"
 import { toast } from "@/hooks/use-toast"
 import { api, type Mailbox } from "@/lib/api"
@@ -10,6 +20,7 @@ import { matchesDraft } from "@/lib/draft-identity"
 import { checkedMailPage, matchesMailDetail, usableComposeBody } from "@/lib/mail-message-cache"
 import { hasPermission } from "@/lib/permissions"
 import { cn } from "@/lib/utils"
+import { ActionLabel } from "@/components/action-label"
 import { ComposerDialogHeading } from "@/components/mail-composer-parts"
 import { Skeleton } from "@/components/ui/skeleton"
 import { Button } from "@/components/ui/button"
@@ -166,7 +177,7 @@ function Templates({
                 </p>
               )}
             </div>
-            <DialogFooter className="border-t border-border/80 pt-3">
+            <DialogFooter className="border-t border-border/80 pt-3 [&>button]:min-w-0">
               <Button
                 type="button"
                 variant="outline"
@@ -175,7 +186,7 @@ function Templates({
                   setPreview(undefined)
                 }}
               >
-                {uiText("返回列表")}
+                <ActionLabel icon={ArrowLeft}>{uiText("返回列表")}</ActionLabel>
               </Button>
               <Button
                 type="button"
@@ -189,8 +200,7 @@ function Templates({
                   }
                 }}
               >
-                <Copy aria-hidden="true" />
-                {uiText("复制文本")}
+                <ActionLabel icon={Copy}>{uiText("复制文本")}</ActionLabel>
               </Button>
               <Button
                 type="button"
@@ -200,7 +210,9 @@ function Templates({
                   else setFailed(true)
                 }}
               >
-                {uiText(replacing ? "替换选中文本" : "插入正文")}
+                <ActionLabel icon={FileText}>
+                  {uiText(replacing ? "替换选中文本" : "插入正文")}
+                </ActionLabel>
               </Button>
             </DialogFooter>
           </>
@@ -398,14 +410,14 @@ const DraftTemplates = React.memo(function DraftTemplates({
   return (
     <div className="grid min-w-0 gap-3">
       <form
-        className="flex min-w-0 gap-2"
+        className="flex min-w-0 flex-wrap gap-2"
         onSubmit={(event) => {
           event.preventDefault()
           event.stopPropagation()
           navigate([""], search.current?.value.trim() ?? "")
         }}
       >
-        <div className="relative min-w-0 flex-1">
+        <div className="relative min-w-0 flex-1 basis-48">
           <Input
             type="search"
             className="peer min-w-0 bg-card pr-9 [&::-webkit-search-cancel-button]:hidden"
@@ -435,8 +447,8 @@ const DraftTemplates = React.memo(function DraftTemplates({
             <X aria-hidden="true" />
           </Button>
         </div>
-        <Button type="submit" variant="outline" className="shrink-0">
-          {uiText("搜索")}
+        <Button type="submit" variant="outline" className="min-w-0 max-w-full shrink-0">
+          <ActionLabel icon={Search}>{uiText("搜索")}</ActionLabel>
         </Button>
       </form>
       {error && (
@@ -485,13 +497,13 @@ const DraftTemplates = React.memo(function DraftTemplates({
           </Button>
         ))}
       </div>
-      <div className="flex flex-wrap items-center gap-2 border-t border-border/80 pt-3">
+      <div className="flex min-w-0 flex-wrap items-center gap-2 border-t border-border/80 pt-3 [&>button]:min-w-0 [&>button]:max-w-full">
         <Button type="button" variant="ghost" size="sm" className="mr-auto" onClick={onBack}>
-          {uiText("返回模板")}
+          <ActionLabel icon={ArrowLeft}>{uiText("返回模板")}</ActionLabel>
         </Button>
         {!rows && error && (
           <Button type="button" variant="outline" size="sm" onClick={() => navigate(page.cursors)}>
-            {uiText("重试")}
+            <ActionLabel icon={RotateCcw}>{uiText("重试")}</ActionLabel>
           </Button>
         )}
         {page.cursors.length > 1 && (
@@ -501,7 +513,7 @@ const DraftTemplates = React.memo(function DraftTemplates({
             size="sm"
             onClick={() => navigate(page.cursors.slice(0, -1))}
           >
-            {uiText("上一页")}
+            <ActionLabel icon={ChevronLeft}>{uiText("上一页")}</ActionLabel>
           </Button>
         )}
         {nextCursor && (
@@ -511,7 +523,7 @@ const DraftTemplates = React.memo(function DraftTemplates({
             size="sm"
             onClick={() => navigate([...page.cursors, nextCursor])}
           >
-            {uiText("下一页")}
+            <ActionLabel icon={ChevronRight}>{uiText("下一页")}</ActionLabel>
           </Button>
         )}
       </div>

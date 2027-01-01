@@ -16,6 +16,7 @@ import (
 	"iter"
 	"net"
 	"net/http"
+	"net/mail"
 	"net/url"
 	"regexp"
 	"strconv"
@@ -577,8 +578,8 @@ func (a *App) enqueueTelegramNotification(ctx context.Context, userID, mailboxID
 	code := extractVerificationCode(subject, bodyText)
 	// 直接推整封正文：纯文本优先，纯 HTML 邮件先转成可读文本。
 	body := emailPlainBody(bodyText, bodyHTML, snippet)
-	fromLabel := telegramDisplayName(fromName)
-	if strings.TrimSpace(fromName) == "" {
+	fromLabel := telegramCleanLine(fromName, "")
+	if fromLabel == "" {
 		fromLabel = telegramDisplayName(fromAddress)
 	}
 	actionURL := a.telegramMessageURLFor(mailboxID, messageID, externalAccountID)
@@ -638,28 +639,34 @@ func telegramCleanLine(value, fallback string) string {
 	return value
 }
 
-// telegramDisplayName 只留发件人展示名：去掉 <email> 和裸邮箱，避免推送里出现
-// 一长串地址；没有显示名时退回 @ 前的本地部分。
+// telegramDisplayName 处理历史混合字段和地址回退。只有完整邮箱才作为地址
+// 处理，显示名中的独立 @ 保持原样；已拆分的名称直接用 telegramCleanLine。
 func telegramDisplayName(from string) string {
-	value := strings.TrimSpace(from)
-	if i := strings.Index(value, "<"); i >= 0 {
-		value = strings.TrimSpace(value[:i])
+	value := telegramCleanLine(from, "")
+	if address, err := mail.ParseAddress(value); err == nil {
+		if address.Name != "" {
+			return telegramCleanLine(address.Name, "未知发件人")
+		}
+		local, _, _ := strings.Cut(address.Address, "@")
+		return telegramCleanLine(local, "未知发件人")
 	}
-	value = strings.Trim(value, `"'`)
-	// 兼容旧的 "Name email@example.com" 形式：邮箱前有名字时只留名字。
+	// 兼容旧的 "Name email@example.com" 形式，单独的 @ 不是邮箱。
 	fields := strings.Fields(value)
 	for i, field := range fields {
-		if strings.Contains(field, "@") {
-			if i > 0 {
-				value = strings.Join(fields[:i], " ")
-			}
-			break
+		if !strings.Contains(field, "@") {
+			continue
 		}
+		address, err := mail.ParseAddress(field)
+		if err != nil {
+			continue
+		}
+		if i > 0 {
+			return telegramCleanLine(strings.Trim(strings.Join(fields[:i], " "), `"'`), "未知发件人")
+		}
+		local, _, _ := strings.Cut(address.Address, "@")
+		return telegramCleanLine(local, "未知发件人")
 	}
-	if at := strings.Index(value, "@"); at > 0 {
-		value = strings.TrimSpace(value[:at])
-	}
-	return telegramCleanLine(value, "未知发件人")
+	return telegramCleanLine(strings.Trim(value, `"'`), "未知发件人")
 }
 
 // telegramReceivedStamp 收信时间：固定写绝对时间「12/04 17:41」。
@@ -739,11 +746,14 @@ func telegramCardHTML(content telegramMessageContent, full bool) string {
 	subject := telegramTruncateRunes(telegramCleanLine(content.Subject, "(无主题)"), 180)
 	// 卡片只显示发件人展示名：完整地址在手机窄屏上会折成好几行，把主题和正文
 	// 挤下去，用户看到的就只剩一长串地址。地址仍保留在 payload 里供回复/排查。
-	rawSender := strings.TrimSpace(content.From)
-	if rawSender == "" {
-		rawSender = content.FromAddress
+	sender := telegramCleanLine(content.From, "")
+	if sender == "" {
+		sender = telegramDisplayName(content.FromAddress)
+	} else if strings.TrimSpace(content.FromAddress) == "" {
+		// 历史 payload 可能只保留了名称与邮箱混合的 From 字段。
+		sender = telegramDisplayName(sender)
 	}
-	sender := telegramTruncateRunes(telegramDisplayName(rawSender), 80)
+	sender = telegramTruncateRunes(sender, 80)
 	text := "<b>" + telegramEscapeText(subject) + "</b>\n" + telegramEscapeText(sender)
 	if body := telegramBodyHTML(content.Body, full); body != "" {
 		text += "\n\n<blockquote>" + body + "</blockquote>"
@@ -1022,9 +1032,6 @@ const telegramDueSQL = `julianday(next_attempt_at) IS NOT NULL AND RTRIM(next_at
 var telegramPollSQL = `SELECT id FROM telegram_notification_outbox
   WHERE ` + telegramReadyWhere + ` AND next_attempt_at<? AND ` + telegramDueSQL + ` ORDER BY next_attempt_at,created_at LIMIT 20`
 
-var telegramCleanupSQL = `DELETE FROM telegram_notification_outbox
- WHERE updated_at<? AND julianday(updated_at)<julianday(?) AND ` + telegramRetentionWhere
-
 func (a *App) processDueTelegramNotifications(ctx context.Context) error {
 	if strings.TrimSpace(a.config().NotificationSecretKey) == "" {
 		return nil
@@ -1032,9 +1039,6 @@ func (a *App) processDueTelegramNotifications(ctx context.Context) error {
 	// UTC 时间先按下一整秒取索引上界，再核验同秒内的变宽时间和无效值。
 	// 直接用 julianday 包住列会让每次空轮询也遍历整张表和所有未来任务。
 	now := a.now().UTC()
-	cutoff := now.Add(-30 * 24 * time.Hour)
-	_, _ = a.db.ExecContext(ctx, telegramCleanupSQL,
-		queueTimestamp(cutoff.Truncate(time.Second).Add(time.Second)), queueTimestamp(cutoff))
 	nowText := queueTimestamp(now)
 	rows, err := a.db.QueryContext(ctx, telegramPollSQL, queueTimestamp(now.Truncate(time.Second).Add(time.Second)), nowText, nowText)
 	if err != nil {

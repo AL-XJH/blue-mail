@@ -51,17 +51,18 @@ func (b *contactImportBatch) add(row int, entry contactImportEntry, problem stri
 	}
 	b.result.Total++
 	if problem == "" {
-		email, err := normalizeEmailStrict(entry.email)
+		email, err := contactEmail(entry.email)
 		entry.email = email
 		entry.name = strings.TrimSpace(entry.name)
 		if entry.name == "" {
 			entry.name = email
 		}
+		nameLimit := contactNameLimit(entry.name, email)
 		entry.note = strings.TrimSpace(entry.note)
 		switch {
-		case err != nil || !validRecipientAddress(email):
+		case err != nil:
 			problem = "invalid email"
-		case len(entry.name) > 120*utf8.UTFMax || validateDisplayText(entry.name, 120, false) != nil:
+		case len(entry.name) > nameLimit*utf8.UTFMax || validateDisplayText(entry.name, nameLimit, false) != nil:
 			problem = "invalid name"
 		case len(entry.note) > 2000*utf8.UTFMax || validateDisplayText(entry.note, 2000, true) != nil:
 			problem = "invalid note"
@@ -138,31 +139,36 @@ func contactCSVField(value string) string {
 	return value
 }
 
-func parseContactUploadCSV(data string, b *contactImportBatch) error {
-	// Within the original allocation budget, keep reporting mismatched rows
-	// individually. Above it, check actual record widths before allocating.
-	if strings.Count(data, ",") > 250000 && contactCSVTooWide(data, ',', false) {
-		return errContactImportLimit
+func contactUploadCSVColumn(col string) string {
+	if key := contactCSVColumn(col); key != "" {
+		return key
 	}
-	reader := csv.NewReader(strings.NewReader(data))
-	header, err := reader.Read()
+	// File uploads also accept group columns and two legacy email aliases.
+	switch strings.ToLower(strings.TrimSpace(col)) {
+	case "电子邮件", "邮箱地址":
+		return "email1"
+	case "groups", "group", "categories", "分组", "标签":
+		return "groups"
+	}
+	return ""
+}
+
+func parseContactUploadCSV(data string, b *contactImportBatch) error {
+	reader, header, err := readContactCSVHeader(data, contactUploadCSVColumn)
 	if err != nil || len(header) > maxContactCSVColumns {
 		return errors.New("invalid CSV header")
+	}
+	// Within the original allocation budget, keep reporting mismatched rows
+	// individually. Above it, check actual record widths before allocating.
+	if strings.Count(data, string(reader.Comma)) > 250000 && contactCSVTooWide(data, byte(reader.Comma), false) {
+		return errContactImportLimit
 	}
 	fields := make(map[string]int)
 	var emails []int
 	for i, col := range header {
-		key := contactCSVColumn(col)
+		key := contactUploadCSVColumn(col)
 		if key == "" {
-			// File uploads also accept group columns and two legacy email aliases.
-			switch strings.ToLower(strings.TrimSpace(col)) {
-			case "电子邮件", "邮箱地址":
-				key = "email1"
-			case "groups", "group", "categories", "分组", "标签":
-				key = "groups"
-			default:
-				continue
-			}
+			continue
 		}
 		if strings.HasPrefix(key, "email") {
 			emails = append(emails, i)

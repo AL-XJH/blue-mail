@@ -1192,9 +1192,9 @@ func (a *App) handleReadAllFolder(w http.ResponseWriter, r *http.Request) {
 	scope.where += " AND " + activeFlagOwner
 	scope.args = append(scope.args, currentUser(r).ID)
 	if req.Folder != "" {
-		name, err := normalizeFolderNameForUser(string(req.Folder))
-		if err != nil {
-			badRequest(w, err)
+		// 与列表一样按已有名称查找，兼容历史自建的系统显示别名。
+		name, ok := a.mailFolderNameForLookup(w, r, mb.ID, string(req.Folder))
+		if !ok {
 			return
 		}
 		var folderID string

@@ -147,11 +147,13 @@ func TestAITranslateCachesCompleteSSE(t *testing.T) {
 data: [DONE]
 
 `
-	for _, tc := range []struct{ name, prefix string }{
-		{"BOM", "\ufeff" + first},
+	for _, tc := range []struct{ name, prefix, ending string }{
+		{"BOM", "\ufeff" + first, "\n"},
 		{"multiline", `data: {"choices":[
 : keep-alive
-data: {"delta":{"content":"订单"}}]}`},
+data: {"delta":{"content":"订单"}}]}`, "\n"},
+		{"CR", first, "\r"},
+		{"CRLF", first, "\r\n"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			resetTranslateCache(t)
@@ -165,7 +167,7 @@ data: {"delta":{"content":"订单"}}]}`},
 				}
 				aiHits.Add(1)
 				w.Header().Set("Content-Type", "text/event-stream")
-				_, _ = fmt.Fprint(w, tc.prefix, "\n\n", rest)
+				_, _ = fmt.Fprint(w, strings.ReplaceAll(tc.prefix+"\n\n"+rest, "\n", tc.ending))
 			}))
 			defer srv.Close()
 			overrideEndpoints(t, srv.URL, srv.URL, srv.URL)

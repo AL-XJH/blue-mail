@@ -277,30 +277,30 @@ function CleanupButton({
 
   return (
     <Button
-      variant="outline"
-      className={cn(
-        "h-auto min-w-0 items-center justify-start gap-3 p-3 text-left font-normal whitespace-normal shadow-none @min-[42rem]:p-4",
-        danger
-          ? "border-destructive/25 bg-destructive/5 hover:border-destructive/40 hover:bg-destructive/10"
-          : "border-stats/30 bg-stats-soft/50 hover:border-stats/60 hover:bg-stats-soft"
-      )}
+      variant={danger ? "destructive" : "outline"}
+      className="h-auto min-w-0 max-w-full items-center justify-start gap-3 p-3 text-left font-normal whitespace-normal @min-[42rem]:p-4"
       disabled={disabled}
       onClick={onClick}
     >
       <div
         className={cn(
           "shrink-0 rounded-lg p-2",
-          danger ? "bg-destructive/10 text-destructive" : "bg-stats-soft text-stats-strong"
+          danger
+            ? "bg-destructive-foreground/10 text-destructive-foreground"
+            : "bg-muted text-icon-muted"
         )}
       >
         {icon}
       </div>
-      <div className="min-w-0">
-        <div className={cn("text-sm font-medium", danger && "text-destructive")}>
-          {uiText(title)}
-        </div>
+      <div className="min-w-0 [overflow-wrap:anywhere]">
+        <div className="text-sm font-medium">{uiText(title)}</div>
         {detail && (
-          <div className="mt-0.5 text-xs font-normal tabular-nums text-muted-foreground">
+          <div
+            className={cn(
+              "mt-0.5 text-xs font-normal tabular-nums",
+              danger ? "text-destructive-foreground/80" : "text-muted-foreground"
+            )}
+          >
             {detail}
           </div>
         )}

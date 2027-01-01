@@ -42,11 +42,80 @@ func (a *App) migrateIMAPMetadata(ctx context.Context) error {
 	if _, err := a.db.ExecContext(ctx, `CREATE INDEX IF NOT EXISTS idx_messages_pending_imap_uid ON messages(folder_id,created_at,id) WHERE imap_uid=0 AND folder_id IS NOT NULL`); err != nil {
 		return err
 	}
+	if err := a.migrateIMAPFolderCounters(ctx); err != nil {
+		return err
+	}
 	if err := a.backfillIMAPUIDs(ctx); err != nil {
 		return err
 	}
 	_, err := a.db.ExecContext(ctx, `CREATE UNIQUE INDEX IF NOT EXISTS idx_messages_folder_imap_uid ON messages(folder_id, imap_uid) WHERE folder_id IS NOT NULL AND imap_uid > 0`)
 	return err
+}
+
+// 完整 UID 的旧文件夹也可能保留落后的计数器。只在版本变化时汇总邮件，
+// 修复与标记一起提交；后续启动继续使用零 UID 索引检查待补邮件。
+func (a *App) migrateIMAPFolderCounters(ctx context.Context) error {
+	const markerKey, version = "imapFolderCounters", "v1"
+	var marker string
+	err := a.db.QueryRowContext(ctx, `SELECT value FROM system_settings WHERE key=?`, markerKey).Scan(&marker)
+	if err == nil && marker == version {
+		return nil
+	}
+	if err != nil && err != sql.ErrNoRows {
+		return err
+	}
+	tx, err := a.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	rows, err := tx.QueryContext(ctx, `SELECT f.id,f.uid_next,f.highest_modseq,MAX(m.imap_uid),MAX(m.imap_modseq)
+ FROM folders f JOIN messages m ON m.folder_id=f.id GROUP BY f.id
+ HAVING f.uid_next<=MAX(m.imap_uid) OR f.highest_modseq<MAX(m.imap_modseq)`)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	type repair struct {
+		folderID   string
+		next, high int64
+	}
+	var repairs []repair
+	for rows.Next() {
+		var r repair
+		var uid, modseq int64
+		if err := rows.Scan(&r.folderID, &r.next, &r.high, &uid, &modseq); err != nil {
+			return err
+		}
+		if uid == math.MaxInt64 {
+			return fmt.Errorf("imap metadata overflow in folder %s", r.folderID)
+		}
+		r.next = max(r.next, uid+1)
+		r.high = max(r.high, modseq)
+		repairs = append(repairs, r)
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	if err := rows.Close(); err != nil {
+		return err
+	}
+	for _, r := range repairs {
+		result, err := tx.ExecContext(ctx, `UPDATE folders SET uid_next=?,highest_modseq=? WHERE id=?`, r.next, r.high, r.folderID)
+		if err != nil {
+			return err
+		}
+		if n, err := result.RowsAffected(); err != nil {
+			return err
+		} else if n != 1 {
+			return fmt.Errorf("imap counter migration: folder %s counters not updated", r.folderID)
+		}
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO system_settings(key,value,updated_at) VALUES(?,?,?)
+ ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at`, markerKey, version, a.now().UTC().Format(time.RFC3339Nano)); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 // 正常启动不消耗 UIDVALIDITY。旧库即使没有待补文件夹，也要保存已有的

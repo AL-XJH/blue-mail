@@ -11,7 +11,14 @@
   background: hsl(var(--background, 210 25% 98%));
   color: hsl(var(--muted-foreground, 215 15% 40%));
   font:
-    0.875rem/1.5 system-ui,
+    0.875rem/1.5 "Segoe UI Variable Text",
+    "Segoe UI Variable",
+    "Segoe UI",
+    "Microsoft YaHei UI",
+    "Microsoft YaHei",
+    system-ui,
+    -apple-system,
+    "PingFang SC",
     sans-serif;
   text-align: center;
   overflow-wrap: anywhere;

@@ -371,9 +371,9 @@ rm -f /restore/.expected /restore/recovery.pid /restore/recovery.log
 '''
 
 
-def backup():
-    app = absolute(os.environ.get("APP_DIR", "/opt/blue-mail"))
-    base = absolute(os.environ.get("BACKUP_DIR", "/root/blue-mail-backups"))
+def backup(app_dir=None, backup_dir=None):
+    app = absolute(app_dir if app_dir is not None else os.environ.get("APP_DIR", "/opt/blue-mail"))
+    base = absolute(backup_dir if backup_dir is not None else os.environ.get("BACKUP_DIR", "/root/blue-mail-backups"))
     keep = int(os.environ.get("KEEP_DAYS", "14"))
     require(keep >= 1, "KEEP_DAYS must be at least 1")
     require(app.is_dir() and (app / ".env").is_file(), "APP_DIR/.env is required")
@@ -771,7 +771,7 @@ def main():
     args = parser.parse_args()
     require(os.geteuid() == 0, "run as root to preserve mail ownership and access Docker")
     if args.command == "backup":
-        backup()
+        backup(app_dir=args.app_dir, backup_dir=args.backup_dir)
     else:
         require(args.backup_dir is not None, "--backup-dir is required")
         directory = absolute(args.backup_dir)

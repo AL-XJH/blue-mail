@@ -341,7 +341,14 @@ func messageSearchTokens(query string) iter.Seq[string] {
 	return func(yield func(string) bool) {
 		start := -1
 		quoted := false
+		escaped := false
 		for i, r := range query {
+			if escaped {
+				escaped = false
+				if r == '"' || r == '\\' {
+					continue
+				}
+			}
 			if !quoted && unicode.IsSpace(r) {
 				if start >= 0 && !yield(query[start:i]) {
 					return
@@ -352,7 +359,9 @@ func messageSearchTokens(query string) iter.Seq[string] {
 			if start < 0 {
 				start = i
 			}
-			if r == '"' {
+			if r == '\\' {
+				escaped = true
+			} else if r == '"' {
 				quoted = !quoted
 			}
 		}
@@ -360,6 +369,25 @@ func messageSearchTokens(query string) iter.Seq[string] {
 			yield(query[start:])
 		}
 	}
+}
+
+// Field values retain escaped quotes and backslashes as literal characters.
+// Ordinary quotes still group words; unknown escapes keep their backslash.
+func unquoteMessageSearchField(raw string) string {
+	if !strings.Contains(raw, `\"`) && !strings.Contains(raw, `\\`) {
+		return strings.ReplaceAll(raw, `"`, "")
+	}
+	var value strings.Builder
+	value.Grow(len(raw))
+	for i := 0; i < len(raw); i++ {
+		if raw[i] == '\\' && i+1 < len(raw) && (raw[i+1] == '\\' || raw[i+1] == '"') {
+			i++
+			value.WriteByte(raw[i])
+		} else if raw[i] != '"' {
+			value.WriteByte(raw[i])
+		}
+	}
+	return value.String()
 }
 
 func messageFTSTerms(query string) []string {
@@ -914,7 +942,7 @@ func (a *App) webmailSearchFilter(q string, access *mailboxReadAccess, now time.
 		// 仅识别未被引号包裹的字段名。空值、未知前缀和无效日期或大小保留字面搜索语义。
 		fieldToken, fieldExclude := strings.CutPrefix(token, "-")
 		if field, raw, ok := strings.Cut(fieldToken, ":"); ok {
-			if value := strings.TrimSpace(strings.ReplaceAll(raw, "\"", "")); value != "" {
+			if value := strings.TrimSpace(unquoteMessageSearchField(raw)); value != "" {
 				// 只对有效字段应用排除。-42、-unknown:x 和整段带引号的词仍按原文检索。
 				field = canonicalMessageSearchField(field)
 				clause, params, err := a.messageFieldPredicate(field, value, access, now)

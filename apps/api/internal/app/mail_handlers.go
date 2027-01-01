@@ -750,8 +750,7 @@ func (a *App) handleMailMessages(w http.ResponseWriter, r *http.Request) {
 	if folder == "" {
 		folder = "Inbox"
 	}
-	if normalized, err := normalizeFolderNameForLookup(folder); err != nil {
-		badRequest(w, err)
+	if normalized, ok := a.mailFolderNameForLookup(w, r, mb.ID, folder); !ok {
 		return
 	} else {
 		folder = normalized
@@ -794,7 +793,7 @@ func (a *App) handleAllMailFolders(w http.ResponseWriter, r *http.Request) {
 	items := []MailFolder{}
 	index := map[string]int{}
 	for _, item := range folders {
-		key := strings.ToLower(strings.TrimSpace(item.Name))
+		key := aggregateMailNameKey(item.Name)
 		if at, ok := index[key]; ok {
 			items[at].UnreadCount += item.UnreadCount
 			items[at].TotalCount += item.TotalCount
@@ -824,7 +823,7 @@ func (a *App) handleAllMailLabels(w http.ResponseWriter, r *http.Request) {
 	items := []MailLabel{}
 	index := map[string]int{}
 	for _, item := range labels {
-		key := strings.ToLower(strings.TrimSpace(item.Name))
+		key := aggregateMailNameKey(item.Name)
 		if at, ok := index[key]; ok {
 			items[at].MessageCount += item.MessageCount
 			continue
@@ -860,8 +859,7 @@ func (a *App) handleAllMailMessages(w http.ResponseWriter, r *http.Request) {
 	if folder == "" {
 		folder = "Inbox"
 	}
-	if normalized, err := normalizeFolderNameForLookup(folder); err != nil {
-		badRequest(w, err)
+	if normalized, ok := a.mailFolderNameForLookup(w, r, "", folder); !ok {
 		return
 	} else {
 		folder = normalized
@@ -871,12 +869,12 @@ func (a *App) handleAllMailMessages(w http.ResponseWriter, r *http.Request) {
 		where := `(m.mailbox_id,m.id) IN (SELECT l.mailbox_id,ml.message_id
     FROM mailboxes mb JOIN domains d ON d.id=mb.domain_id
     JOIN mail_labels l ON l.mailbox_id=mb.id JOIN message_labels ml ON ml.label_id=l.id
-    WHERE mb.user_id=? AND mb.status='active' AND d.status='active' AND lower(l.name)=lower(?))`
+    WHERE mb.user_id=? AND mb.status='active' AND d.status='active' AND ` + aggregateMailNamePredicate(a.config().DBDriver, "l.name") + `)`
 		a.respondMailMessageListInternal(w, r, nil, where, []any{user.ID, label}, false, "")
 		return
 	}
 	where := `m.mailbox_id IN (SELECT mb.id FROM mailboxes mb JOIN domains d ON d.id=mb.domain_id WHERE mb.user_id=? AND mb.status='active' AND d.status='active')` +
-		` AND m.folder_id IN (SELECT f2.id FROM folders f2 JOIN mailboxes mb2 ON mb2.id=f2.mailbox_id JOIN domains d2 ON d2.id=mb2.domain_id WHERE mb2.user_id=? AND mb2.status='active' AND d2.status='active' AND lower(f2.name)=lower(?))`
+		` AND m.folder_id IN (SELECT f2.id FROM folders f2 JOIN mailboxes mb2 ON mb2.id=f2.mailbox_id JOIN domains d2 ON d2.id=mb2.domain_id WHERE mb2.user_id=? AND mb2.status='active' AND d2.status='active' AND ` + aggregateMailNamePredicate(a.config().DBDriver, "f2.name") + `)`
 	a.respondMailMessageListInternal(w, r, nil, where, []any{user.ID, user.ID, folder}, false, "")
 }
 
@@ -1607,7 +1605,8 @@ func (a *App) handleRemoveMessageLabel(w http.ResponseWriter, r *http.Request) {
 			badRequest(w, errors.New("label name is required"))
 			return
 		}
-		if _, err := a.db.ExecContext(r.Context(), `DELETE FROM message_labels WHERE message_id=? AND label_id IN (SELECT id FROM mail_labels WHERE mailbox_id=? AND lower(name)=lower(?))`, msg.ID, msg.MailboxID, labelName); err != nil {
+		query := `DELETE FROM message_labels WHERE message_id=? AND label_id IN (SELECT id FROM mail_labels WHERE mailbox_id=? AND ` + aggregateMailNamePredicate(a.config().DBDriver, "name") + `)`
+		if _, err := a.db.ExecContext(r.Context(), query, msg.ID, msg.MailboxID, labelName); err != nil {
 			respondError(w, http.StatusInternalServerError, "failed to remove label")
 			return
 		}
@@ -3951,7 +3950,11 @@ func (a *App) handleCancelScheduledSend(w http.ResponseWriter, r *http.Request) 
 	id := strings.TrimSpace(chi.URLParam(r, "id"))
 	var status string
 	if err := a.db.QueryRowContext(r.Context(), `SELECT status FROM scheduled_sends WHERE id=? AND user_id=?`, id, user.ID).Scan(&status); err != nil {
-		respondError(w, http.StatusNotFound, "scheduled send not found")
+		if errors.Is(err, sql.ErrNoRows) {
+			respondError(w, http.StatusNotFound, "scheduled send not found")
+		} else {
+			respondError(w, http.StatusInternalServerError, "failed to cancel scheduled send")
+		}
 		return
 	}
 	if status != "pending" && status != "failed" {
@@ -4201,6 +4204,22 @@ func (a *App) processScheduledSendByID(ctx context.Context, id, cutoff string) {
 		a.markScheduledSendFailed(ctx, id, "mail send permission revoked", claim.claimedAt)
 		return
 	}
+	// 尚未进入发送流程时，轮询取消可以恢复原排期；发送开始后结果可能已交接。
+	sendStarted := false
+	defer func() {
+		if sendStarted || ctx.Err() == nil {
+			return
+		}
+		finishCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		// 保留时间、重试次数和完整快照，不覆盖新领取或已经完成的状态。
+		// 草稿移除时会清空快照，此时沿用取消原因，不能恢复为待发送。
+		if _, err := a.db.ExecContext(finishCtx, `UPDATE scheduled_sends SET
+ status=CASE WHEN payload_json='' THEN 'canceled' ELSE 'pending' END,updated_at=?
+ WHERE id=?`+scheduledClaimGuard, queueTimestamp(a.now()), id, claim.claimedAt); err != nil {
+			a.log.Warn("failed to release interrupted scheduled send", "id", id, "error", err)
+		}
+	}()
 	// 草稿被删除/移出草稿箱后，排期行里的 payload 仍是一份完整快照，
 	// 到点照样会发。用户删草稿的意图是取消，不是把它排进队列后再发一封。
 	// 分别定时发送时只有第一条排期带 draftID，其余收件人的行靠 batchID 找回
@@ -4244,6 +4263,10 @@ func (a *App) processScheduledSendByID(ctx context.Context, id, cutoff string) {
 		return
 	}
 	compose := mailComposeInput{MailboxID: payload.MailboxID, From: payload.From, FromName: payload.FromName, To: payload.To, CC: payload.CC, BCC: payload.BCC, Subject: payload.Subject, Text: payload.Text, HTML: payload.HTML, InReplyTo: payload.InReplyTo, References: payload.References, Attachments: payload.Attachments}
+	if ctx.Err() != nil {
+		return
+	}
+	sendStarted = true
 	if _, err := a.sendMailNow(ctx, user, mb, compose); err != nil {
 		// 当前窗口剩余额度不足或触发每分钟限流，顺延 60 秒重试。
 		if errors.Is(err, errSMTPRateLimited) {
@@ -5343,8 +5366,8 @@ func (a *App) ensureMailboxQuotaAvailable(ctx context.Context, db dbExecutor, ma
 	if quotaMB <= 0 {
 		return nil
 	}
-	quotaBytes := quotaMB * 1024 * 1024
-	if used+addBytes > quotaBytes {
+	quotaBytes := mailboxStorageQuotaBytes(quotaMB)
+	if used > quotaBytes || addBytes > quotaBytes-used {
 		return fmt.Errorf("%w: used %d bytes, adding %d bytes exceeds %d bytes", errMailboxQuotaExceeded, used, addBytes, quotaBytes)
 	}
 	return nil

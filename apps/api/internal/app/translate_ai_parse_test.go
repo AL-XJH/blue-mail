@@ -1,8 +1,12 @@
 package app
 
 import (
+	"io"
 	"strings"
 	"testing"
+	"testing/iotest"
+	"testing/synctest"
+	"time"
 )
 
 func TestParseTranslateAIChatContent(t *testing.T) {
@@ -29,11 +33,49 @@ data: invalid
 		{"adjacent chunks", `data: {"choices":[{"delta":{"content":"第"}}]}
 data: {"choices":[{"delta":{"content":"一"}}]}
 data: [DONE]`, "第一"},
+		{"mixed endings", "data: {\rdata: " + `"choices":[{"delta":{"content":"混合"}}]}` + "\r\n\r\ndata: [DONE]\n", "混合"},
+		{"long event", `data: {"choices":[{"delta":{"content":"` + strings.Repeat("长", 3000) + `"}}]}` + "\n\ndata: [DONE]\n", strings.Repeat("长", 3000)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			got, err := parseTranslateAIChatContent(strings.NewReader(tc.raw))
-			if err != nil || got != tc.want {
-				t.Fatalf("got %q, %v, want %q", got, err, tc.want)
+			normalized := strings.ReplaceAll(tc.raw, "\r\n", "\n")
+			for _, ending := range []string{"\n", "\r\n", "\r"} {
+				raw := strings.ReplaceAll(normalized, "\n", ending)
+				for _, reader := range []io.Reader{strings.NewReader(raw), iotest.OneByteReader(strings.NewReader(raw))} {
+					got, err := parseTranslateAIChatContent(reader)
+					if err != nil || got != tc.want {
+						t.Fatalf("ending=%q, reader=%T: got %q, %v, want %q", ending, reader, got, err, tc.want)
+					}
+				}
+			}
+		})
+	}
+}
+
+func TestParseTranslateAIDoneBeforeEOF(t *testing.T) {
+	for _, ending := range []string{"\n", "\r\n", "\r"} {
+		synctest.Test(t, func(t *testing.T) {
+			reader, writer := io.Pipe()
+			defer reader.Close()
+			defer writer.Close()
+			go func() {
+				_, _ = io.WriteString(writer, `data: {"choices":[{"delta":{"content":"完整"}}]}`+ending+ending+"data: [DONE]"+ending)
+			}()
+			type result struct {
+				content string
+				err     error
+			}
+			done := make(chan result, 1)
+			go func() {
+				content, err := parseTranslateAIChatContent(reader)
+				done <- result{content, err}
+			}()
+			select {
+			case got := <-done:
+				if got.err != nil || got.content != "完整" {
+					t.Fatalf("ending=%q: got %q, %v", ending, got.content, got.err)
+				}
+			case <-time.After(time.Second):
+				t.Fatalf("ending=%q: parser waited for EOF after a complete event", ending)
 			}
 		})
 	}

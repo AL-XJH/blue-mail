@@ -181,7 +181,7 @@ function ForwardAddressesCard({
       <CardContent className="space-y-3">
         <ForwardAddressForm pending={pending || loading || failed} onRequest={onRequest} />
         {failed && (
-          <ProfileRetryAlert disabled={loading} onRetry={onRetry}>
+          <ProfileRetryAlert aria-busy={loading} disabled={loading} onRetry={onRetry}>
             {uiText("无法刷新转发邮箱，请重试后再操作。")}
           </ProfileRetryAlert>
         )}

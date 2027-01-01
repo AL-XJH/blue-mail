@@ -128,5 +128,5 @@ func (w *webdavUploader) verifyTransferObject(ctx context.Context, endpoint stri
 	if r.StatusCode == http.StatusNotFound {
 		return false, nil
 	}
-	return false, statusError(r.StatusCode)
+	return false, webdavResponseError(r)
 }
