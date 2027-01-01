@@ -32,27 +32,27 @@ func TestParseGoogleTranslateResponse(t *testing.T) {
 func TestParseChromeDictResponseMulti(t *testing.T) {
 	raw := []any{
 		[]any{"你好", "en"},
-		[]any{"世界", "en"},
+		[]any{"世界", "fr"},
 	}
-	out, source, err := parseChromeDictResponse(raw)
+	out, err := parseChromeDictResponse(raw)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(out) != 2 || out[0] != "你好" || out[1] != "世界" {
+	if len(out) != 2 || out[0].text != "你好" || out[1].text != "世界" {
 		t.Fatalf("out = %#v", out)
 	}
-	if source != "en" {
-		t.Fatalf("source = %q", source)
+	if out[0].source != "en" || out[1].source != "fr" {
+		t.Fatalf("sources = %q, %q", out[0].source, out[1].source)
 	}
 }
 
 func TestParseChromeDictResponseFlat(t *testing.T) {
-	out, source, err := parseChromeDictResponse([]any{"你好", "en"})
+	out, err := parseChromeDictResponse([]any{"你好", "en"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(out) != 1 || out[0] != "你好" || source != "en" {
-		t.Fatalf("out = %#v source = %q", out, source)
+	if len(out) != 1 || out[0].text != "你好" || out[0].source != "en" {
+		t.Fatalf("out = %#v", out)
 	}
 }
 

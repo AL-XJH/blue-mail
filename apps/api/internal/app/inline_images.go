@@ -18,6 +18,7 @@ import (
 // inlineImageMigrationMarker 记录内嵌图修复是否已经跑过。历史邮件需要重读
 // 原始 MIME 才能把丢掉的 cid: 引用补回来，这个动作只做一次。
 const inlineImageMigrationMarker = "inlineImageCIDs"
+const inlineImageMigrationBatchSize = 200
 
 type legacyInlineImageRow struct {
 	id        string
@@ -316,6 +317,28 @@ func (a *App) repairAttachmentContentIDs(ctx context.Context, item legacyInlineI
 	return updated, skipped, nil
 }
 
+func (a *App) inlineImageMigrationCandidates(ctx context.Context, afterID string) ([]legacyInlineImageRow, error) {
+	rows, err := a.db.QueryContext(ctx, `SELECT id,raw_path,updated_at FROM messages
+		WHERE id>? AND COALESCE(raw_path,'')<>'' AND has_attachments=1
+		ORDER BY id LIMIT ?`, afterID, inlineImageMigrationBatchSize)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	candidates := make([]legacyInlineImageRow, 0, inlineImageMigrationBatchSize)
+	for rows.Next() {
+		var item legacyInlineImageRow
+		if err := rows.Scan(&item.id, &item.rawPath, &item.updatedAt); err != nil {
+			return nil, err
+		}
+		candidates = append(candidates, item)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return candidates, nil
+}
+
 // migrateInlineImageContentIDs 修复旧版本留下的两类内嵌图数据：
 //
 //  1. 旧的 HTML 消毒器把 <img src="cid:…"> 的 src 整条删掉，正文里的内嵌图
@@ -335,31 +358,22 @@ func (a *App) migrateInlineImageContentIDs(ctx context.Context) error {
 		return err
 	}
 
-	rows, err := a.db.QueryContext(ctx, `SELECT id,raw_path,updated_at FROM messages
-		WHERE COALESCE(raw_path,'')<>'' AND has_attachments=1`)
+	candidates, err := a.inlineImageMigrationCandidates(ctx, "")
 	if err != nil {
 		return err
 	}
-	var candidates []legacyInlineImageRow
-	for rows.Next() {
-		var item legacyInlineImageRow
-		if err := rows.Scan(&item.id, &item.rawPath, &item.updatedAt); err != nil {
-			rows.Close()
-			return err
-		}
-		candidates = append(candidates, item)
-	}
-	if err := rows.Err(); err != nil {
-		rows.Close()
-		return err
-	}
-	rows.Close()
 
 	// pathRelUnderRoot 会解析符号链接。挂载点被普通文件占位时，每条路径
 	// 都会解析失败，必须先区分整批不可读和单封原件缺失。
 	rootPath := strings.TrimSpace(a.config().MaildirRoot)
 	var root *os.Root
-	if len(candidates) > 0 && rootPath != "" {
+	if len(candidates) > 0 {
+		if rootPath == "" {
+			if a.log != nil {
+				a.log.Warn("inline image migration deferred: maildir root not configured")
+			}
+			return nil
+		}
 		// 末尾的 /. 要求打开目录，避免打开 FIFO 占位文件时阻塞启动。
 		root, err = os.OpenRoot(rootPath + string(filepath.Separator) + ".")
 		if err != nil {
@@ -373,61 +387,73 @@ func (a *App) migrateInlineImageContentIDs(ctx context.Context) error {
 
 	updatedMessages, updatedAttachments, skipped := 0, 0, 0
 	now := a.now().UTC().Format(time.RFC3339Nano)
-	for _, item := range candidates {
-		rel, ok, err := pathRelUnderRoot(rootPath, item.rawPath)
-		if err != nil || !ok {
-			skipped++
-			if a.log != nil {
-				if err != nil {
-					a.log.Warn("inline image migration skipped message outside maildir root", "message", item.id, "path", item.rawPath, "error", err)
-				} else {
-					a.log.Warn("inline image migration skipped message outside maildir root", "message", item.id, "path", item.rawPath)
+	// ID stays unchanged while repairing a message. Close each bounded query
+	// before file reads and writes, then seek past the batch even if it was skipped.
+	for len(candidates) > 0 {
+		for _, item := range candidates {
+			rel, ok, err := pathRelUnderRoot(rootPath, item.rawPath)
+			if err != nil || !ok {
+				skipped++
+				if a.log != nil {
+					if err != nil {
+						a.log.Warn("inline image migration skipped message outside maildir root", "message", item.id, "path", item.rawPath, "error", err)
+					} else {
+						a.log.Warn("inline image migration skipped message outside maildir root", "message", item.id, "path", item.rawPath)
+					}
 				}
+				continue
 			}
-			continue
-		}
-		raw, err := readMaildirRawMessage(root, rel, maxMaildirRawMessageBytes)
-		if err != nil {
-			skipped++
-			if a.log != nil {
-				a.log.Warn("inline image migration skipped unreadable message", "message", item.id, "path", item.rawPath, "error", err)
+			raw, err := readMaildirRawMessage(root, rel, maxMaildirRawMessageBytes)
+			if err != nil {
+				skipped++
+				if a.log != nil {
+					a.log.Warn("inline image migration skipped unreadable message", "message", item.id, "path", item.rawPath, "error", err)
+				}
+				continue
 			}
-			continue
-		}
-		// Content-ID 头大小写由发件端决定，查找时不区分大小写。
-		if !containsFoldBytes(raw, contentIDHeaderName) {
-			continue
-		}
-		parsed, err := a.imageRepairParts(raw, mimeHTMLWithCID)
-		if err != nil {
-			// 文件读得到、但 MIME 解析不了：重试也不会变好，因此不拦 marker，
-			// 但必须留痕——以前这里静默 continue，那封信的内嵌图修不回来也
-			// 查不出原因。
-			skipped++
-			if a.log != nil {
-				a.log.Warn("inline image migration skipped unparsable message", "message", item.id, "path", item.rawPath, "error", err)
+			// Content-ID 头大小写由发件端决定，查找时不区分大小写。
+			if !containsFoldBytes(raw, contentIDHeaderName) {
+				continue
 			}
-			continue
-		}
-		if len(parsed.Attachments) > 0 {
-			updated, unreadable, err := a.repairAttachmentContentIDs(ctx, item, parsed.Attachments)
+			parsed, err := a.imageRepairParts(raw, mimeHTMLWithCID)
+			if err != nil {
+				// 文件读得到、但 MIME 解析不了：重试也不会变好，因此不拦 marker，
+				// 但必须留痕——以前这里静默 continue，那封信的内嵌图修不回来也
+				// 查不出原因。
+				skipped++
+				if a.log != nil {
+					a.log.Warn("inline image migration skipped unparsable message", "message", item.id, "path", item.rawPath, "error", err)
+				}
+				continue
+			}
+			if len(parsed.Attachments) > 0 {
+				updated, unreadable, err := a.repairAttachmentContentIDs(ctx, item, parsed.Attachments)
+				if err != nil {
+					return err
+				}
+				updatedAttachments += updated
+				skipped += unreadable
+			}
+			// A related root can have its own Content-ID even without a CID
+			// attachment. Existing mappings may still let us restore its HTML.
+			refs := cidReferencesInHTML(parsed.HTML)
+			if len(refs) == 0 {
+				continue
+			}
+			n, err := a.restoreImageBody(ctx, item, parsed.HTML, now, refs)
 			if err != nil {
 				return err
 			}
-			updatedAttachments += updated
-			skipped += unreadable
+			updatedMessages += n
 		}
-		// A related root can have its own Content-ID even without a CID
-		// attachment. Existing mappings may still let us restore its HTML.
-		refs := cidReferencesInHTML(parsed.HTML)
-		if len(refs) == 0 {
-			continue
+		if len(candidates) < inlineImageMigrationBatchSize {
+			break
 		}
-		n, err := a.restoreImageBody(ctx, item, parsed.HTML, now, refs)
+		afterID := candidates[len(candidates)-1].id
+		candidates, err = a.inlineImageMigrationCandidates(ctx, afterID)
 		if err != nil {
 			return err
 		}
-		updatedMessages += n
 	}
 
 	// 已打开的目录在卸载或替换后仍可能可读。只为本次读取的目录写完成标记。

@@ -1,11 +1,13 @@
 import * as React from "react"
 import { ActionLabel } from "@/components/action-label"
+import { adminActionIconClassName } from "@/components/admin-fields"
 import { Button } from "@/components/ui/button"
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
 import { uiMessage, uiText, useLanguage as useUiLanguage } from "@/lib/language"
 import { toast } from "@/hooks/use-toast"
 import { safeExternalRedirectUrl } from "@/lib/safe-redirect"
 import { isNewerVersion } from "@/lib/semver"
+import { cn } from "@/lib/utils"
 import { useQuery } from "@tanstack/react-query"
 import { BookOpen, Bug, ExternalLink, GitBranch, Scale, Star } from "lucide-react"
 
@@ -13,6 +15,7 @@ const projectRepositoryUrl = "https://github.com/AL-XJH/blue-mail"
 const projectTag = import.meta.env.VITE_APP_VERSION || ""
 const projectReleaseUrl = import.meta.env.VITE_RELEASE_URL || `${projectRepositoryUrl}/releases`
 const projectRepositorySlug = new URL(projectRepositoryUrl).pathname.replace(/^\/+/, "")
+const aboutActionClassName = cn("min-w-0 max-w-full", adminActionIconClassName)
 
 export default function AboutProjectCard() {
   useUiLanguage()
@@ -68,10 +71,9 @@ export default function AboutProjectCard() {
         <AboutRow label={uiText("版本")}>
           {projectTag ? (
             <div className="flex flex-wrap items-center gap-2">
-              <Button variant="outline" className="max-w-full" asChild>
+              <Button variant="outline" className={aboutActionClassName} asChild>
                 <a href={projectReleaseUrl} target="_blank" rel="noreferrer">
-                  <GitBranch />
-                  <span className="truncate">{projectTag}</span>
+                  <ActionLabel icon={GitBranch}>{projectTag}</ActionLabel>
                 </a>
               </Button>
               {updateAvailable && latestRelease.data && (
@@ -96,7 +98,7 @@ export default function AboutProjectCard() {
               )}
             </div>
           ) : (
-            <Button type="button" variant="outline" className="min-w-0 max-w-full" disabled>
+            <Button type="button" variant="outline" className={aboutActionClassName} disabled>
               <ActionLabel icon={GitBranch}>{uiText("未发布版本")}</ActionLabel>
             </Button>
           )}
@@ -114,12 +116,12 @@ export default function AboutProjectCard() {
         </AboutRow>
         <AboutRow label={uiText("交流")}>
           <div className="flex min-w-0 max-w-full flex-wrap gap-3">
-            <Button variant="outline" className="min-w-0 max-w-full" asChild>
+            <Button variant="outline" className={aboutActionClassName} asChild>
               <a href={projectRepositoryUrl} target="_blank" rel="noreferrer">
                 <ActionLabel icon={GitBranch}>GitHub</ActionLabel>
               </a>
             </Button>
-            <Button variant="outline" className="min-w-0 max-w-full" asChild>
+            <Button variant="outline" className={aboutActionClassName} asChild>
               <a href={`${projectRepositoryUrl}/issues`} target="_blank" rel="noreferrer">
                 <ActionLabel icon={Bug}>{uiText("问题反馈")}</ActionLabel>
               </a>
@@ -127,7 +129,7 @@ export default function AboutProjectCard() {
           </div>
         </AboutRow>
         <AboutRow label={uiText("支持")}>
-          <Button variant="outline" className="min-w-0 max-w-full" asChild>
+          <Button variant="outline" className={aboutActionClassName} asChild>
             <a href={projectRepositoryUrl} target="_blank" rel="noreferrer">
               <ActionLabel icon={Star}>{uiText("给项目点 Star")}</ActionLabel>
             </a>
@@ -135,12 +137,12 @@ export default function AboutProjectCard() {
         </AboutRow>
         <AboutRow label={uiText("帮助")}>
           <div className="flex min-w-0 max-w-full flex-wrap gap-3">
-            <Button variant="outline" className="min-w-0 max-w-full" asChild>
+            <Button variant="outline" className={aboutActionClassName} asChild>
               <a href={`${projectRepositoryUrl}#readme`} target="_blank" rel="noreferrer">
                 <ActionLabel icon={BookOpen}>{uiText("项目文档")}</ActionLabel>
               </a>
             </Button>
-            <Button variant="outline" className="min-w-0 max-w-full" asChild>
+            <Button variant="outline" className={aboutActionClassName} asChild>
               <a
                 href={`${projectRepositoryUrl}/blob/main/LICENSE`}
                 target="_blank"

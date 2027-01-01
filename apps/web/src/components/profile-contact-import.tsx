@@ -2,6 +2,7 @@ import * as React from "react"
 import { useMutation, useQueryClient } from "@tanstack/react-query"
 import { Upload, X } from "lucide-react"
 import { ActionLabel } from "@/components/action-label"
+import { profileActionIconClassName } from "@/components/profile-fields"
 import { Button } from "@/components/ui/button"
 import { Checkbox } from "@/components/ui/checkbox"
 import { DialogContent, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog"
@@ -253,6 +254,7 @@ export default function ContactImport({
           <Button
             type="button"
             variant="outline"
+            className={profileActionIconClassName}
             disabled={stopping}
             onClick={() => {
               stop.current = true
@@ -265,7 +267,12 @@ export default function ContactImport({
           </Button>
         ) : (
           <>
-            <Button type="button" variant="outline" onClick={onClose}>
+            <Button
+              type="button"
+              variant="outline"
+              className={profileActionIconClassName}
+              onClick={onClose}
+            >
               <ActionLabel icon={X}>{uiText("关闭")}</ActionLabel>
             </Button>
             <Button type="button" disabled={disabled || reading || !chosen.length} onClick={start}>

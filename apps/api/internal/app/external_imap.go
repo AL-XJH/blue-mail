@@ -2981,10 +2981,7 @@ func (a *App) recordExternalIMAPPendingFetch(ctx context.Context, accountID, fol
 	attempts := row.attempts + 1
 	now := a.now().UTC()
 	stamp := now.Format(time.RFC3339Nano)
-	message := cause.Error()
-	if len(message) > 500 {
-		message = message[:500]
-	}
+	message := trimExternalIMAPError(cause.Error())
 	next := queueTimestamp(now.Add(externalIMAPPendingBackoff(attempts)))
 	guard := externalIMAPGenerationArgs(ctx, accountID, folder, uidValidity)
 	var query string

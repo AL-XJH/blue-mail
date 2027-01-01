@@ -77,7 +77,12 @@ import {
 import { ConfirmDialog } from "@/components/confirm-dialog"
 import { useOAuthRedirect } from "@/hooks/use-oauth-redirect"
 import { toast } from "@/hooks/use-toast"
-import { Field, EmptyState, ProfileRetryAlert } from "@/components/profile-fields"
+import {
+  Field,
+  EmptyState,
+  ProfileRetryAlert,
+  profileActionIconClassName,
+} from "@/components/profile-fields"
 import { refreshExternalImap } from "@/lib/profile-cache"
 import { authSessionGeneration } from "@/lib/auth-session"
 import {
@@ -633,10 +638,10 @@ function OwnedMailboxList({
     <div ref={list} className="scroll-mt-4 space-y-3">
       {(mailboxes.length > 1 || search) && (
         <div className="flex flex-wrap items-center gap-2">
-          <div className="relative min-w-0 flex-1 basis-56">
+          <div className="group/search relative min-w-0 flex-1 basis-56">
             <Search
-              aria-hidden
-              className="pointer-events-none absolute left-3 top-1/2 size-4 -translate-y-1/2 text-muted-foreground"
+              aria-hidden="true"
+              className="pointer-events-none absolute left-3 top-1/2 size-4 -translate-y-1/2 text-icon-muted transition-colors group-hover/search:text-icon-hover group-focus-within/search:text-icon-hover"
             />
             <Input
               ref={input}
@@ -680,7 +685,7 @@ function OwnedMailboxList({
             type="button"
             size="sm"
             variant="outline"
-            className="min-w-0 max-w-full"
+            className={cn("min-w-0 max-w-full", profileActionIconClassName)}
             onClick={() => changeSearch("")}
           >
             <ActionLabel icon={Mail}>{uiText("定位当前邮箱")}</ActionLabel>
@@ -719,7 +724,7 @@ function OwnedMailboxList({
                     <Button
                       variant="outline"
                       size="sm"
-                      className="min-w-0 max-w-full"
+                      className={cn("min-w-0 max-w-full", profileActionIconClassName)}
                       onClick={() => {
                         list.current?.scrollIntoView({ block: "start" })
                         onSelect(m.id)
@@ -731,7 +736,7 @@ function OwnedMailboxList({
                   <Button
                     variant="outline"
                     size="sm"
-                    className="min-w-0 max-w-full"
+                    className={cn("min-w-0 max-w-full", profileActionIconClassName)}
                     onClick={() => onCopy(m.address)}
                   >
                     <ActionLabel icon={Copy}>{uiText("复制")}</ActionLabel>
@@ -862,6 +867,7 @@ function ApplyMailboxDialog({
             <Button
               type="button"
               variant="outline"
+              className={profileActionIconClassName}
               disabled={pending}
               onClick={() => setOpen(false)}
             >
@@ -1453,7 +1459,7 @@ function ExternalFolderVisibilityDialog({
                 type="button"
                 variant="outline"
                 size="sm"
-                className="min-w-0 max-w-full"
+                className={cn("min-w-0 max-w-full", profileActionIconClassName)}
                 disabled={saving || !changed}
                 onClick={() => setDraft(null)}
               >
@@ -1543,7 +1549,8 @@ function ExternalFolderVisibilityDialog({
                 )}
               >
                 <GripVertical
-                  className={cn("h-4 w-4 shrink-0 text-muted-foreground", canSort && "cursor-grab")}
+                  aria-hidden="true"
+                  className={cn("size-4 shrink-0 text-icon-muted", canSort && "cursor-grab")}
                 />
                 <span className="min-w-0 flex-1">
                   <span className="block truncate text-sm">{item.displayName || item.name}</span>
@@ -1597,7 +1604,13 @@ function ExternalFolderVisibilityDialog({
           })}
         </div>
         <DialogFooter className="[&>button]:min-w-0">
-          <Button type="button" variant="outline" disabled={saving} onClick={onClose}>
+          <Button
+            type="button"
+            variant="outline"
+            className={profileActionIconClassName}
+            disabled={saving}
+            onClick={onClose}
+          >
             <ActionLabel icon={X}>{uiText("取消")}</ActionLabel>
           </Button>
           <Button

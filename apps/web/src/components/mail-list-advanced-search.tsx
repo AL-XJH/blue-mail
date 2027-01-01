@@ -1,6 +1,7 @@
 import * as React from "react"
 import { RotateCcw, Search, SlidersHorizontal, TriangleAlert, X } from "lucide-react"
 import { ActionLabel } from "@/components/action-label"
+import { mailReaderActionClassName } from "@/lib/mail-reader-styles"
 import { Button } from "@/components/ui/button"
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog"
 import { Input } from "@/components/ui/input"
@@ -150,7 +151,7 @@ export function MailListAdvancedSearch({
             <Button
               type="button"
               variant="ghost"
-              className="mr-auto min-w-0 max-w-full px-2"
+              className={cn("mr-auto min-w-0 max-w-full px-2", mailReaderActionClassName)}
               onClick={() => setDraft(parseMailSearchDraft(""))}
             >
               <ActionLabel icon={RotateCcw}>{uiText("重置")}</ActionLabel>
@@ -158,7 +159,7 @@ export function MailListAdvancedSearch({
             <Button
               type="button"
               variant="outline"
-              className="min-w-0 max-w-full"
+              className={cn("min-w-0 max-w-full", mailReaderActionClassName)}
               onClick={onClose}
             >
               <ActionLabel icon={X}>{uiText("取消")}</ActionLabel>

@@ -11,7 +11,7 @@ import { DirectorySelect } from "@/components/ui/directory-select"
 import { uiMessage, uiText, useLanguage as useUiLanguage } from "@/lib/language"
 import * as React from "react"
 import { useIsMutating, useMutation, useQuery } from "@tanstack/react-query"
-import { Ellipsis, Plus } from "lucide-react"
+import { Ellipsis, Plus, Save } from "lucide-react"
 import type { Mailbox as MailboxType } from "@/lib/api-types"
 import { ActionLabel } from "@/components/action-label"
 import { Button } from "@/components/ui/button"
@@ -386,8 +386,17 @@ function EditMailboxDialog({
             </p>
           )}
           <DialogFooter>
-            <Button disabled={blocked || !transferImpact.isIdle}>
-              {mut.isPending ? uiText("保存中...") : uiText("保存")}
+            <Button
+              className="min-w-0 max-w-full"
+              aria-busy={mut.isPending}
+              disabled={blocked || !transferImpact.isIdle}
+            >
+              <ActionLabel
+                icon={Save}
+                pendingText={mut.isPending ? uiText("保存中...") : undefined}
+              >
+                {uiText("保存")}
+              </ActionLabel>
             </Button>
           </DialogFooter>
         </form>
@@ -581,7 +590,7 @@ function CreateMailboxDialog({ disabled }: { disabled: boolean }) {
             />
           </fieldset>
           <DialogFooter>
-            <Button className="min-w-0" disabled={blocked}>
+            <Button className="min-w-0 max-w-full" aria-busy={mut.isPending} disabled={blocked}>
               <ActionLabel
                 icon={Plus}
                 pendingText={mut.isPending ? uiText("创建中...") : undefined}

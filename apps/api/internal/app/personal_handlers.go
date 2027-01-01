@@ -2701,7 +2701,7 @@ func (a *App) applyRuleAction(ctx context.Context, mailboxID, messageID, ruleID 
 		read := true
 		return a.updateMessageMaildirFlagsFrom(ctx, messageID, &read, nil, location)
 	case "label":
-		return a.applyRuleLabel(ctx, mailboxID, messageID, action)
+		return a.applyRuleLabelFrom(ctx, mailboxID, messageID, action, location)
 	case "telegram":
 		if !allowExternalDelivery {
 			return nil
@@ -2718,6 +2718,24 @@ func (a *App) applyRuleAction(ctx context.Context, mailboxID, messageID, ruleID 
 }
 
 func (a *App) applyRuleLabel(ctx context.Context, mailboxID, messageID string, action MailRuleAction) error {
+	return a.applyRuleLabelFrom(ctx, mailboxID, messageID, action, nil)
+}
+
+func (a *App) applyRuleLabelFrom(ctx context.Context, mailboxID, messageID string, action MailRuleAction, location *maildirLocation) error {
+	if location != nil {
+		unlock, err := a.lockMaildirMessageContext(ctx, messageID)
+		if err != nil {
+			return err
+		}
+		defer unlock()
+		state, err := a.maildirMessageState(ctx, messageID)
+		if errors.Is(err, sql.ErrNoRows) || err == nil && !location.matches(state) {
+			return errMessageSourceChanged
+		}
+		if err != nil {
+			return err
+		}
+	}
 	// 外部邮箱导入件在本地标签视图里看不见（列表、线程、标签接口都排除它们），
 	// 给它打标签只会留下「外部视图行上有色点、点标签 0 封」的幽灵关联，
 	// 并让侧栏标签计数对不上。手工标签接口已经有同一道门，规则路径漏了。
@@ -2751,6 +2769,9 @@ func (a *App) applyRuleLabel(ctx context.Context, mailboxID, messageID string, a
 		if err != nil {
 			return err
 		}
+	}
+	if location != nil {
+		return a.addExistingRuleLabel(ctx, ruleMessageLocation{maildirLocation: *location, ID: messageID}, label.ID)
 	}
 	return a.addMessageLabel(ctx, messageID, label.ID)
 }
@@ -2822,6 +2843,10 @@ func ruleTargetFolder(value string) string {
 // the driving lookup and recheck ownership, label scope and external mappings
 // in the write itself. A deleted label must never be recreated by name.
 func (a *App) insertExistingRuleLabels(ctx context.Context, userID, mailboxID, labelID string, ids []string) error {
+	return a.insertExistingRuleLabelsWith(ctx, a.db, userID, mailboxID, labelID, ids)
+}
+
+func (a *App) insertExistingRuleLabelsWith(ctx context.Context, db dbExecutor, userID, mailboxID, labelID string, ids []string) error {
 	args := make([]any, 0, len(ids)+5)
 	args = append(args, labelID, a.now().UTC().Format(time.RFC3339Nano))
 	for _, id := range ids {
@@ -2834,7 +2859,7 @@ func (a *App) insertExistingRuleLabels(ctx context.Context, userID, mailboxID, l
  AND EXISTS (SELECT 1 FROM mail_labels l JOIN mailboxes mb ON mb.id=l.mailbox_id
  WHERE l.id=? AND l.mailbox_id=? AND mb.user_id=? AND mb.id=m.mailbox_id)
  AND `+a.localStatsMessageSQL(), `(message_id,label_id)`)
-	_, err := a.db.ExecContext(ctx, query, args...)
+	_, err := db.ExecContext(ctx, query, args...)
 	return err
 }
 
@@ -2898,7 +2923,7 @@ func (a *App) applyRuleToExistingMessages(ctx context.Context, userID, mailboxID
 	// labels resolve by name in each mailbox and can require label creation.
 	batchLabel := mailboxID != "" && len(existingActions) == 1 && existingActions[0].Type == "label" && existingActions[0].LabelID != ""
 	mirrorExclusions := make(map[string]map[string]bool)
-	var matches []string
+	var matches []ruleMessageLocation
 	for start := 0; start < len(ids); start += ruleApplyScanBatch {
 		end := min(start+ruleApplyScanBatch, len(ids))
 		batch, err := a.matchingRuleMessagesByIDs(ctx, ids[start:end], rule)
@@ -2924,7 +2949,7 @@ func (a *App) applyRuleToExistingMessages(ctx context.Context, userID, mailboxID
 				continue
 			}
 			if batchLabel {
-				matches = append(matches, msg.ID)
+				matches = append(matches, msg)
 			} else {
 				location := msg.maildirLocation
 				err := a.applyRuleActionsFrom(ctx, msg.MailboxID, msg.ID, rule.ID, existingActions, false, &location)
@@ -2937,18 +2962,23 @@ func (a *App) applyRuleToExistingMessages(ctx context.Context, userID, mailboxID
 			continue
 		}
 		labelID := existingActions[0].LabelID
-		err = a.insertExistingRuleLabels(ctx, userID, mailboxID, labelID, matches)
+		n, err := a.applyExistingRuleLabels(ctx, userID, mailboxID, labelID, matches)
 		if err == nil {
 			// As with individual actions, count successful matches, including
-			// duplicates and intentionally skipped external messages.
-			applied += int64(len(matches))
+			// duplicates and intentionally skipped external messages, but skip moves.
+			applied += n
 		} else if len(matches) == 1 {
-			record(matches[0], err)
+			record(matches[0].ID, err)
 		} else {
 			// The insert is idempotent. Isolate a failing row without losing the
 			// other matches or skipping the scope checks on retry.
-			for _, id := range matches {
-				record(id, a.insertExistingRuleLabels(ctx, userID, mailboxID, labelID, []string{id}))
+			for _, msg := range matches {
+				n, err := a.applyExistingRuleLabels(ctx, userID, mailboxID, labelID, []ruleMessageLocation{msg})
+				if err != nil {
+					record(msg.ID, err)
+				} else {
+					applied += n
+				}
 			}
 		}
 	}

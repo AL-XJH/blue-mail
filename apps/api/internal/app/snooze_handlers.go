@@ -105,7 +105,12 @@ func (a *App) handleSnooze(w http.ResponseWriter, r *http.Request) {
 
 func (a *App) handleUnsnooze(w http.ResponseWriter, r *http.Request) {
 	var expected string
-	if r.ContentLength != 0 {
+	hasBody, err := hasRequestBody(r)
+	if err != nil {
+		badRequest(w, errors.New("invalid unsnooze request"))
+		return
+	}
+	if hasBody {
 		var req *struct {
 			IfVersion mailActionField[string] `json:"ifVersion"`
 		}
@@ -248,6 +253,14 @@ func (a *App) handleListSnoozed(w http.ResponseWriter, r *http.Request) {
 		args = append(args, before)
 	}
 	now := a.now()
+	cursor, err := parseSnoozeListCursor(q.Get("cursor"))
+	if err != nil {
+		badRequest(w, err)
+		return
+	}
+	if cursor.ReferenceAt != "" {
+		now = parseTime(cursor.ReferenceAt)
+	}
 	if q.Has("wakeOn") {
 		start, end, err := snoozeWakePeriod(now, q.Get("wakeOn"))
 		if err != nil || start.Year() < 1 || end.Year() > 9999 {
@@ -265,14 +278,9 @@ func (a *App) handleListSnoozed(w http.ResponseWriter, r *http.Request) {
 	}
 	where += filters
 	args = append(args, params...)
-	if raw := q.Get("cursor"); raw != "" {
-		at, id, err := parseOpenAPIListCursor(raw)
-		if err != nil || id == "" || len(id) > 64 || strings.ContainsRune(id, 0) || at != queueTimestamp(parseTime(at)) {
-			badRequest(w, errors.New("invalid cursor"))
-			return
-		}
+	if cursor.ID != "" {
 		where += " AND (s.wake_at,s.message_id)>(?,?)"
-		args = append(args, at, id)
+		args = append(args, cursor.Sort, cursor.ID)
 	}
 	rows, err := a.db.QueryContext(r.Context(), `SELECT s.message_id,s.mailbox_id,s.folder_id,f.name,
 	 s.original_folder_id,s.original_folder,s.snoozed_at,s.wake_at,s.version,mb.address,
@@ -288,7 +296,7 @@ func (a *App) handleListSnoozed(w http.ResponseWriter, r *http.Request) {
 	for rows.Next() {
 		if len(items) == limit {
 			last := items[limit-1]
-			next = encodeOpenAPIListCursor(last.Until, last.MessageID)
+			next = encodeSnoozeListCursor(last.Until, last.MessageID, now)
 			break
 		}
 		var item snoozeListItem

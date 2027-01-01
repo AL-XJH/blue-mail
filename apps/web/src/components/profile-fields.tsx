@@ -8,6 +8,9 @@ import { Button } from "@/components/ui/button"
 import { Label } from "@/components/ui/label"
 import { DirectorySelect } from "@/components/ui/directory-select"
 
+export const profileActionIconClassName =
+  "[&>svg]:text-icon-muted [&>svg]:transition-colors hover:[&>svg]:text-icon-hover focus-visible:[&>svg]:text-icon-hover aria-pressed:[&>svg]:text-icon-selected"
+
 export type PendingConfirm = {
   title: UiText
   description?: UiText
@@ -89,7 +92,7 @@ export function ProfileRetryAlert({
         type="button"
         variant="outline"
         size="sm"
-        className="min-w-0 max-w-full"
+        className={cn("min-w-0 max-w-full", profileActionIconClassName)}
         aria-busy={busy}
         disabled={disabled}
         onClick={onRetry}
@@ -118,7 +121,7 @@ export function ProfileClearFiltersButton({
       type="button"
       variant="outline"
       size={size}
-      className="min-w-0 max-w-full"
+      className={cn("min-w-0 max-w-full", profileActionIconClassName)}
       disabled={disabled}
       onClick={onClick}
     >
@@ -138,8 +141,10 @@ export function ProfilePageControls({
   pages: number
   onPageChange: (page: number) => void
 }) {
-  const navigationButtonClassName =
-    "min-w-0 max-w-full @max-[14rem]:size-8 @max-[14rem]:p-0 @max-[14rem]:[&>span]:hidden"
+  const navigationButtonClassName = cn(
+    "min-w-0 max-w-full @max-[14rem]:size-8 @max-[14rem]:p-0 @max-[14rem]:[&>span]:hidden",
+    profileActionIconClassName
+  )
   return (
     <div className="flex min-w-0 max-w-full flex-wrap items-center justify-between gap-2 @min-[14rem]:flex-nowrap">
       <Button

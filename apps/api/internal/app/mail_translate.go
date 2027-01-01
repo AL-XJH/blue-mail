@@ -47,7 +47,7 @@ const (
 	translateGTXMaxItems      = 40               // gtx 逐条翻译同样要设上限，避免大量短节点串行外呼
 	translateTotalBudget      = 60 * time.Second // 一次翻译调用的总时限，避免逐条回退长期占用请求
 	translateCacheSize        = 2000             // 译文缓存条数
-	translateCacheBytes       = 32 << 20         // 原文键和译文的总字节数
+	translateCacheBytes       = 32 << 20         // 原文键、译文和源语言的总字节数
 )
 
 type translateMailMessageRequest struct {
@@ -66,11 +66,15 @@ type translateMailMessageResponse struct {
 }
 
 // 译文缓存：同一封邮件来回切原文/译文、或多人看同一封时不用重复打上游。
-var translateCache = translationCache{items: make(map[string]string)}
+var translateCache = translationCache{items: make(map[string]translationResult)}
+
+type translationResult struct {
+	text, source string
+}
 
 type translationCache struct {
 	sync.Mutex
-	items map[string]string
+	items map[string]translationResult
 	keys  [translateCacheSize]string // 按写入顺序循环使用，命中不改队列。
 	head  int
 	bytes int
@@ -79,7 +83,8 @@ type translationCache struct {
 // 缓存跨越容量时只移除最旧的条目，不能让同一次批量翻译刚写入的前半批全部失效。
 func (c *translationCache) evictOldest() {
 	key := c.keys[c.head]
-	c.bytes -= len(key) + len(c.items[key])
+	value := c.items[key]
+	c.bytes -= len(key) + len(value.text) + len(value.source)
 	delete(c.items, key)
 	c.keys[c.head] = ""
 	c.head = (c.head + 1) % len(c.keys)
@@ -90,19 +95,18 @@ func translateCacheKey(provider, target, text string) string {
 	return provider + "\x00" + target + "\x00" + text
 }
 
-func translateCacheGet(provider, target, text string) (string, bool) {
-	translateCache.Lock()
-	defer translateCache.Unlock()
-	value, ok := translateCache.items[translateCacheKey(provider, target, text)]
+func (c *translationCache) get(provider, target, text string) (translationResult, bool) {
+	c.Lock()
+	defer c.Unlock()
+	value, ok := c.items[translateCacheKey(provider, target, text)]
 	return value, ok
 }
 
-func translateCachePut(provider, target, text, translated string) {
-	if len(text)+len(translated)+len(provider)+len(target)+2 > translateCacheBytes {
+func (c *translationCache) put(provider, target, text string, value translationResult) {
+	if len(text)+len(value.text)+len(value.source)+len(provider)+len(target)+2 > translateCacheBytes {
 		return
 	}
 	key := translateCacheKey(provider, target, text)
-	c := &translateCache
 	c.Lock()
 	defer c.Unlock()
 	// 允许调用方在锁内清空 items，同时丢弃旧队列中的引用。
@@ -111,7 +115,7 @@ func translateCachePut(provider, target, text, translated string) {
 		c.head, c.bytes = 0, 0
 	}
 	if previous, ok := c.items[key]; ok {
-		c.bytes -= len(previous)
+		c.bytes -= len(previous.text) + len(previous.source)
 	} else {
 		if len(c.items) == len(c.keys) {
 			c.evictOldest()
@@ -119,8 +123,8 @@ func translateCachePut(provider, target, text, translated string) {
 		c.keys[(c.head+len(c.items))%len(c.keys)] = key
 		c.bytes += len(key)
 	}
-	c.items[key] = translated
-	c.bytes += len(translated)
+	c.items[key] = value
+	c.bytes += len(value.text) + len(value.source)
 	for c.bytes > translateCacheBytes {
 		c.evictOldest()
 	}
@@ -316,16 +320,26 @@ func (a *App) translateTexts(ctx context.Context, texts []string, target string)
 		first[trimmed] = i
 		pending = append(pending, i)
 	}
-	apply := func(i int, value string) {
-		out[i] = value
+	sources := make([]string, len(texts))
+	apply := func(i int, value translationResult) {
+		out[i], sources[i] = value.text, value.source
 		for _, j := range duplicates[i] {
-			out[j] = value
+			out[j], sources[j] = value.text, value.source
 		}
+	}
+	// 按原文顺序选择已识别的源语言，首次请求、部分命中和全部命中保持一致。
+	sourceLanguage := func() string {
+		for _, source := range sources {
+			if source != "" {
+				return source
+			}
+		}
+		return ""
 	}
 	loadCached := func() {
 		remaining := pending[:0]
 		for _, i := range pending {
-			if cached, ok := translateCacheGet(scope, target, strings.TrimSpace(texts[i])); ok {
+			if cached, ok := translateCache.get(scope, target, strings.TrimSpace(texts[i])); ok {
 				apply(i, cached)
 				continue
 			}
@@ -333,13 +347,13 @@ func (a *App) translateTexts(ctx context.Context, texts []string, target string)
 		}
 		pending = remaining
 	}
-	save := func(i int, value string) {
+	save := func(i int, value translationResult) {
 		apply(i, value)
-		translateCachePut(scope, target, strings.TrimSpace(texts[i]), value)
+		translateCache.put(scope, target, strings.TrimSpace(texts[i]), value)
 	}
 	loadCached()
 	if len(pending) == 0 {
-		return out, "", provider, nil
+		return out, sourceLanguage(), provider, nil
 	}
 
 	if provider == translateProviderAI {
@@ -351,11 +365,11 @@ func (a *App) translateTexts(ctx context.Context, texts []string, target string)
 					remaining = append(remaining, i)
 					continue
 				}
-				save(i, translated[n])
+				save(i, translationResult{text: translated[n]})
 			}
 			pending = remaining
 			if len(pending) == 0 {
-				return out, "ai", translateProviderAI, nil
+				return out, sourceLanguage(), translateProviderAI, nil
 			}
 		}
 		// 退回内置引擎时用 builtin 的缓存键，别把免费接口的译文写进 AI 的缓存位。
@@ -373,7 +387,7 @@ func (a *App) translateTexts(ctx context.Context, texts []string, target string)
 		// 同一封邮件每次打开都会再打一次免费接口。
 		loadCached()
 		if len(pending) == 0 {
-			return out, "", translateProviderBuiltin, nil
+			return out, sourceLanguage(), translateProviderBuiltin, nil
 		}
 	}
 
@@ -393,14 +407,14 @@ func (a *App) translateTexts(ctx context.Context, texts []string, target string)
 			text = rest
 		}
 	}
-	translated, source, err := translateBuiltinSegments(ctx, segments, target)
+	translated, err := translateBuiltinSegments(ctx, segments, target)
 	succeeded := len(first) - len(pending) // 包括已命中缓存的原文
 	for _, i := range pending {
 		seps := separators[i]
 		count := len(seps) + 1
 		value := joinTranslationSegments(translated[:count], seps)
 		translated = translated[count:]
-		if value != "" {
+		if value.text != "" {
 			save(i, value)
 			succeeded++
 		}
@@ -408,7 +422,7 @@ func (a *App) translateTexts(ctx context.Context, texts []string, target string)
 	if succeeded > 0 {
 		err = nil
 	}
-	return out, source, translateProviderBuiltin, err
+	return out, sourceLanguage(), translateProviderBuiltin, err
 }
 
 // 输入已去掉两端空白。优先在后半段的词界或句末切分，找不到时
@@ -437,31 +451,35 @@ func nextTranslationSegment(text string) (part, separator, rest string) {
 }
 
 // 缺一段就保留整个原始节点，避免半段译文被缓存或标注为完整译文。
-func joinTranslationSegments(parts, separators []string) string {
+func joinTranslationSegments(parts []translationResult, separators []string) translationResult {
 	if len(parts) == 1 {
 		return parts[0]
 	}
 	var b strings.Builder
+	var source string
 	for i, part := range parts {
-		if part == "" {
-			return ""
+		if part.text == "" {
+			return translationResult{}
 		}
 		if i > 0 {
 			b.WriteString(separators[i-1])
 		}
-		b.WriteString(part)
+		b.WriteString(part.text)
+		if source == "" {
+			source = part.source
+		}
 	}
-	return b.String()
+	return translationResult{text: b.String(), source: source}
 }
 
 // 返回与输入对齐的切片，未取得译文的位置为空。仅对失败批次及后续片段回退。
-func translateBuiltinSegments(ctx context.Context, segments []string, target string) ([]string, string, error) {
-	translated, source, err := googleDictTranslate(ctx, segments, target)
+func translateBuiltinSegments(ctx context.Context, segments []string, target string) ([]translationResult, error) {
+	translated, err := googleDictTranslate(ctx, segments, target)
 	if err == nil {
-		return translated, source, nil
+		return translated, nil
 	}
 	failures := []string{"dict: " + err.Error()}
-	out := make([]string, len(segments))
+	out := make([]translationResult, len(segments))
 	start := copy(out, translated)
 	for n, text := range segments[start:] {
 		if n >= translateGTXMaxItems {
@@ -479,10 +497,7 @@ func translateBuiltinSegments(ctx context.Context, segments []string, target str
 			}
 			break
 		}
-		if source == "" {
-			source = src
-		}
-		out[start+n] = value
+		out[start+n] = translationResult{text: value, source: src}
 	}
 	// MyMemory 仅支持短文本。限制逐条回退次数，避免大量节点耗尽请求预算。
 	attempted := 0
@@ -490,7 +505,7 @@ func translateBuiltinSegments(ctx context.Context, segments []string, target str
 		if attempted >= translateMyMemoryMaxItems {
 			break
 		}
-		if out[start+i] != "" || utf8.RuneCountInString(text) > translateMyMemoryMax {
+		if out[start+i].text != "" || utf8.RuneCountInString(text) > translateMyMemoryMax {
 			continue
 		}
 		attempted++
@@ -499,9 +514,9 @@ func translateBuiltinSegments(ctx context.Context, segments []string, target str
 			failures = append(failures, "mymemory: "+merr.Error())
 			continue
 		}
-		out[start+i] = value
+		out[start+i] = translationResult{text: value}
 	}
-	return out, source, errors.New(strings.Join(failures, "; "))
+	return out, errors.New(strings.Join(failures, "; "))
 }
 
 func gather(texts []string, indexes []int) []string {
@@ -513,18 +528,17 @@ func gather(texts []string, indexes []int) []string {
 }
 
 // googleDictTranslate 批量调用 dict-chrome-ex，发生错误时仅返回此前完整批次的有序译文。
-func googleDictTranslate(ctx context.Context, texts []string, target string) ([]string, string, error) {
+func googleDictTranslate(ctx context.Context, texts []string, target string) ([]translationResult, error) {
 	if len(texts) == 0 {
-		return nil, "", errors.New("empty input")
+		return nil, errors.New("empty input")
 	}
-	results := make([]string, 0, len(texts))
-	source := ""
+	results := make([]translationResult, 0, len(texts))
 	for start := 0; start < len(texts); {
 		end, runes := start, 0
 		for end < len(texts) {
 			n := utf8.RuneCountInString(texts[end])
 			if n > translateBatchRunes {
-				return results, source, errors.New("dict segment too long")
+				return results, errors.New("dict segment too long")
 			}
 			if end > start && (end-start >= translateBatchTexts || runes+n > translateBatchRunes) {
 				break
@@ -532,28 +546,25 @@ func googleDictTranslate(ctx context.Context, texts []string, target string) ([]
 			runes += n
 			end++
 		}
-		part, src, err := googleDictBatch(ctx, texts[start:end], target)
+		part, err := googleDictBatch(ctx, texts[start:end], target)
 		if err != nil {
-			return results, source, err
+			return results, err
 		}
 		if len(part) != end-start {
-			return results, source, fmt.Errorf("dict response item count %d, want %d", len(part), end-start)
+			return results, fmt.Errorf("dict response item count %d, want %d", len(part), end-start)
 		}
 		for index, value := range part {
-			if strings.TrimSpace(value) == "" {
-				return results, source, fmt.Errorf("empty dict response item %d", index)
+			if strings.TrimSpace(value.text) == "" {
+				return results, fmt.Errorf("empty dict response item %d", index)
 			}
-		}
-		if source == "" {
-			source = src
 		}
 		results = append(results, part...)
 		start = end
 	}
-	return results, source, nil
+	return results, nil
 }
 
-func googleDictBatch(ctx context.Context, texts []string, target string) ([]string, string, error) {
+func googleDictBatch(ctx context.Context, texts []string, target string) ([]translationResult, error) {
 	reqCtx, cancel := context.WithTimeout(ctx, 12*time.Second)
 	defer cancel()
 
@@ -568,7 +579,7 @@ func googleDictBatch(ctx context.Context, texts []string, target string) ([]stri
 	}.Encode()
 	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, endpoint, strings.NewReader(form.Encode()))
 	if err != nil {
-		return nil, "", err
+		return nil, err
 	}
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	req.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
@@ -576,58 +587,56 @@ func googleDictBatch(ctx context.Context, texts []string, target string) ([]stri
 
 	res, err := translateHTTPClient.Do(req)
 	if err != nil {
-		return nil, "", err
+		return nil, err
 	}
 	defer res.Body.Close()
 	if res.StatusCode != http.StatusOK {
 		_, _ = io.Copy(io.Discard, io.LimitReader(res.Body, 512))
-		return nil, "", fmt.Errorf("dict endpoint status %d", res.StatusCode)
+		return nil, fmt.Errorf("dict endpoint status %d", res.StatusCode)
 	}
 	var raw any
 	if err := json.NewDecoder(io.LimitReader(res.Body, 8*1024*1024)).Decode(&raw); err != nil {
-		return nil, "", err
+		return nil, err
 	}
 	return parseChromeDictResponse(raw)
 }
 
 // parseChromeDictResponse 解析 [["译文","源语言"], ...]；单条时也可能是 ["译文","源语言"]。
-func parseChromeDictResponse(raw any) ([]string, string, error) {
+func parseChromeDictResponse(raw any) ([]translationResult, error) {
 	items, ok := raw.([]any)
 	if !ok {
-		return nil, "", errors.New("unexpected response type")
+		return nil, errors.New("unexpected response type")
 	}
 	// 扁平形态：["译文","en"]
 	if len(items) == 2 {
 		if first, ok := items[0].(string); ok {
 			if lang, ok := items[1].(string); ok {
-				return []string{first}, lang, nil
+				return []translationResult{{text: first, source: lang}}, nil
 			}
 		}
 	}
-	out := make([]string, 0, len(items))
-	source := ""
+	out := make([]translationResult, 0, len(items))
 	for index, item := range items {
 		pair, ok := item.([]any)
 		if !ok || len(pair) == 0 {
 			// 跳过坏项会让后面的译文整体错位（第 n 条译文对到第 n+1 个节点），
 			// 宁可整批失败退回下一个引擎。
-			return nil, "", fmt.Errorf("malformed dict response item %d", index)
+			return nil, fmt.Errorf("malformed dict response item %d", index)
 		}
 		text, ok := pair[0].(string)
 		if !ok {
-			return nil, "", fmt.Errorf("malformed dict response item %d", index)
+			return nil, fmt.Errorf("malformed dict response item %d", index)
 		}
-		if len(pair) > 1 && source == "" {
-			if lang, ok := pair[1].(string); ok {
-				source = lang
-			}
+		value := translationResult{text: text}
+		if len(pair) > 1 {
+			value.source, _ = pair[1].(string)
 		}
-		out = append(out, text)
+		out = append(out, value)
 	}
 	if len(out) == 0 {
-		return nil, "", errors.New("empty dict response")
+		return nil, errors.New("empty dict response")
 	}
-	return out, source, nil
+	return out, nil
 }
 
 type gtxStatusError int

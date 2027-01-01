@@ -95,7 +95,11 @@ func (a *App) handleDeleteSearchHistoryItem(w http.ResponseWriter, r *http.Reque
 
 func (a *App) handleClearSearchHistory(w http.ResponseWriter, r *http.Request) {
 	// Never treat a misplaced ?id= or a filtered list URL as clear-all.
-	if r.URL.RawQuery != "" || r.ContentLength != 0 {
+	if r.URL.RawQuery != "" {
+		respondError(w, http.StatusBadRequest, "clear history takes no parameters")
+		return
+	}
+	if hasBody, err := hasRequestBody(r); err != nil || hasBody {
 		respondError(w, http.StatusBadRequest, "clear history takes no parameters")
 		return
 	}

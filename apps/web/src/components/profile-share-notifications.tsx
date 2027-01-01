@@ -4,7 +4,7 @@ import { Bell, ChevronLeft, ChevronRight, MailCheck } from "lucide-react"
 import { ActionLabel } from "@/components/action-label"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
-import { ProfileRetryAlert } from "@/components/profile-fields"
+import { ProfileRetryAlert, profileActionIconClassName } from "@/components/profile-fields"
 import { toast } from "@/hooks/use-toast"
 import { api } from "@/lib/api"
 import {
@@ -15,12 +15,14 @@ import {
 import { getInitialLanguage, uiText } from "@/lib/language"
 import { refreshAfterWrite } from "@/lib/query-cache"
 import { errorMessage } from "@/lib/ui-errors"
-import { formatDateTimeFull } from "@/lib/utils"
+import { cn, formatDateTimeFull } from "@/lib/utils"
 
 const pageSize = 5
 const mutationKey = ["notifications", "read"]
-const navigationButtonClassName =
-  "min-w-0 max-w-full @max-[14rem]/notifications:size-8 @max-[14rem]/notifications:p-0 @max-[14rem]/notifications:[&>span]:hidden"
+const navigationButtonClassName = cn(
+  "min-w-0 max-w-full @max-[14rem]/notifications:size-8 @max-[14rem]/notifications:p-0 @max-[14rem]/notifications:[&>span]:hidden",
+  profileActionIconClassName
+)
 
 export function ShareNotifications() {
   const { generation, expired } = useAuthSession()
@@ -92,7 +94,7 @@ function ShareNotificationList({ generation }: { generation: number }) {
       aria-busy={busy}
     >
       <div className="flex flex-wrap items-center gap-2 text-sm font-semibold">
-        <Bell className="h-4 w-4" />
+        <Bell aria-hidden="true" className="size-4 text-icon-muted" />
         {uiText("共享通知")}
         {notices.isSuccess && (
           <Badge role="status" variant="secondary">
@@ -104,7 +106,7 @@ function ShareNotificationList({ generation }: { generation: number }) {
             type="button"
             size="sm"
             variant="outline"
-            className="ml-auto max-w-full"
+            className={cn("ml-auto min-w-0 max-w-full", profileActionIconClassName)}
             disabled={busy}
             onClick={() => markRead(visible.map((item) => item.id))}
           >
@@ -137,7 +139,7 @@ function ShareNotificationList({ generation }: { generation: number }) {
             type="button"
             variant="ghost"
             disabled={busy}
-            className="h-auto w-full flex-wrap items-start justify-between gap-x-4 gap-y-1 whitespace-normal px-3 py-2 text-left font-normal"
+            className="h-auto w-full min-w-0 max-w-full flex-wrap items-start justify-between gap-x-4 gap-y-1 whitespace-normal px-3 py-2 text-left font-normal [&_svg]:text-icon-muted [&_svg]:transition-colors hover:[&_svg]:text-icon-hover focus-visible:[&_svg]:text-icon-hover"
             onClick={() => markRead([item.id])}
           >
             <span className="min-w-0 grow basis-52 wrap-anywhere">

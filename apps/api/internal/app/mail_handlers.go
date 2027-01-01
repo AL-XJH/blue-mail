@@ -4173,19 +4173,7 @@ func (a *App) processScheduledSendByID(ctx context.Context, id, cutoff string) {
 	}
 	mb, err := a.mailboxByID(ctx, claim.mailboxID)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
-		// 还未开始投递。即使查询因轮询超时而退出，也给本次领取留出收尾时间。
-		finishCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-		defer cancel()
-		const maxMailboxRetries = 3
-		a.log.Warn("scheduled mailbox lookup failed", "id", id, "retries", claim.mailboxRetries, "error", err)
-		if claim.mailboxRetries >= maxMailboxRetries {
-			a.markScheduledSendFailed(finishCtx, id, "发件邮箱读取失败，已达到重试上限", claim.claimedAt)
-			return
-		}
-		next := claim.mailboxRetries + 1
-		if err := a.postponeScheduledSend(finishCtx, id, claim.claimedAt, sendRetryDelay(next), "发件邮箱读取失败，已顺延重试", next); err != nil {
-			a.log.Warn("failed to postpone scheduled mailbox lookup", "id", id, "error", err)
-		}
+		a.retryScheduledSendLookup(ctx, id, claim, "发件邮箱", err)
 		return
 	}
 	if err != nil || mb.Status != "active" || mb.UserID != claim.userID {
@@ -4193,7 +4181,12 @@ func (a *App) processScheduledSendByID(ctx context.Context, id, cutoff string) {
 		return
 	}
 	// 域名停用后 Webmail 立即发送已被拒绝，到点的排期也不能外发。
-	if active, derr := a.domainActive(ctx, mb.DomainID); derr != nil || !active {
+	active, err := a.domainActive(ctx, mb.DomainID)
+	if err != nil {
+		a.retryScheduledSendLookup(ctx, id, claim, "发件域", err)
+		return
+	}
+	if !active {
 		a.markScheduledSendFailed(ctx, id, "domain disabled", claim.claimedAt)
 		return
 	}
@@ -4270,7 +4263,7 @@ func (a *App) processScheduledSendByID(ctx context.Context, id, cutoff string) {
 	if _, err := a.sendMailNow(ctx, user, mb, compose); err != nil {
 		// 当前窗口剩余额度不足或触发每分钟限流，顺延 60 秒重试。
 		if errors.Is(err, errSMTPRateLimited) {
-			// 已成功读取邮箱，重置连续读取失败次数。
+			// 已成功读取邮箱和域名，重置连续读取失败次数。
 			if uerr := a.postponeScheduledSend(ctx, id, claim.claimedAt, time.Minute, "发送限流，已顺延重试："+err.Error(), 0); uerr == nil {
 				return
 			}
@@ -4296,6 +4289,23 @@ func (a *App) processScheduledSendByID(ctx context.Context, id, cutoff string) {
 		if err := a.deleteMessageVersion(ctx, &draft, claim, nil); err != nil {
 			a.log.Warn("failed to remove draft after scheduled send", "draft_id", draftID, "error", err)
 		}
+	}
+}
+
+func (a *App) retryScheduledSendLookup(ctx context.Context, id string, claim *scheduledSendClaim, source string, lookupErr error) {
+	// 尚未开始投递；查询超时或取消后，仍为当前领取留出收尾时间。
+	finishCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	// 沿用原字段，邮箱和域名读取共用连续失败次数，避免交替失败无限顺延。
+	const maxLookupRetries = 3
+	a.log.Warn("scheduled sender lookup failed", "id", id, "source", source, "retries", claim.mailboxRetries, "error", lookupErr)
+	if claim.mailboxRetries >= maxLookupRetries {
+		a.markScheduledSendFailed(finishCtx, id, source+"读取失败，已达到重试上限", claim.claimedAt)
+		return
+	}
+	next := claim.mailboxRetries + 1
+	if err := a.postponeScheduledSend(finishCtx, id, claim.claimedAt, sendRetryDelay(next), source+"读取失败，已顺延重试", next); err != nil {
+		a.log.Warn("failed to postpone scheduled sender lookup", "id", id, "source", source, "error", err)
 	}
 }
 
@@ -5658,7 +5668,8 @@ func (a *App) nextLabelColor(ctx context.Context, mailboxID string) (string, err
 		if err := rows.Scan(&color); err != nil {
 			return "", err
 		}
-		used[color] = true
+		// 显式指定的颜色和历史颜色可能大小写不同，按同一写法比较。
+		used[strings.ToUpper(color)] = true
 		count++
 	}
 	if err := rows.Err(); err != nil {
@@ -5666,7 +5677,7 @@ func (a *App) nextLabelColor(ctx context.Context, mailboxID string) (string, err
 	}
 	for index := 0; index < 360; index++ {
 		color := labelColorForIndex(index)
-		if !used[color] {
+		if !used[strings.ToUpper(color)] {
 			return color, nil
 		}
 	}

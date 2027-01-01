@@ -1,10 +1,15 @@
 package storage
 
-import "net/http"
+import (
+	"errors"
+	"net/http"
+	"time"
+)
 
 // Drive uses 403 for temporary request quotas as well. Read its bounded JSON
 // envelope before falling back to the shared status classification.
 func driveResponseError(response *http.Response) error {
+	err := statusError(response.StatusCode)
 	if response.StatusCode == http.StatusForbidden {
 		var result struct {
 			Error struct {
@@ -13,15 +18,26 @@ func driveResponseError(response *http.Response) error {
 				} `json:"errors"`
 			} `json:"error"`
 		}
-		if err := driveJSON(response, &result); err == nil {
+		if readErr := driveJSON(response, &result); readErr != nil {
+			// A transient body read must remain eligible for upload retries.
+			var failure *uploadError
+			if errors.As(readErr, &failure) && failure.retry {
+				err = readErr
+			}
+		} else {
 			for _, detail := range result.Error.Errors {
 				if detail.Reason == "rateLimitExceeded" || detail.Reason == "userRateLimitExceeded" {
-					return &uploadError{code: "remote_temporary_error", retry: true}
+					err = &uploadError{code: "remote_temporary_error", retry: true}
+					break
 				}
 			}
 		}
 	} else {
 		response.Body.Close()
 	}
-	return statusError(response.StatusCode)
+	var failure *uploadError
+	if errors.As(err, &failure) && failure.retry {
+		failure.retryAfter = parseRetryAfter(response.Header.Get("Retry-After"), time.Now())
+	}
+	return err
 }

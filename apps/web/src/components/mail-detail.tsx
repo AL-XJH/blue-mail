@@ -48,6 +48,7 @@ import {
   MailReaderScrollArea,
   MailStateButton,
 } from "@/components/mail-list-parts"
+import { mailReaderActionClassName } from "@/lib/mail-reader-styles"
 import { SenderAvatar } from "@/components/sender-avatar"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
@@ -336,7 +337,7 @@ export function CompactMessageDetail({
             <DropdownMenu>
               <DropdownMenuTrigger asChild>
                 <Button variant="ghost" size="icon" aria-label={uiText("更多操作")}>
-                  <Ellipsis className="h-4 w-4" />
+                  <Ellipsis aria-hidden="true" />
                 </Button>
               </DropdownMenuTrigger>
               <DropdownMenuContent align="end">
@@ -417,7 +418,13 @@ export function CompactMessageDetail({
         </div>
         <div className="hidden min-h-10 flex-wrap items-center gap-1.5 sm:flex @4xl/reader:gap-2">
           <div className="contents [&>button]:min-w-0 [&>button]:max-w-full @max-4xl/reader:[&>button]:px-2 @max-xl/reader:[&>button]:gap-1 @max-xl/reader:[&>button]:px-1.5">
-            <Button data-reader-back variant="outline" size="sm" onClick={onBack}>
+            <Button
+              data-reader-back
+              variant="outline"
+              size="sm"
+              className={mailReaderActionClassName}
+              onClick={onBack}
+            >
               <ActionLabel icon={ArrowLeft}>{uiText("返回")}</ActionLabel>
             </Button>
             {hasHeaderActions && (
@@ -428,7 +435,12 @@ export function CompactMessageDetail({
             )}
             {selected?.folder === "Drafts" ? (
               canEditDrafts && (
-                <Button variant="outline" size="sm" onClick={() => onSelect(selected.id, selected)}>
+                <Button
+                  variant="outline"
+                  size="sm"
+                  className={mailReaderActionClassName}
+                  onClick={() => onSelect(selected.id, selected)}
+                >
                   <ActionLabel icon={PencilLine}>{uiText("编辑草稿")}</ActionLabel>
                 </Button>
               )
@@ -440,17 +452,32 @@ export function CompactMessageDetail({
                   </Button>
                 )}
                 {selected && canSend && (
-                  <Button variant="outline" size="sm" onClick={() => onReplyAll(selected)}>
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    className={mailReaderActionClassName}
+                    onClick={() => onReplyAll(selected)}
+                  >
                     <ActionLabel icon={ReplyAll}>{uiText("全部回复")}</ActionLabel>
                   </Button>
                 )}
                 {selected && canSend && (
-                  <Button variant="outline" size="sm" onClick={() => onForward(selected)}>
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    className={mailReaderActionClassName}
+                    onClick={() => onForward(selected)}
+                  >
                     <ActionLabel icon={Forward}>{uiText("转发")}</ActionLabel>
                   </Button>
                 )}
                 {onSendTimeline && selected?.sendQueueId && (
-                  <Button variant="outline" size="sm" onClick={() => onSendTimeline(selected)}>
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    className={mailReaderActionClassName}
+                    onClick={() => onSendTimeline(selected)}
+                  >
                     <ActionLabel icon={History}>{uiText("投递时间线")}</ActionLabel>
                   </Button>
                 )}
@@ -468,7 +495,12 @@ export function CompactMessageDetail({
             {selected?.folder !== "Drafts" && (
               <>
                 {selected && canOrganize && archiveAllowed && (
-                  <Button variant="outline" size="sm" onClick={() => onArchive(selected)}>
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    className={mailReaderActionClassName}
+                    onClick={() => onArchive(selected)}
+                  >
                     <ActionLabel icon={ArchiveIcon}>
                       {archived ? uiText("取消归档") : uiText("归档")}
                     </ActionLabel>
@@ -480,10 +512,13 @@ export function CompactMessageDetail({
                       <Button
                         variant="outline"
                         size="icon"
-                        className="size-8"
+                        className="group/menu size-8"
                         aria-label={uiText("更多操作")}
                       >
-                        <Ellipsis className="h-4 w-4" />
+                        <Ellipsis
+                          aria-hidden="true"
+                          className="text-icon-muted transition-colors group-hover/menu:text-icon-hover group-focus-visible/menu:text-icon-hover group-data-[state=open]/menu:text-icon-selected"
+                        />
                       </Button>
                     </DropdownMenuTrigger>
                     <DropdownMenuContent align="end">
@@ -500,7 +535,12 @@ export function CompactMessageDetail({
                   </DropdownMenu>
                 )}
                 {selected && canOrganize && (
-                  <Button variant="outline" size="sm" onClick={() => onToggleRead(selected)}>
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    className={mailReaderActionClassName}
+                    onClick={() => onToggleRead(selected)}
+                  >
                     <ActionLabel icon={ReadIcon}>
                       {selected.isRead ? uiText("标为未读") : uiText("标为已读")}
                     </ActionLabel>
@@ -551,12 +591,12 @@ export function CompactMessageDetail({
                     size="icon"
                     aria-label={selected.isStarred ? uiText("取消星标") : uiText("添加星标")}
                     aria-pressed={selected.isStarred}
-                    className="mail-star-hover [&_svg]:size-5"
+                    className="mail-star-hover size-8"
                     onClick={() => onStar(selected)}
                   >
                     <Star
                       aria-hidden="true"
-                      className={cn("h-5 w-5", selected.isStarred && "mail-star-active")}
+                      className={selected.isStarred ? "mail-star-active" : undefined}
                     />
                   </Button>
                 )}
@@ -637,7 +677,7 @@ function ThreadMessages({
             type="button"
             variant="ghost"
             size="sm"
-            className="min-w-0 max-w-full flex-auto justify-start px-2 text-muted-foreground"
+            className="group/expand min-w-0 max-w-full flex-auto justify-start px-2 text-muted-foreground"
             aria-controls={listId}
             aria-expanded={expanded}
             onClick={() => {
@@ -647,7 +687,10 @@ function ThreadMessages({
           >
             <ChevronDown
               aria-hidden="true"
-              className={cn("motion-safe:transition-transform", !expanded && "-rotate-90")}
+              className={cn(
+                "text-icon-muted transition-[color,rotate] group-hover/expand:text-icon-hover group-focus-visible/expand:text-icon-hover group-aria-expanded/expand:text-icon-selected",
+                !expanded && "-rotate-90"
+              )}
             />
             <span className="truncate">{uiText("同会话邮件 ({0})", [threadMessages.length])}</span>
           </Button>
@@ -656,7 +699,7 @@ function ThreadMessages({
               type="button"
               variant="outline"
               size="sm"
-              className="min-w-0 max-w-full"
+              className={cn("min-w-0 max-w-full", mailReaderActionClassName)}
               title={uiText("本会话下一封未读 · {0}", [next.subject || uiText("(无主题)")])}
               onClick={() => select.current(next.id, next)}
             >
@@ -699,9 +742,9 @@ function ThreadMessages({
           {expanded && remaining > 0 && (
             <Button
               type="button"
-              variant="link"
+              variant="outline"
               size="sm"
-              className="min-w-0 max-w-full"
+              className={cn("min-w-0 max-w-full", mailReaderActionClassName)}
               onClick={() => setLimit(limit + 10)}
             >
               <ActionLabel icon={ChevronDown}>
@@ -840,7 +883,7 @@ const MessageContent = React.memo(function MessageContent({
                 type="button"
                 variant="ghost"
                 size="sm"
-                className="min-w-0 max-w-full"
+                className={cn("min-w-0 max-w-full", mailReaderActionClassName)}
                 onClick={() => focusReaderSection(bodyTarget.current)}
               >
                 <ActionLabel icon={ArrowUp}>{uiText("返回正文")}</ActionLabel>
@@ -1021,7 +1064,7 @@ const MailTranslationView = React.memo(function MailTranslationView({
           type="button"
           variant="outline"
           size="sm"
-          className="min-w-0 max-w-full"
+          className={cn("min-w-0 max-w-full", mailReaderActionClassName)}
           onClick={() => {
             viewRevision.current += 1
             setShowTranslated((value) => !value)
@@ -1036,7 +1079,7 @@ const MailTranslationView = React.memo(function MailTranslationView({
         type="button"
         variant="outline"
         size="sm"
-        className="min-w-0 max-w-full"
+        className={cn("min-w-0 max-w-full", mailReaderActionClassName)}
         disabled={translationPending}
         onClick={() => translate("manual")}
       >
@@ -1265,7 +1308,12 @@ const MessageMetaPanel = React.memo(function MessageMetaPanel({
           {(message.bodyText || message.bodyHtml) && (
             <Dialog>
               <DialogTrigger asChild>
-                <Button type="button" variant="ghost" size="sm" className="min-w-0 max-w-full px-2">
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="sm"
+                  className={cn("min-w-0 max-w-full px-2", mailReaderActionClassName)}
+                >
                   <ActionLabel icon={Search}>{uiText("查找原文")}</ActionLabel>
                 </Button>
               </DialogTrigger>
@@ -1289,7 +1337,7 @@ const MessageMetaPanel = React.memo(function MessageMetaPanel({
               type="button"
               variant="ghost"
               size="sm"
-              className="min-w-0 max-w-full px-2"
+              className={cn("min-w-0 max-w-full px-2", mailReaderActionClassName)}
               aria-label={uiText("跳转到附件，共 {0} 个", [attachmentCount])}
               onClick={() => focusReaderSection(attachmentTarget.current)}
             >
@@ -1324,12 +1372,12 @@ const MessageMetaPanel = React.memo(function MessageMetaPanel({
                         type="button"
                         variant="destructive"
                         size="icon"
-                        className="label-badge-delete -mr-1 size-4 [&_svg]:size-3"
+                        className="label-badge-delete -mr-1 size-8"
                         onClick={() => onRemoveLabel(message, label.id)}
                         disabled={labelPending}
                         aria-label={uiText("移除标签 {0}", [label.name])}
                       >
-                        <X className="h-2.5 w-2.5" />
+                        <X aria-hidden="true" />
                       </Button>
                     )}
                   </Badge>
@@ -1345,7 +1393,7 @@ const MessageMetaPanel = React.memo(function MessageMetaPanel({
                       className="size-8"
                       aria-label={uiText("添加标签")}
                     >
-                      <Plus className="h-3 w-3" />
+                      <Plus aria-hidden="true" />
                     </Button>
                   </DropdownMenuTrigger>
                   <DropdownMenuContent align="start" className="w-48">
@@ -1465,12 +1513,15 @@ function AddressList({
           aria-controls={listId}
           aria-expanded={expanded}
           aria-label={uiText(expanded ? "收起{0}" : "展开全部{1}个{0}地址", [label, values.length])}
-          className="min-w-0 max-w-full px-2"
+          className="group/expand min-w-0 max-w-full px-2"
           onClick={() => setExpanded((value) => !value)}
         >
           <ChevronDown
             aria-hidden="true"
-            className={cn("motion-safe:transition-transform", expanded && "rotate-180")}
+            className={cn(
+              "text-icon-muted transition-[color,rotate] group-hover/expand:text-icon-hover group-focus-visible/expand:text-icon-hover group-aria-expanded/expand:text-icon-selected",
+              expanded && "rotate-180"
+            )}
           />
           <span className="truncate">
             {expanded ? uiText("收起") : uiText("等 {0} 人", [values.length])}
@@ -1584,9 +1635,9 @@ function BodySearch({
         {hasPlain && bodyHtml && (
           <Button
             type="button"
-            variant="link"
+            variant="outline"
             size="sm"
-            className="min-w-0 max-w-full px-1"
+            className={cn("min-w-0 max-w-full", mailReaderActionClassName)}
             onClick={() => {
               setIndex(0)
               setShowHtmlText(!showHtmlText)
@@ -1601,7 +1652,7 @@ function BodySearch({
           type="button"
           variant="outline"
           size="sm"
-          className="ml-auto min-w-0 max-w-full"
+          className={cn("ml-auto min-w-0 max-w-full", mailReaderActionClassName)}
           disabled={!text}
           onClick={async () => {
             const copied = await copyToClipboard(text)

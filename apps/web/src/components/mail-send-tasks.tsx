@@ -25,6 +25,7 @@ import {
   MessageSkeleton,
   ReaderEmptyState,
 } from "@/components/mail-list-parts"
+import { mailReaderActionClassName } from "@/lib/mail-reader-styles"
 import { MessageRows, type MessageRowData } from "@/components/mail-message-row"
 import { ActionLabel } from "@/components/action-label"
 import { Badge } from "@/components/ui/badge"
@@ -257,7 +258,7 @@ export function ScheduledSendView(props: {
                 <Button
                   variant="outline"
                   size="sm"
-                  className="min-w-0 max-w-full"
+                  className={cn("min-w-0 max-w-full", mailReaderActionClassName)}
                   onClick={onClose}
                 >
                   <ActionLabel icon={X}>{uiText("关闭")}</ActionLabel>
@@ -606,7 +607,7 @@ export function SendQueueView({
                 <Button
                   variant="outline"
                   size="sm"
-                  className="min-w-0 max-w-full"
+                  className={cn("min-w-0 max-w-full", mailReaderActionClassName)}
                   disabled={loading}
                   onClick={() => onAudit(item)}
                 >
@@ -616,7 +617,7 @@ export function SendQueueView({
                   <Button
                     variant="outline"
                     size="sm"
-                    className="min-w-0 max-w-full"
+                    className={cn("min-w-0 max-w-full", mailReaderActionClassName)}
                     aria-busy={pendingIds.has(item.id)}
                     disabled={clearing || pendingIds.has(item.id)}
                     onClick={() => onRetry(item)}
@@ -870,6 +871,7 @@ export function SendQueueView({
             <Button
               type="button"
               variant="outline"
+              className={mailReaderActionClassName}
               onClick={() => {
                 onClearFilters()
                 setFilterDialogOpen(false)
@@ -1042,12 +1044,15 @@ function MailboxStyleListView<T extends DeliveryTask>({
           <Button
             disabled={batchPending}
             type="button"
-            variant="ghost"
+            variant="outline"
             size="sm"
-            className="min-w-0 max-w-full gap-1 px-2"
+            className="group/menu min-w-0 max-w-full"
           >
             <span className="truncate">{uiText("批量操作")}</span>
-            <ChevronDown />
+            <ChevronDown
+              aria-hidden="true"
+              className="text-icon-muted transition-[color,rotate] group-hover/menu:text-icon-hover group-focus-visible/menu:text-icon-hover group-data-[state=open]/menu:text-icon-selected group-data-[state=open]/menu:rotate-180"
+            />
           </Button>
         </DropdownMenuTrigger>
         <DropdownMenuContent align="end">
@@ -1093,11 +1098,17 @@ function MailboxStyleListView<T extends DeliveryTask>({
           aria-label={uiText(filterLabel)}
           title={uiText(filterLabel)}
           className={cn(
-            "min-w-0 max-w-full shrink-0 gap-1.5 px-2.5 text-xs @min-[11rem]/search:max-w-1/2 @max-[18rem]/tools:aspect-square @max-[18rem]/tools:p-0",
+            "group/menu min-w-0 max-w-full shrink-0 gap-1.5 px-2.5 text-xs @min-[11rem]/search:max-w-1/2 @max-[18rem]/tools:aspect-square @max-[18rem]/tools:p-0",
             filterActive && "forced-colors:border-[ButtonText] forced-colors:underline"
           )}
         >
-          <SlidersHorizontal aria-hidden="true" />
+          <SlidersHorizontal
+            aria-hidden="true"
+            className={cn(
+              "transition-colors group-hover/menu:text-icon-hover group-focus-visible/menu:text-icon-hover group-data-[state=open]/menu:text-icon-selected",
+              filterActive ? "text-icon-selected" : "text-icon-muted"
+            )}
+          />
           <span className="hidden truncate @[18rem]/tools:block">{uiText(filterLabel)}</span>
         </Button>
       </DropdownMenuTrigger>
@@ -1425,7 +1436,12 @@ export function SendQueueAuditDialog({
           )}
         </div>
         <DialogFooter className="[&>button]:min-w-0">
-          <Button type="button" variant="outline" onClick={() => onOpenChange(false)}>
+          <Button
+            type="button"
+            variant="outline"
+            className={mailReaderActionClassName}
+            onClick={() => onOpenChange(false)}
+          >
             <ActionLabel icon={X}>{uiText("关闭")}</ActionLabel>
           </Button>
         </DialogFooter>

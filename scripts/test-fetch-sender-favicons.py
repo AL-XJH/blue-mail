@@ -1,5 +1,6 @@
-"""Exercise favicon output preparation with local files and simulated fetches."""
-from contextlib import redirect_stderr, redirect_stdout
+"""Exercise favicon publication with local files and simulated fetches."""
+from contextlib import contextmanager, redirect_stderr, redirect_stdout
+import errno
 import importlib.util
 import io
 import json
@@ -7,7 +8,7 @@ from pathlib import Path
 import sys
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 
 SCRIPT = Path(__file__).resolve().with_name("fetch-sender-favicons.py")
@@ -38,6 +39,7 @@ class FaviconOutputTest(unittest.TestCase):
         self.stdout = io.StringIO()
         self.stderr = io.StringIO()
         self.on_fetch = None
+        self.fetched_icon = ("svg", SVG)
 
     def asset_contents(self):
         return {path.name: path.read_bytes() for path in self.assets.iterdir()}
@@ -46,7 +48,7 @@ class FaviconOutputTest(unittest.TestCase):
         def fetch(domain, min_px, vector):
             if self.on_fetch:
                 self.on_fetch()
-            return domain, ("svg", SVG)
+            return domain, self.fetched_icon
 
         args = [
             str(SCRIPT), "--domains", str(self.domains),
@@ -131,6 +133,153 @@ class FaviconOutputTest(unittest.TestCase):
         self.assertEqual(json.loads(self.output.read_text()),
                          {"example.test": "fav-example-test"})
         self.assertEqual(self.asset_contents(), {"fav-example-test.svg": SVG})
+
+    def test_unwritable_manifest_directory_aborts_before_fetch(self):
+        previous = '{"previous.test": "previous-icon"}'
+        self.output.write_text(previous, encoding="utf-8")
+        with patch.object(fetcher.tempfile, "TemporaryFile",
+                          side_effect=OSError(errno.ENOSPC, "injected staging failure")):
+            self.assert_aborted_before_fetch(self.invoke())
+        self.assertEqual(self.output.read_text(), previous)
+
+    def test_failed_manifest_io_preserves_previous_or_missing_map(self):
+        previous = '{"previous.test": "previous-icon"}'
+        for existing in [False, True]:
+            for phase in ["open", "write", "close"]:
+                with self.subTest(existing=existing, phase=phase):
+                    self.output.unlink(missing_ok=True)
+                    if existing:
+                        self.output.write_text(previous, encoding="utf-8")
+                    before = set(self.root.iterdir())
+                    with self.fail_file_io(self.root, phase):
+                        error = self.invoke()
+                    self.assertIsInstance(error, OSError)
+                    self.assertEqual(error.errno, errno.ENOSPC)
+                    self.assertEqual(self.fetch.call_count, 1)
+                    self.assertEqual(set(self.root.iterdir()), before)
+                    if existing:
+                        self.assertEqual(self.output.read_text(), previous)
+                    else:
+                        self.assertFalse(self.output.exists())
+
+    def test_failed_manifest_replacement_preserves_previous_or_missing_map(self):
+        previous = '{"previous.test": "previous-icon"}'
+        original_replace = Path.replace
+
+        def replace(path, target):
+            if target == self.output:
+                self.assertEqual(path.parent, self.output.parent)
+                self.assertEqual(json.loads(path.read_text()),
+                                 {"example.test": "fav-example-test"})
+                raise OSError(errno.EIO, "injected manifest rename failure")
+            return original_replace(path, target)
+
+        for existing in [False, True]:
+            with self.subTest(existing=existing):
+                self.output.unlink(missing_ok=True)
+                if existing:
+                    self.output.write_text(previous, encoding="utf-8")
+                before = set(self.root.iterdir())
+                with patch.object(Path, "replace", replace):
+                    error = self.invoke()
+                self.assertIsInstance(error, OSError)
+                self.assertEqual(error.errno, errno.EIO)
+                self.assertEqual(set(self.root.iterdir()), before)
+                if existing:
+                    self.assertEqual(self.output.read_text(), previous)
+                else:
+                    self.assertFalse(self.output.exists())
+
+    def test_refresh_keeps_open_readers_on_previous_manifest(self):
+        previous = '{"previous.test": "previous-icon"}'
+        self.output.write_text(previous, encoding="utf-8")
+        self.output.chmod(0o640)
+        with self.output.open(encoding="utf-8") as reader:
+            error = self.invoke()
+            self.assertIsNone(error, repr(error))
+            self.assertEqual(reader.read(), previous)
+        self.assertEqual(json.loads(self.output.read_text()),
+                         {"example.test": "fav-example-test"})
+        self.assertEqual(self.output.stat().st_mode & 0o777, 0o640)
+
+    @contextmanager
+    def fail_file_io(self, directory, phase):
+        original_open = Path.open
+
+        @contextmanager
+        def open_file(path, mode="r", *args, **kwargs):
+            fail = path.parent == directory and any(flag in mode for flag in "wx")
+            if fail and phase == "open":
+                raise OSError(errno.ENOSPC, "injected file open failure")
+            with original_open(path, mode, *args, **kwargs) as stream:
+                if not fail:
+                    yield stream
+                    return
+                writer = Mock(wraps=stream)
+
+                def partial_write(payload):
+                    stream.write(payload[:3])
+                    stream.flush()
+                    raise OSError(errno.ENOSPC, "injected partial file write")
+
+                if phase == "write":
+                    writer.write.side_effect = partial_write
+                yield writer
+            if phase == "close":
+                raise OSError(errno.ENOSPC, "injected file close failure")
+
+        with patch.object(Path, "open", open_file):
+            yield
+
+    def test_failed_asset_io_preserves_existing_files(self):
+        previous_map = '{"example.test": "fav-example-test"}'
+        self.output.write_text(previous_map, encoding="utf-8")
+        for kind, payload in [("png", b"updated PNG bytes"), ("svg", SVG)]:
+            for phase in ["write", "close"]:
+                with self.subTest(kind=kind, phase=phase):
+                    (self.assets / f"fav-example-test.{kind}").write_bytes(b"previous icon")
+                    before = self.asset_contents()
+                    self.fetched_icon = (kind, payload)
+                    with self.fail_file_io(self.assets, phase):
+                        error = self.invoke()
+                    self.assertIsInstance(error, OSError)
+                    self.assertEqual(error.errno, errno.ENOSPC)
+                    self.assertEqual(self.asset_contents(), before)
+                    self.assertEqual(self.output.read_text(), previous_map)
+
+    def test_failed_new_asset_write_leaves_no_partial_file(self):
+        self.domains.write_text(json.dumps(["new.test"]), encoding="utf-8")
+        with self.fail_file_io(self.assets, "write"):
+            error = self.invoke()
+        self.assertIsInstance(error, OSError)
+        self.assertEqual(error.errno, errno.ENOSPC)
+        self.assertEqual(self.asset_contents(), self.before_assets)
+        self.assertFalse(self.output.exists())
+
+    def test_failed_asset_replacement_preserves_existing_files(self):
+        previous_map = '{"example.test": "fav-example-test"}'
+        self.output.write_text(previous_map, encoding="utf-8")
+        self.fetched_icon = ("png", b"updated PNG bytes")
+        with patch.object(Path, "replace", side_effect=OSError(errno.EIO, "injected asset rename failure")):
+            error = self.invoke()
+        self.assertIsInstance(error, OSError)
+        self.assertEqual(error.errno, errno.EIO)
+        self.assertEqual(self.asset_contents(), self.before_assets)
+        self.assertEqual(self.output.read_text(), previous_map)
+
+    def test_refresh_keeps_open_readers_on_previous_icon(self):
+        for kind, payload in [("png", b"updated PNG bytes"), ("svg", SVG)]:
+            with self.subTest(kind=kind):
+                target = self.assets / f"fav-example-test.{kind}"
+                target.write_bytes(b"previous icon")
+                self.fetched_icon = (kind, payload)
+                with target.open("rb") as reader:
+                    error = self.invoke()
+                    self.assertIsNone(error, repr(error))
+                    self.assertEqual(reader.read(), b"previous icon")
+                self.assertEqual(self.asset_contents(), {target.name: payload})
+                self.assertEqual(json.loads(self.output.read_text()),
+                                 {"example.test": "fav-example-test"})
 
 
 if __name__ == "__main__":

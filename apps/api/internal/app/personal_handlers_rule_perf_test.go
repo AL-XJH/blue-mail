@@ -144,7 +144,8 @@ func TestExistingLabelRuleBatches(t *testing.T) {
 	for range 2 {
 		*counts = adminSQLCounts{}
 		n, failed, err := a.applyRuleToExistingMessages(ctx, userID, box, rule)
-		if err != nil || failed != 0 || n != ruleApplyScanBatch+1 || counts.reads != 3 || counts.writes != 2 {
+		// ID selection, two detail batches, and one locked location read per write.
+		if err != nil || failed != 0 || n != ruleApplyScanBatch+1 || counts.reads != 5 || counts.writes != 2 {
 			t.Fatal(n, failed, err, *counts)
 		}
 		var links int64

@@ -71,6 +71,7 @@ import {
   type InsertDialogState,
   type InsertDialogValue,
   activeToolClass,
+  toolbarIconClass,
   toolbarTextClass,
   ComposerDialogHeading,
   ComposerSkeleton,
@@ -562,7 +563,7 @@ export const MailBodyComposer = React.memo(function MailBodyComposer({
           type="button"
           variant="outline"
           size="sm"
-          className="min-w-0 max-w-full"
+          className={cn("min-w-0 max-w-full", toolbarIconClass)}
           onClick={() => setFrameFailed(false)}
         >
           <ActionLabel icon={RotateCcw}>{uiText("重试")}</ActionLabel>
@@ -593,14 +594,17 @@ export const MailBodyComposer = React.memo(function MailBodyComposer({
               type="button"
               variant="ghost"
               size="sm"
-              className="shrink-0 gap-1 px-1.5 text-brand-strong hover:bg-brand-soft hover:text-brand-strong data-[state=open]:bg-brand-soft @xl/composer:px-2"
+              className={cn(
+                "group/tool shrink-0 gap-1 px-1.5 data-[state=open]:bg-secondary data-[state=open]:text-secondary-foreground @xl/composer:px-2",
+                toolbarIconClass
+              )}
               onMouseDown={(event) => event.preventDefault()}
               title={uiText("插入")}
               aria-label={uiText("插入")}
             >
-              <Plus />
+              <Plus aria-hidden="true" />
               <span className="hidden @xl/composer:inline">{uiText("插入")}</span>
-              <ChevronDown />
+              <ChevronDown aria-hidden="true" className="group-data-[state=open]/tool:rotate-180" />
             </Button>
           </DropdownMenuTrigger>
           <DropdownMenuContent align="start">
@@ -656,6 +660,7 @@ export const MailBodyComposer = React.memo(function MailBodyComposer({
               size="sm"
               className={cn(
                 toolbarTextClass,
+                toolbarIconClass,
                 emojiOpen
                   ? activeToolClass
                   : "text-icon-muted hover:text-icon-hover focus-visible:text-icon-hover"
@@ -664,7 +669,7 @@ export const MailBodyComposer = React.memo(function MailBodyComposer({
               title={uiText("表情")}
               aria-label={uiText("表情")}
             >
-              <Smile />
+              <Smile aria-hidden="true" />
               <span className="hidden truncate @xl/composer:inline">{uiText("表情")}</span>
             </Button>
           </DropdownMenuTrigger>
@@ -1009,9 +1014,9 @@ const ComposeAttachments = React.memo(function ComposeAttachments({
           <Button
             ref={undoFileRef}
             type="button"
-            variant="link"
+            variant="outline"
             size="sm"
-            className="ml-auto min-w-0 max-w-full px-1"
+            className={cn("ml-auto min-w-0 max-w-full", toolbarIconClass)}
             onClick={() => {
               restoreFocus.current = true
               onUndoFileRemoval()

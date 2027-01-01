@@ -41,7 +41,7 @@ import { toast } from "@/hooks/use-toast"
 import { hasPermission } from "@/lib/permissions"
 import { authSessionGeneration } from "@/lib/auth-session"
 import { domainWriteKey, domainWriteOptions } from "@/lib/admin-domain-write"
-import { Empty, ListSkeleton } from "@/components/admin-fields"
+import { adminActionIconClassName, Empty, ListSkeleton } from "@/components/admin-fields"
 import { PaginationBar } from "@/components/ui/pagination-bar"
 import { Field } from "@/components/admin-form-fields"
 import { useAddressList, type AddressListRequest } from "@/hooks/use-admin-address-list"
@@ -128,6 +128,7 @@ export function DomainsSection({
                   <Button
                     variant="outline"
                     size="sm"
+                    className={adminActionIconClassName}
                     disabled={writing}
                     onClick={() => {
                       if (domain.status !== "active") {
@@ -209,7 +210,11 @@ function DomainDNSDialog({ domain }: { domain: Domain }) {
   return (
     <Dialog>
       <DialogTrigger asChild>
-        <Button variant="outline" size="sm" className="min-w-0 max-w-full">
+        <Button
+          variant="outline"
+          size="sm"
+          className={cn("min-w-0 max-w-full", adminActionIconClassName)}
+        >
           <ActionLabel icon={ClipboardList}>DNS</ActionLabel>
         </Button>
       </DialogTrigger>
@@ -383,7 +388,7 @@ function DNSPanel({ domain, embedded = false }: { domain?: Domain; embedded?: bo
     <Button
       variant="outline"
       size="sm"
-      className="min-w-0 max-w-full"
+      className={cn("min-w-0 max-w-full", adminActionIconClassName)}
       onClick={() => check.mutate()}
       disabled={check.isPending}
       aria-busy={check.isPending}
@@ -451,7 +456,7 @@ function DNSRecordRow({ record }: { record: DNSRecord }) {
         <Button
           size="sm"
           variant="outline"
-          className="ml-auto max-w-full"
+          className={cn("ml-auto max-w-full", adminActionIconClassName)}
           onClick={() => {
             void copyToClipboard(text).then((ok) =>
               toast({ title: uiText(ok ? "已复制" : "复制失败，请手动选择") })

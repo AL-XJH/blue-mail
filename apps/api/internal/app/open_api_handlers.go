@@ -648,10 +648,11 @@ func (a *App) handleOpenAPIMailboxMessages(w http.ResponseWriter, r *http.Reques
 		if a.canUseMessageFTS(q) {
 			// 同 webmail：FTS 结果与附件名 UNION 成一个 IN 子查询，避免 OR 让
 			// SQLite 放弃 FTS 索引驱动。
-			where += " AND m.id IN (SELECT id FROM messages WHERE rowid IN (SELECT rowid FROM messages_fts WHERE messages_fts MATCH ?) UNION SELECT sa.message_id FROM attachments sa WHERE LOWER(sa.filename) LIKE LOWER(?) ESCAPE '!')"
-			args = append(args, messageFTSLiteralQuery(q, openAPISearchColumns), like)
+			filter, filterArgs := apiMessageSearchFTSFilter(q, like)
+			where += " AND m.id IN (" + filter + ")"
+			args = append(args, filterArgs...)
 		} else {
-			filter, filterArgs, err := apiMessageSearchLikeFilter(q, like)
+			filter, filterArgs, err := a.apiMessageSearchLikeFilter(q, like)
 			if err != nil {
 				badRequest(w, err)
 				return

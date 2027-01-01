@@ -3,6 +3,8 @@ import { useDebouncedValue } from "@/lib/use-debounced-value"
 import * as React from "react"
 import { RotateCcw, Search } from "lucide-react"
 import type { Domain } from "@/lib/api"
+import { cn } from "@/lib/utils"
+import { adminActionIconClassName } from "@/components/admin-fields"
 import { RefreshIcon } from "@/components/refresh-icon"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
@@ -35,8 +37,11 @@ export function AddressListFilters({
   return (
     <div className="@container space-y-2">
       <div className="flex flex-wrap items-center gap-2">
-        <div className="relative w-full min-w-0 @min-[36rem]:max-w-md @min-[36rem]:flex-1">
-          <Search className="pointer-events-none absolute top-1/2 left-3 size-4 -translate-y-1/2 text-muted-foreground" />
+        <div className="group/search relative w-full min-w-0 @min-[36rem]:max-w-md @min-[36rem]:flex-1">
+          <Search
+            aria-hidden="true"
+            className="pointer-events-none absolute left-3 top-1/2 size-4 -translate-y-1/2 text-icon-muted transition-colors group-hover/search:text-icon-hover group-focus-within/search:text-icon-hover"
+          />
           <Input
             type="search"
             value={query}
@@ -66,7 +71,7 @@ export function AddressListFilters({
         )}
         <Button
           type="button"
-          className="ml-auto min-w-0 max-w-full px-2 @sm:px-3"
+          className={cn("ml-auto min-w-0 max-w-full px-2 @sm:px-3", adminActionIconClassName)}
           variant="outline"
           disabled={request.isFetching}
           onClick={() => request.refetch()}

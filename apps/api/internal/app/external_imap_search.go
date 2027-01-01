@@ -23,7 +23,7 @@ func externalIMAPTextSearch(query string) *imap.SearchCriteria {
 				} else {
 					criteria.And(&part)
 				}
-			} else if text := strings.ReplaceAll(token, `"`, ""); text != "" {
+			} else if text := unquoteMessageSearchField(token); text != "" {
 				criteria.Text = append(criteria.Text, text)
 			}
 		}

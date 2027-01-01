@@ -25,7 +25,11 @@ import {
 import { uiText, useLanguage as useUiLanguage } from "@/lib/language"
 import type { MailMessage } from "@/lib/api-types"
 import { clampPageIndex, type MailPageSize } from "@/lib/mail-pagination"
+import { mailReaderActionClassName } from "@/lib/mail-reader-styles"
 import { cn } from "@/lib/utils"
+
+const menuChevronClassName =
+  "text-icon-muted transition-[color,rotate] group-hover/menu:text-icon-hover group-focus-visible/menu:text-icon-hover group-data-[state=open]/menu:text-icon-selected group-data-[state=open]/menu:rotate-180"
 
 // 只重置滚动位置。用关键词作 React key 会把仍在显示的占位结果整页重新挂载。
 export function MailListScrollArea({
@@ -84,7 +88,7 @@ export function MessageSkeleton({ compact = false }: { compact?: boolean }) {
             <div className="w-4 shrink-0" />
           )}
           <div className={cn("min-w-0 flex flex-1 flex-col gap-1", compact && "@xl/mail:contents")}>
-            <div className={cn("flex h-5 items-center justify-between gap-2", compact && "h-7")}>
+            <div className={cn("flex h-6 items-center justify-between gap-2", compact && "h-8")}>
               <Skeleton className={cn("h-3 w-2/5 max-w-40", compact && "@xl/mail:w-3/4")} />
               <Skeleton className={cn("h-2.5 w-1/5 max-w-16", compact && "@xl/mail:hidden")} />
             </div>
@@ -100,7 +104,7 @@ export function MessageSkeleton({ compact = false }: { compact?: boolean }) {
           {compact && (
             <div className="hidden items-center gap-5 @xl/mail:flex">
               <Skeleton className="h-2.5 w-16" />
-              <Skeleton className="size-4" />
+              <Skeleton className="size-8" />
             </div>
           )}
         </div>
@@ -188,11 +192,17 @@ export function MailReaderNavigation({
   const button = {
     type: "button",
     variant: mobile ? "ghost" : "outline",
+    className: "group/navigation",
   } as const
+  const iconClassName =
+    "text-icon-muted transition-colors group-hover/navigation:text-icon-hover group-focus-visible/navigation:text-icon-hover"
   const arrow = {
     ...button,
     size: showLabels ? "sm" : "icon",
-    className: showLabels ? "min-w-0 max-w-full" : layout === "desktop" ? "size-8" : undefined,
+    className: cn(
+      button.className,
+      showLabels ? "min-w-0 max-w-full" : layout === "desktop" ? "size-8" : undefined
+    ),
   } as const
   return (
     <div
@@ -209,7 +219,7 @@ export function MailReaderNavigation({
         aria-label={uiText("上一封")}
         onClick={() => previousMessage && onSelect(previousMessage.id, previousMessage)}
       >
-        <ChevronLeft />
+        <ChevronLeft aria-hidden="true" className={iconClassName} />
         {showLabels && <span className="truncate">{uiText("上一封")}</span>}
       </Button>
       <Button
@@ -219,21 +229,22 @@ export function MailReaderNavigation({
         aria-label={uiText("下一封")}
         onClick={() => nextMessage && onSelect(nextMessage.id, nextMessage)}
       >
-        <ChevronRight />
+        <ChevronRight aria-hidden="true" className={iconClassName} />
         {showLabels && <span className="truncate">{uiText("下一封")}</span>}
       </Button>
       {nextUnread && (
         <Button
           {...button}
           size={mobile ? "icon" : "sm"}
-          className={
-            mobile ? undefined : "min-w-0 max-w-full @max-xl/reader:size-8 @max-xl/reader:p-0"
-          }
+          className={cn(
+            button.className,
+            !mobile && "min-w-0 max-w-full @max-xl/reader:size-8 @max-xl/reader:p-0"
+          )}
           title={uiText("本页下一封未读 · {0}", [nextUnread.subject || uiText("(无主题)")])}
           aria-label={uiText("本页下一封未读")}
           onClick={() => onSelect(nextUnread.id, nextUnread)}
         >
-          <Mail />
+          <Mail aria-hidden="true" className={iconClassName} />
           {!mobile && (
             <span className="hidden truncate @xl/reader:inline">{uiText("下一封未读")}</span>
           )}
@@ -294,7 +305,13 @@ export function MailStateButton({
   children: string
 }) {
   return (
-    <Button variant="outline" size="sm" className="min-w-0 max-w-full" aria-busy={busy} {...props}>
+    <Button
+      variant="outline"
+      size="sm"
+      className={cn("min-w-0 max-w-full", mailReaderActionClassName)}
+      aria-busy={busy}
+      {...props}
+    >
       <ActionLabel
         icon={icon}
         pendingText={busy === true || busy === "true" ? children : undefined}
@@ -389,11 +406,11 @@ export function MailPagination({
                 size="sm"
                 type="button"
                 variant="outline"
-                className="w-14 justify-between gap-1 px-1.5 @sm/footer:w-16"
+                className="group/menu w-14 justify-between gap-1 px-1.5 @sm/footer:w-16"
                 aria-label={uiText("每页邮件数") + " " + pageSize}
               >
                 {pageSize}
-                <ChevronDown className="text-icon-muted" />
+                <ChevronDown aria-hidden="true" className={menuChevronClassName} />
               </Button>
             </DropdownMenuTrigger>
             <DropdownMenuContent align="end" aria-label={uiText("每页邮件数")} className="min-w-20">
@@ -524,12 +541,12 @@ export function MailPageSelection({
             type="button"
             variant="ghost"
             size="icon"
-            className="h-8 w-6"
+            className="group/menu h-8 w-6"
             disabled={unavailable}
             title={menuLabel}
             aria-label={menuLabel}
           >
-            <ChevronDown className="h-4 w-4" />
+            <ChevronDown aria-hidden="true" className={menuChevronClassName} />
           </Button>
         </DropdownMenuTrigger>
         <DropdownMenuContent align="start" className="min-w-44">

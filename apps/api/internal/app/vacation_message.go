@@ -4,6 +4,7 @@ import (
 	"net/mail"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 // 在原始头仍可见时判定。不能只读 Get 返回的第一个值，重复的
@@ -106,9 +107,24 @@ func vacationSender(msg storedMessage, mailbox string) string {
 // 也不能从编码词中带入换行，或在模板中放大任意长度的原文。
 func (s vacationSettings) replyTo(msg storedMessage, mailbox, sender string, now time.Time) storedMessage {
 	original, _ := truncateRunes(msg.Subject, 200)
-	replacer := strings.NewReplacer("{{subject}}", normalizeMailSubject(original), "{{sender}}", sender,
-		"{{mailbox}}", mailbox, "{{endAt}}", s.EndAt)
-	subject, _ := truncateRunes(strings.TrimSpace(replacer.Replace(s.Subject)), 200)
+	original = normalizeMailSubject(original)
+	replacerForSubject := func(value string) *strings.Replacer {
+		return strings.NewReplacer("{{subject}}", value, "{{sender}}", sender,
+			"{{mailbox}}", mailbox, "{{endAt}}", s.EndAt)
+	}
+	replacer := replacerForSubject(original)
+	subject := strings.TrimSpace(replacer.Replace(s.Subject))
+	if count := strings.Count(s.Subject, "{{subject}}"); count > 0 && utf8.RuneCountInString(subject) > 200 {
+		// 先保留固定文字和其他变量，再按占位次数分配原主题长度。
+		fixed := replacerForSubject("").Replace(s.Subject)
+		budget := max(0, 200-utf8.RuneCountInString(fixed)) / count
+		shortened := ""
+		if budget > 0 {
+			shortened, _ = truncateRunes(original, budget)
+		}
+		subject = strings.TrimSpace(replacerForSubject(shortened).Replace(s.Subject))
+	}
+	subject, _ = truncateRunes(subject, 200)
 	body, _ := truncateRunes(replacer.Replace(s.Body), 10000)
 	parent := formatMessageIDHeader(msg.MessageID)
 	if len(parent) > 512 {

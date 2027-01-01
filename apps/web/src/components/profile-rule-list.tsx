@@ -40,7 +40,7 @@ function summarizeRule(item: MailRule, addresses: ReadonlyMap<string, string>) {
   return { conditions, actions }
 }
 
-const rulesPerPage = 50
+const rulesPerPage = 10
 
 export function ProfileRuleList({
   items,
@@ -276,7 +276,7 @@ const RuleListItem = React.memo(function RuleListItem({
       </div>
       <div className="ml-auto flex shrink-0 items-center gap-1">
         <Button
-          className="size-8"
+          className="size-8 aria-expanded:text-icon-selected"
           type="button"
           variant="ghost"
           size="icon"

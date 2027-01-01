@@ -8,10 +8,11 @@ import type { ListResponse, SendQueueAuditEvent } from "@/lib/api-types"
 import { copyToClipboard } from "@/lib/clipboard"
 import { uiText, useLanguage as useUiLanguage } from "@/lib/language"
 import { errorMessage } from "@/lib/ui-errors"
-import { formatDate, formatDateTime } from "@/lib/utils"
+import { cn, formatDate, formatDateTime } from "@/lib/utils"
 import { useIsMobile } from "@/hooks/use-mobile"
 import { toast } from "@/hooks/use-toast"
 import { ActionLabel } from "@/components/action-label"
+import { adminActionIconClassName } from "@/components/admin-fields"
 import { StatusBadge, type StatusTone } from "@/components/status-badge"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
@@ -236,7 +237,7 @@ function SendAuditDetail({
                   type="button"
                   size="icon"
                   variant="outline"
-                  className="size-8 shrink-0"
+                  className={cn("size-8 shrink-0", adminActionIconClassName)}
                   aria-label={uiText("复制 {0}", [label])}
                   onClick={async () => {
                     const copied = await copyToClipboard(value)
@@ -248,11 +249,16 @@ function SendAuditDetail({
                     })
                   }}
                 >
-                  <Copy />
+                  <Copy aria-hidden="true" />
                 </Button>
               </div>
               {canViewQueue && isQueueId && (
-                <Button asChild variant="outline" size="sm" className="min-w-0 max-w-full">
+                <Button
+                  asChild
+                  variant="outline"
+                  size="sm"
+                  className={cn("min-w-0 max-w-full", adminActionIconClassName)}
+                >
                   <Link
                     to={{
                       pathname: "/admin",
@@ -333,7 +339,7 @@ const AdminSendAuditPage = React.memo(function AdminSendAuditPage({
         type="button"
         size="sm"
         variant="ghost"
-        className="ml-auto min-w-0 max-w-full shrink-0 px-2"
+        className={cn("ml-auto min-w-0 max-w-full shrink-0 px-2", adminActionIconClassName)}
         aria-haspopup="dialog"
         aria-label={uiText("查看发送审计详情：{0}", [item.id])}
         onClick={(event) => onView(item, event.currentTarget)}

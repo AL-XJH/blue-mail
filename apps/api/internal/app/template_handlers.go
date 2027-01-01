@@ -303,7 +303,9 @@ func (a *App) handlePreviewMailTemplate(w http.ResponseWriter, r *http.Request) 
 		Defaults bool                `json:"defaults"`
 		Draft    *mailTemplateUpdate `json:"draft"`
 	}
-	if err := decodeJSONWithLimit(r, &req, 128<<10); err != nil {
+	// Match updates: JSON escaping and trimmed content can make a valid draft
+	// larger than its normalized template. Both paths check that size below.
+	if err := decodeJSON(r, &req); err != nil {
 		badRequest(w, err)
 		return
 	}

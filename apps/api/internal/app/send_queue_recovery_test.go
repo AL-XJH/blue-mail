@@ -71,6 +71,7 @@ func TestRecoverStaleSendQueueFailsExhaustedRows(t *testing.T) {
 // 而且不能因为一行坏数据让整轮恢复失败。
 func TestRecoverStaleSendQueueSkipsCorruptPayload(t *testing.T) {
 	a := newTestApp(t)
+	stopTestWorkers(a)
 	insertStuckSendQueueRow(t, a, "snd_corrupt", 1, 5, "!!!not-base64!!!")
 	insertStuckSendQueueRow(t, a, "snd_healthy", 1, 5, base64.StdEncoding.EncodeToString([]byte("Subject: ok\r\n\r\nbody")))
 

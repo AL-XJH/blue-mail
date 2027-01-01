@@ -12,7 +12,12 @@ import { ApiError, deliveryErrorMessage, errorMessage } from "@/lib/ui-errors"
 import { copyToClipboard } from "@/lib/clipboard"
 import { cn, formatDate, formatDateTime } from "@/lib/utils"
 import { Input } from "@/components/ui/input"
-import { adminDetailButtonClass, Empty, ListSkeleton } from "@/components/admin-fields"
+import {
+  adminActionIconClassName,
+  adminDetailButtonClass,
+  Empty,
+  ListSkeleton,
+} from "@/components/admin-fields"
 import { PaginationBar } from "@/components/ui/pagination-bar"
 import { ConfirmDialog } from "@/components/confirm-dialog"
 import { StatusBadge, type StatusTone } from "@/components/status-badge"
@@ -41,8 +46,10 @@ import { useIsMobile } from "@/hooks/use-mobile"
 import { usePageVisible } from "@/hooks/use-page-visible"
 import { toast } from "@/hooks/use-toast"
 
-const queueNavigationButtonClassName =
-  "min-w-0 max-w-full @max-[14rem]/queue-pagination:size-8 @max-[14rem]/queue-pagination:p-0 @max-[14rem]/queue-pagination:[&>span]:hidden"
+const queueNavigationButtonClassName = cn(
+  "min-w-0 max-w-full @max-[14rem]/queue-pagination:size-8 @max-[14rem]/queue-pagination:p-0 @max-[14rem]/queue-pagination:[&>span]:hidden",
+  adminActionIconClassName
+)
 
 // 队列操作直接跟后端的取消/重试守卫保持一致，桌面端与移动端共用同一条件，
 // 避免视图自己推导 status 后渲染出必然被服务端拒绝的按钮。
@@ -133,7 +140,7 @@ function TaskDetail({ item }: { item: AdminDeliveryQueueItem }) {
           type="button"
           variant="outline"
           size="icon"
-          className="size-8 shrink-0"
+          className={cn("size-8 shrink-0", adminActionIconClassName)}
           aria-label={uiText("复制任务 ID")}
           onClick={async () => {
             const copied = await copyToClipboard(item.id)
@@ -273,7 +280,7 @@ function QueueSearch({
           variant="outline"
           size="sm"
           type="button"
-          className="min-w-0 max-w-full"
+          className={cn("min-w-0 max-w-full", adminActionIconClassName)}
           onClick={() => {
             setIdDraft("")
             onSearch("")
@@ -445,7 +452,7 @@ function QueueView({ canUpdate, enabled, generation }: QueueProps & { generation
           <Button
             size="sm"
             variant="outline"
-            className="min-w-0 max-w-full"
+            className={cn("min-w-0 max-w-full", adminActionIconClassName)}
             aria-busy={retrying}
             onClick={() => submit(item, true)}
             disabled={pending || unavailable}
@@ -544,7 +551,7 @@ function QueueView({ canUpdate, enabled, generation }: QueueProps & { generation
             type="button"
             variant="outline"
             size="sm"
-            className="min-w-0 max-w-full"
+            className={cn("min-w-0 max-w-full", adminActionIconClassName)}
             onClick={() => void queue.refetch()}
             disabled={queue.isFetching}
             aria-busy={queue.isFetching}

@@ -735,14 +735,18 @@ Query parameters:
 - `folder`: folder name. Defaults to `Inbox`; use `all` for all folders.
 - `limit`: page size, defaults to `30`, maximum `100`.
 - `cursor`: opaque stable cursor. Pass back `nextCursor` unchanged. Numeric offsets remain accepted for compatibility.
-- `q`: optional search keyword. Matches subject, sender name/address, recipients including CC/BCC, snippet, text body, and attachment filenames.
+- `q`: optional search keyword. Matches subject, sender name/address, recipients including CC/BCC, snippet, text body, and attachment filenames. Double quotes group a phrase; use `\"` for a literal double quote and `\\` for a literal backslash. For example, `"click \"Confirm\""` searches for `click "Confirm"`, preserving the inner quotes and spaces.
+
+Queries containing only grouping quotes and whitespace return `400`. Omitting `q` or passing an empty value keeps the normal unfiltered list.
 
 <br>
 
 - `folder`：文件夹名称。默认为 `Inbox`；使用 `all` 表示所有文件夹。
 - `limit`：每页数量，默认 `30`，最大 `100`。
 - `cursor`：不透明游标，把响应的 `nextCursor` 原样传回。数字偏移量仍为兼容旧客户端接受。
-- `q`：可选搜索关键词。匹配主题、发件人姓名/地址、含抄送和密送的收件人、摘要、纯文本正文及附件名。
+- `q`：可选搜索关键词。匹配主题、发件人姓名/地址、含抄送和密送的收件人、摘要、纯文本正文及附件名。双引号用于包住短语；`\"` 表示字面双引号，`\\` 表示字面反斜杠。例如 `"请点\"确认\"按钮"` 搜索 `请点"确认"按钮`，保留内部引号与空格。
+
+仅包含分组引号和空白的查询返回 `400`。省略 `q` 或传入空值仍返回正常的未筛选列表。
 
 Response:
 
@@ -850,6 +854,12 @@ The target must be a public HTTPS URL by default. Redirects, URL credentials, lo
 统计请求需要登录及 `mail.stats.view` 权限。指定 `mailboxId` 时仅返回指定自有邮箱的统计。个人概览只需请求轻量接口。需要附件、邮件拦截和文件夹明细的页面可单独请求完整接口，其中已包含相同范围的公共计数。
 
 `autoSpamCount` 在 SQLite 上按内部邮件 ID 计数。同一封邮件命中多个拦截原因时只计一次。删除邮件后仍保留其历史拦截计数。MySQL 和 PostgreSQL 的标准 schema 不存储拦截历史，该字段返回 `0`。
+
+## Webmail Snooze List / Webmail 稍后提醒列表
+
+`GET /api/mail/snoozed` 返回 `{items,nextCursor}`，按唤醒时间和邮件 ID 升序分页。`limit` 默认 50，取值范围为 1 至 100；续页应保留原筛选参数，并原样传回 `nextCursor`。
+
+`wakeOn` 的相对日历周期（如 `tomorrow`、`next-week`、`next-month`、`next-year`）以及 `on`、`newerThan` 等相对收件日期条件，均以首屏查询的时间为基准，按 UTC 计算；续页跨日、跨周、跨月或跨年时沿用该基准。移除 `cursor` 发起新查询会使用当前时间。旧版本生成的游标仍可使用，其缺失的时间基准从首次续页请求开始确定。游标是内部编码，客户端无需解析。
 
 ## Webmail Snooze Restore / Webmail 稍后提醒恢复
 

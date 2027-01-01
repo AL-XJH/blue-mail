@@ -4,6 +4,7 @@ import type { MailStats } from "@/lib/api"
 import { uiText, useLanguage } from "@/lib/language"
 import { cn, formatBytes } from "@/lib/utils"
 import { ActionLabel } from "@/components/action-label"
+import { profileActionIconClassName } from "@/components/profile-fields"
 import { Button } from "@/components/ui/button"
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
 import { Badge } from "@/components/ui/badge"
@@ -42,7 +43,7 @@ export function MailStatistics({
       <Card className="overflow-hidden" data-stats-empty>
         <CardContent className="flex flex-col items-center justify-center gap-2 py-4 text-center">
           <span className="flex h-10 w-10 items-center justify-center rounded-lg border border-border/70 bg-muted/40 text-muted-foreground">
-            <Inbox className="h-5 w-5" aria-hidden />
+            <Inbox className="h-5 w-5 text-icon-muted" aria-hidden />
           </span>
           <p className="text-sm text-muted-foreground">{uiText("暂无邮件数据")}</p>
           {stats.quotaBytes > 0 && (
@@ -77,7 +78,10 @@ export function MailStatistics({
                 variant={metric === "count" ? "secondary" : "ghost"}
                 aria-pressed={metric === "count"}
                 onClick={() => setMetric("count")}
-                className="min-w-0 max-w-full px-2 forced-colors:aria-pressed:underline"
+                className={cn(
+                  "min-w-0 max-w-full px-2 forced-colors:aria-pressed:underline",
+                  profileActionIconClassName
+                )}
               >
                 <ActionLabel icon={Inbox}>{uiText("邮件数量")}</ActionLabel>
               </Button>
@@ -86,7 +90,10 @@ export function MailStatistics({
                 variant={metric === "bytes" ? "secondary" : "ghost"}
                 aria-pressed={metric === "bytes"}
                 onClick={() => setMetric("bytes")}
-                className="min-w-0 max-w-full px-2 forced-colors:aria-pressed:underline"
+                className={cn(
+                  "min-w-0 max-w-full px-2 forced-colors:aria-pressed:underline",
+                  profileActionIconClassName
+                )}
               >
                 <ActionLabel icon={HardDrive}>{uiText("存储用量")}</ActionLabel>
               </Button>
@@ -229,7 +236,7 @@ export function MailStatistics({
           >
             <CardHeader className="flex-row items-center justify-between space-y-0 p-4 pb-3">
               <CardTitle>{uiText("存储用量")}</CardTitle>
-              <HardDrive className="h-4 w-4 text-muted-foreground" aria-hidden />
+              <HardDrive className="h-4 w-4 text-icon-muted" aria-hidden />
             </CardHeader>
             <CardContent className="grid flex-1 content-between items-center gap-3 px-4 pb-4 @[38rem]/storage:grid-cols-2 @[38rem]/storage:gap-x-6">
               <div className="min-w-0 space-y-3">

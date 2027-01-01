@@ -602,12 +602,13 @@ def backup(app_dir=None, backup_dir=None):
         shutil.rmtree(snapshot)
         for file in partial.iterdir():
             file.chmod(0o600)
-        (partial / "SHA256SUMS").write_text("".join(f"{sha(partial / n)}  {n}\n" for n in sorted(PAYLOAD)))
-        (partial / "SHA256SUMS").chmod(0o600)
-        verify(partial)
+        # Source checks are complete; hashing reads only the independent set.
         run(["docker", "start", container])
         stopped = False
         require(inspect(container)["State"]["Running"], "source did not resume")
+        (partial / "SHA256SUMS").write_text("".join(f"{sha(partial / n)}  {n}\n" for n in sorted(PAYLOAD)))
+        (partial / "SHA256SUMS").chmod(0o600)
+        verify(partial)
         partial.rename(target)
         completed = True
         # Delete only verified sets of our own format, never unrelated date-named directories.

@@ -41,7 +41,7 @@ import {
   type RuleConditionOperator,
   type RuleCreatePayload,
 } from "@/components/mail-rule-utils"
-import { Field, MailboxSelect } from "@/components/profile-fields"
+import { Field, MailboxSelect, profileActionIconClassName } from "@/components/profile-fields"
 
 const emptyLabels: MailLabel[] = []
 
@@ -418,6 +418,7 @@ export default function RuleForm({
         <Button
           type="button"
           variant="outline"
+          className={profileActionIconClassName}
           disabled={creating}
           onClick={() => onOpenChange(false)}
         >
@@ -463,6 +464,7 @@ function RuleRowControls({
         type="button"
         variant="outline"
         size="icon"
+        className={profileActionIconClassName}
         aria-label={addLabel}
         title={addLabel}
         onClick={onAdd}

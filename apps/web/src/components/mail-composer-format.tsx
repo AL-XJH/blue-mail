@@ -23,7 +23,7 @@ import {
   Underline,
 } from "lucide-react"
 
-import { activeToolClass, ToolbarButton } from "@/components/mail-composer-parts"
+import { activeToolClass, toolbarIconClass, ToolbarButton } from "@/components/mail-composer-parts"
 import { Button } from "@/components/ui/button"
 import {
   DropdownMenu,
@@ -125,13 +125,14 @@ export default function FormatToolbar({ editor }: { editor: Editor }) {
               variant={activeFont ? "secondary" : "outline"}
               size="sm"
               className={cn(
-                "w-28 min-w-0 max-w-full justify-between px-2 font-normal",
+                "group/tool w-28 min-w-0 max-w-full justify-between px-2 font-normal",
+                toolbarIconClass,
                 activeFont && activeToolClass
               )}
               onMouseDown={(event) => event.preventDefault()}
             >
               <span className="truncate">{uiText(fontLabel(activeFont))}</span>
-              <ChevronDown className="h-3.5 w-3.5" />
+              <ChevronDown aria-hidden="true" className="group-data-[state=open]/tool:rotate-180" />
             </Button>
           </DropdownMenuTrigger>
           <DropdownMenuContent align="start">
@@ -156,13 +157,14 @@ export default function FormatToolbar({ editor }: { editor: Editor }) {
               variant={activeFontSize !== "3" ? "secondary" : "outline"}
               size="sm"
               className={cn(
-                "w-20 min-w-0 max-w-full justify-between px-2 font-normal",
+                "group/tool w-20 min-w-0 max-w-full justify-between px-2 font-normal",
+                toolbarIconClass,
                 activeFontSize !== "3" && activeToolClass
               )}
               onMouseDown={(event) => event.preventDefault()}
             >
               <span className="truncate">{uiText(fontSizeLabel(activeFontSize))}</span>
-              <ChevronDown className="h-3.5 w-3.5" />
+              <ChevronDown aria-hidden="true" className="group-data-[state=open]/tool:rotate-180" />
             </Button>
           </DropdownMenuTrigger>
           <DropdownMenuContent align="start">
@@ -216,12 +218,12 @@ export default function FormatToolbar({ editor }: { editor: Editor }) {
               type="button"
               variant={activeColor ? "secondary" : "ghost"}
               size="icon"
-              className={cn("relative size-8", activeColor && activeToolClass)}
+              className={cn("relative size-8", toolbarIconClass, activeColor && activeToolClass)}
               title={uiText("文字颜色")}
               aria-label={uiText("文字颜色")}
               onMouseDown={(event) => event.preventDefault()}
             >
-              <Type className="size-4" />
+              <Type aria-hidden="true" className="size-4" />
               {activeColor && (
                 <span
                   aria-hidden="true"
@@ -260,12 +262,16 @@ export default function FormatToolbar({ editor }: { editor: Editor }) {
               type="button"
               variant={activeHighlight ? "secondary" : "ghost"}
               size="icon"
-              className={cn("relative size-8", activeHighlight && activeToolClass)}
+              className={cn(
+                "relative size-8",
+                toolbarIconClass,
+                activeHighlight && activeToolClass
+              )}
               title={uiText("高亮")}
               aria-label={uiText("高亮")}
               onMouseDown={(event) => event.preventDefault()}
             >
-              <Highlighter className="size-4" />
+              <Highlighter aria-hidden="true" className="size-4" />
               {activeHighlight && (
                 <span
                   aria-hidden="true"

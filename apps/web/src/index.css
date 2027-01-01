@@ -253,12 +253,20 @@
 
   & > .lucide:where(:not(.lucide-check, .mail-star-active)) {
     color: hsl(var(--item-icon));
-    transition: color var(--motion-feedback) var(--ease-out-quart);
+    transition:
+      color var(--motion-feedback) var(--ease-out-quart),
+      rotate var(--motion-feedback) var(--ease-out-quart);
   }
   &:is(:hover, :focus-visible, [data-highlighted]):not(:disabled, [aria-disabled="true"]) {
     --item-icon: var(--icon-hover);
   }
-  &:is([data-active="true"], [aria-selected="true"], [aria-checked="true"], [data-state="open"]) {
+  &:is(
+    [data-active="true"],
+    [aria-selected="true"],
+    [aria-checked="true"],
+    [aria-expanded="true"],
+    [data-state="open"]
+  ) {
     --item-icon: var(--icon-selected);
   }
   & > .lucide-check {
@@ -691,11 +699,17 @@ vue-devtools-anchor,
   transition:
     width var(--motion-feedback) var(--ease-out-quart),
     padding var(--motion-feedback) var(--ease-out-quart),
-    opacity var(--motion-feedback) var(--ease-out-quart);
+    opacity var(--motion-feedback) var(--ease-out-quart),
+    color var(--motion-feedback) var(--ease-out-quart),
+    background-color var(--motion-feedback) var(--ease-out-quart),
+    border-color var(--motion-feedback) var(--ease-out-quart),
+    box-shadow var(--motion-feedback) var(--ease-out-quart),
+    translate var(--motion-feedback) var(--ease-out-quart),
+    scale var(--motion-feedback) var(--ease-out-quart);
 }
 .label-badge:hover .label-badge-delete,
 .label-badge:focus-within .label-badge-delete {
-  width: 1rem;
+  width: 2rem;
   padding: 0;
   opacity: 1;
 }
@@ -703,7 +717,7 @@ vue-devtools-anchor,
 /* Touch devices: always show the delete button inside label badges */
 @media (hover: none) and (pointer: coarse) {
   .label-badge-delete {
-    width: 1rem;
+    width: 2rem;
     padding: 0;
     opacity: 1;
   }

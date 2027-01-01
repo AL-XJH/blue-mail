@@ -16,7 +16,7 @@ import (
 func resetTranslateCache(t *testing.T) {
 	t.Helper()
 	translateCache.Lock()
-	translateCache.items = make(map[string]string)
+	translateCache.items = make(map[string]translationResult)
 	translateCache.Unlock()
 }
 

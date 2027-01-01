@@ -25,9 +25,16 @@ export function AppearancePicker({ trigger }: { trigger?: React.ReactElement }) 
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogTrigger asChild>
         {trigger ?? (
-          <Button type="button" variant="outline" className="shrink-0 px-2.5 sm:px-4">
-            <Palette aria-hidden="true" className="text-brand-strong" />
-            {uiText("主题外观")}
+          <Button
+            type="button"
+            variant="outline"
+            className="group/appearance min-w-0 max-w-full shrink-0 px-2.5 sm:px-4"
+          >
+            <Palette
+              aria-hidden="true"
+              className="text-icon-muted transition-colors group-hover/appearance:text-icon-hover group-focus-visible/appearance:text-icon-hover group-data-[state=open]/appearance:text-icon-selected"
+            />
+            <span className="truncate">{uiText("主题外观")}</span>
           </Button>
         )}
       </DialogTrigger>

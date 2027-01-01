@@ -2,7 +2,7 @@ import * as React from "react"
 import { CircleAlert, MailCheck, MailX, Trash2 } from "lucide-react"
 import { ConfirmDialog } from "@/components/confirm-dialog"
 import { MailStatistics } from "@/components/mail-statistics"
-import { EmptyState } from "@/components/profile-fields"
+import { EmptyState, profileActionIconClassName } from "@/components/profile-fields"
 import { StatsSummary } from "@/components/profile-stats-summary"
 import { RefreshIcon } from "@/components/refresh-icon"
 import { Button } from "@/components/ui/button"
@@ -84,7 +84,7 @@ export default function StatsSection({
         />
         <Button
           variant="outline"
-          className="ml-auto min-w-0 max-w-full"
+          className={cn("ml-auto min-w-0 max-w-full", profileActionIconClassName)}
           onClick={() => void refresh()}
           disabled={refreshing || !canRefresh}
         >

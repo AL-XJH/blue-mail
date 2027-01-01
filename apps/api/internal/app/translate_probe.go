@@ -106,8 +106,8 @@ func (a *App) handleTestTranslate(w http.ResponseWriter, r *http.Request) {
 // probeBuiltinTranslate 按网页翻译的同一顺序试内置接口，只翻一段短文本。
 func probeBuiltinTranslate(ctx context.Context, text, target string) (string, error) {
 	var failures []string
-	if values, _, err := googleDictTranslate(ctx, []string{text}, target); err == nil && len(values) > 0 && strings.TrimSpace(values[0]) != "" {
-		return values[0], nil
+	if values, err := googleDictTranslate(ctx, []string{text}, target); err == nil && len(values) > 0 && strings.TrimSpace(values[0].text) != "" {
+		return values[0].text, nil
 	} else if err != nil {
 		failures = append(failures, "dict: "+err.Error())
 	}

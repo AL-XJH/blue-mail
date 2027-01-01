@@ -221,9 +221,7 @@ func validateMessageSearchQuery(query string) error {
 
 func messageFTSLiteralQuery(query, columns string) string {
 	terms := messageFTSTerms(query)
-	// 退回整串短语时必须用「去掉引号后的词串」：原始 query 里的引号会在
-	// messageFTSPhrase 里被写成 `"""foo bar"""`，trigram 分词器下永远 0 命中
-	// （实测：`{a} : "foo bar"` 命中，`{a} : """foo bar"""` 不命中）。
+	// 分组引号已在词项解析时移除；只有转义后的字面引号会进入全文短语。
 	if len(terms) < 2 {
 		return messageFTSPhrase(strings.Join(terms, " "), columns)
 	}
@@ -242,6 +240,32 @@ func messageFTSLiteralQuery(query, columns string) string {
 		return messageFTSPhrase(strings.Join(terms, " "), columns)
 	}
 	return strings.Join(phrases, " AND ")
+}
+
+// Keep the FTS candidate lookup and existing multiword semantics. Recheck
+// address values only when JSON delimiters or escape sequences may match.
+// Matches in other indexed columns and attachment filenames remain valid.
+func apiMessageSearchFTSFilter(query, like string) (string, []any) {
+	filter := `SELECT id FROM messages WHERE rowid IN (SELECT rowid FROM messages_fts WHERE messages_fts MATCH ?)`
+	args := []any{messageFTSLiteralQuery(query, messageSearchColumnList)}
+	seen := map[string]bool{}
+	for _, term := range messageFTSTerms(query) {
+		term = strings.TrimSpace(term)
+		if seen[term] || utf8.RuneCountInString(term) < 3 || !recipientJSONMayMatch(term) {
+			continue
+		}
+		seen[term] = true
+		filter += ` AND (rowid IN (SELECT rowid FROM messages_fts WHERE messages_fts MATCH ?)`
+		const textColumns = "subject from_addr from_name recipient_addr snippet body_text"
+		args = append(args, messageFTSPhrase(term, textColumns))
+		for _, column := range []string{"to_addrs", "cc_addrs", "bcc_addrs"} {
+			filter += " OR " + decodedRecipientLike("messages."+column)
+			args = append(args, "%"+escapeLike(term)+"%")
+		}
+		filter += ")"
+	}
+	filter += ` UNION SELECT sa.message_id FROM attachments sa WHERE LOWER(sa.filename) LIKE LOWER(?) ESCAPE '!'`
+	return filter, append(args, like)
 }
 
 // 地址列表以 JSON 写入，& 等字符在地址列和普通文本列里的表示不同。
@@ -329,10 +353,9 @@ func messageFTSPhrase(text, columns string) string {
 }
 
 func messageFTSQuotedLiteral(text string) string {
-	// 双引号一并去掉：词本身不需要它，而 FTS5 字符串里的转义双引号在
-	// trigram 分词器下会变成被索引的字符序列，让整条查询 0 命中。
-	// 引号内的连续空格和制表符属于短语。折叠它们会让正文与附件名、LIKE 的命中不一致。
-	literal := strings.TrimSpace(strings.ReplaceAll(text, "\"", " "))
+	// FTS5 字符串用两个双引号表示一个字面双引号。
+	// 连续空格和制表符也属于短语，须与正文、附件名和 LIKE 保持一致。
+	literal := strings.ReplaceAll(strings.TrimSpace(text), `"`, `""`)
 	return `"` + literal + `"`
 }
 
@@ -371,7 +394,7 @@ func messageSearchTokens(query string) iter.Seq[string] {
 	}
 }
 
-// Field values retain escaped quotes and backslashes as literal characters.
+// Search terms and field values retain escaped quotes and backslashes.
 // Ordinary quotes still group words; unknown escapes keep their backslash.
 func unquoteMessageSearchField(raw string) string {
 	if !strings.Contains(raw, `\"`) && !strings.Contains(raw, `\\`) {
@@ -393,7 +416,7 @@ func unquoteMessageSearchField(raw string) string {
 func messageFTSTerms(query string) []string {
 	terms := make([]string, 0, 4)
 	for token := range messageSearchTokens(query) {
-		if term := strings.ReplaceAll(token, "\"", ""); term != "" {
+		if term := unquoteMessageSearchField(token); term != "" {
 			terms = append(terms, term)
 		}
 	}
@@ -669,7 +692,7 @@ func (a *App) messageFieldPredicate(field, value string, access *mailboxReadAcce
 			return "", nil, errors.New("invalid attachment size (use bytes, KB, MB or GB)")
 		}
 		if !canSearchAttachmentMetadata(access) {
-			return "0", nil, nil
+			return "1=0", nil, nil
 		}
 		op := "<"
 		if field == "attachment-larger" {
@@ -747,13 +770,13 @@ func (a *App) messageFieldPredicate(field, value string, access *mailboxReadAcce
 		}
 		if part := reportPartFilter(value); part != "" {
 			if !canSearchAttachmentMetadata(access) {
-				return "0", nil, nil
+				return "1=0", nil, nil
 			}
 			return a.messageMIMEFilter(part), nil, nil
 		}
 		if part := attachmentPartFilter(value); part != "" {
 			if !canSearchAttachmentMetadata(access) {
-				return "0", nil, nil
+				return "1=0", nil, nil
 			}
 			if strings.EqualFold(value, "inline-image") && a.config().DBDriver == databaseDriverSQLite {
 				return `m.rowid IN (SELECT am.rowid FROM
@@ -764,7 +787,7 @@ func (a *App) messageFieldPredicate(field, value string, access *mailboxReadAcce
 		}
 		if isSpecialAttachmentKind(value) {
 			if !canSearchAttachmentMetadata(access) {
-				return "0", nil, nil
+				return "1=0", nil, nil
 			}
 			return a.specialAttachmentFilter(), []any{strings.ToLower(value)}, nil
 		}
@@ -813,8 +836,8 @@ func (a *App) messageFieldPredicate(field, value string, access *mailboxReadAcce
 		}
 		return "(" + strings.Join(clauses, " OR ") + ")", args, nil
 	case "body":
-		// 仅查入库纯文本，不包含 HTML 标记、附件名或摘要。结构化参数里的
-		// 双引号是字面量，不能交给会移除引号的全文短语构造器。
+		// 仅查入库纯文本，不包含 HTML 标记、附件名或摘要。
+		// 含字面双引号的结构化查询继续使用 LIKE。
 		if a.messageSearchFTS && utf8.RuneCountInString(value) >= 3 && !strings.Contains(value, "\"") {
 			return `m.rowid IN (SELECT rowid FROM messages_fts WHERE messages_fts MATCH ?)`, []any{messageFTSPhrase(value, "body_text")}, nil
 		}
@@ -839,7 +862,7 @@ func (a *App) messageFieldPredicate(field, value string, access *mailboxReadAcce
 			return "", nil, errors.New("invalid attachment MIME type (use type/subtype or type/*)")
 		}
 		if !canSearchAttachmentMetadata(access) {
-			return "0", nil, nil
+			return "1=0", nil, nil
 		}
 		if major == "message" {
 			if subtype == "*" {
@@ -870,7 +893,7 @@ func (a *App) messageFieldPredicate(field, value string, access *mailboxReadAcce
 			pattern = "%." + escapeLike(ext)
 		}
 		if !canSearchAttachmentMetadata(access) {
-			return "0", nil, nil
+			return "1=0", nil, nil
 		}
 		return `EXISTS (SELECT 1 FROM attachments sa WHERE sa.message_id=m.id AND LOWER(sa.filename) LIKE LOWER(?) ESCAPE '!')`, []any{pattern}, nil
 	}
@@ -930,7 +953,7 @@ func (a *App) webmailSearchFilter(q string, access *mailboxReadAccess, now time.
 	reuseMatches := false
 	seen := map[string]bool{}
 	for token := range messageSearchTokens(q) {
-		term := strings.TrimSpace(strings.ReplaceAll(token, "\"", ""))
+		term := strings.TrimSpace(unquoteMessageSearchField(token))
 		if term == "" || seen[token] {
 			continue
 		}

@@ -172,7 +172,7 @@ export default function BlockedSection({
   )
 }
 
-const senderRulesPerPage = 50
+const senderRulesPerPage = 10
 
 function SenderRulesList({
   title,

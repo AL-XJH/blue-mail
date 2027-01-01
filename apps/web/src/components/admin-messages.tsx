@@ -7,10 +7,10 @@ import type { ListResponse, MailMessage } from "@/lib/api-types"
 import { uiText, useLanguage as useUiLanguage } from "@/lib/language"
 import { errorMessage } from "@/lib/ui-errors"
 import { MESSAGE_DETAIL_QUERY_KEY } from "@/lib/query-cache"
-import { decodeMimeHeader, formatBytes, formatDate } from "@/lib/utils"
+import { cn, decodeMimeHeader, formatBytes, formatDate } from "@/lib/utils"
 import { useIsMobile } from "@/hooks/use-mobile"
 import { ActionLabel } from "@/components/action-label"
-import { AdminRetryButton } from "@/components/admin-fields"
+import { adminActionIconClassName, AdminRetryButton } from "@/components/admin-fields"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { Badge } from "@/components/ui/badge"
@@ -90,8 +90,11 @@ export function AdminMessagesSection({
         <StartupReady waiting={messages.isLoading} />
         <div className="flex flex-col gap-3 xl:flex-row xl:items-center">
           <div className="flex items-center gap-2 xl:flex-1">
-            <div className="relative flex-1">
-              <Search className="absolute left-3 top-2.5 h-4 w-4 text-muted-foreground" />
+            <div className="group/search relative flex-1">
+              <Search
+                aria-hidden="true"
+                className="pointer-events-none absolute left-3 top-1/2 size-4 -translate-y-1/2 text-icon-muted transition-colors group-hover/search:text-icon-hover group-focus-within/search:text-icon-hover"
+              />
               <Input
                 value={query}
                 onChange={(event) => setQuery(event.target.value)}
@@ -207,7 +210,7 @@ const AdminMessagesPage = React.memo(function AdminMessagesPage({
             <Button
               variant="ghost"
               size="sm"
-              className="min-w-0 max-w-full"
+              className={cn("min-w-0 max-w-full", adminActionIconClassName)}
               onClick={() => onView(message.id)}
             >
               <ActionLabel icon={Eye}>{uiText("查看")}</ActionLabel>
@@ -272,7 +275,7 @@ const AdminMessagesPage = React.memo(function AdminMessagesPage({
             <Button
               variant="ghost"
               size="sm"
-              className="min-w-0 max-w-full"
+              className={cn("min-w-0 max-w-full", adminActionIconClassName)}
               onClick={() => onView(message.id)}
             >
               <ActionLabel icon={Eye}>{uiText("查看")}</ActionLabel>

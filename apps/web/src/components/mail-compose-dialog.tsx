@@ -140,6 +140,9 @@ const MailBodyComposer = React.lazy(() =>
   import("@/components/mail-body-composer").then((mod) => ({ default: mod.MailBodyComposer }))
 )
 
+const composeActionClassName =
+  "[&>svg]:text-icon-muted [&>svg]:transition-colors hover:[&>svg]:text-icon-hover focus-visible:[&>svg]:text-icon-hover aria-expanded:[&>svg]:text-icon-selected"
+
 function newDraftClientToken() {
   return typeof crypto !== "undefined" && "randomUUID" in crypto
     ? crypto.randomUUID()
@@ -2456,16 +2459,16 @@ function ComposeSession({
                 ) : draftStatus === "error" ? (
                   uiText("草稿保存失败")
                 ) : draftStatus === "conflict" ? (
-                  <span className="inline-flex min-w-0 flex-wrap items-center gap-x-2 wrap-anywhere">
+                  <span className="inline-flex min-w-0 max-w-full flex-wrap items-center gap-x-2 gap-y-1 wrap-anywhere">
                     {uiText("草稿已在其他窗口修改，可另存以保留两个版本")}
                     <Button
                       type="button"
-                      variant="link"
+                      variant="outline"
                       size="sm"
-                      className="h-auto min-h-8 px-0 wrap-anywhere whitespace-normal underline"
+                      className={cn("min-w-0 max-w-full", composeActionClassName)}
                       onClick={() => void overrideDraftConflict()}
                     >
-                      {uiText("覆盖保存")}
+                      <ActionLabel icon={Save}>{uiText("覆盖保存")}</ActionLabel>
                     </Button>
                   </span>
                 ) : (
@@ -2492,7 +2495,7 @@ function ComposeSession({
                   type="button"
                   variant="outline"
                   size="sm"
-                  className="min-w-0 max-w-full"
+                  className={cn("min-w-0 max-w-full", composeActionClassName)}
                   onClick={undoRecipientChange}
                 >
                   <ActionLabel icon={Undo2}>{uiText("撤销收件人调整")}</ActionLabel>
@@ -2522,7 +2525,7 @@ function ComposeSession({
                     type="button"
                     variant="outline"
                     size="sm"
-                    className="min-w-0 max-w-full"
+                    className={cn("min-w-0 max-w-full", composeActionClassName)}
                     onClick={bccWarning ? keepOnlyBcc : removeDuplicateRecipients}
                   >
                     <ActionLabel icon={CopyMinus}>
@@ -2535,7 +2538,7 @@ function ComposeSession({
                     type="button"
                     variant="outline"
                     size="sm"
-                    className="min-w-0 max-w-full"
+                    className={cn("min-w-0 max-w-full", composeActionClassName)}
                     onClick={moveGroupToBcc}
                   >
                     <ActionLabel icon={MoveRight}>{uiText("全部移至密送并去重")}</ActionLabel>
@@ -2628,7 +2631,7 @@ function ComposeSession({
               type="button"
               variant="outline"
               size="lg"
-              className="px-1.5 sm:px-3"
+              className={cn("px-1.5 sm:px-3", composeActionClassName)}
               disabled={send.isPending || scheduleSend.isPending}
               onClick={() => void requestClose()}
             >
@@ -2643,7 +2646,7 @@ function ComposeSession({
                 type="button"
                 variant="outline"
                 size="lg"
-                className="px-1.5 sm:px-3"
+                className={cn("px-1.5 sm:px-3", composeActionClassName)}
                 disabled={preparing || !selectedMailbox}
                 onClick={() => {
                   // 定时弹窗会锁住焦点，先让用户就地修正地址。

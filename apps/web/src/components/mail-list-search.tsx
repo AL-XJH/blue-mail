@@ -90,11 +90,14 @@ export const MailListSearch = React.memo(function MailListSearch({
         compact && "@xl/tools:max-w-md"
       )}
     >
-      <div className="group relative min-w-0 flex-1 @max-[11rem]/search:basis-full">
+      <div className="group/search relative min-w-0 flex-1 @max-[11rem]/search:basis-full">
         <SearchIcon
+          aria-hidden="true"
           className={cn(
-            "pointer-events-none absolute top-1/2 z-10 size-4 -translate-y-1/2 text-icon-muted transition-colors group-focus-within:text-icon-hover",
-            pending && "motion-safe:animate-spin text-icon-selected",
+            "pointer-events-none absolute top-1/2 z-10 size-4 -translate-y-1/2 transition-colors",
+            pending
+              ? "motion-safe:animate-spin text-icon-selected"
+              : "text-icon-muted group-hover/search:text-icon-hover group-focus-within/search:text-icon-hover",
             compact ? "left-2" : "left-3"
           )}
         />
@@ -179,7 +182,7 @@ export const MailListSearch = React.memo(function MailListSearch({
         {!query && singleKeys && (
           <kbd
             aria-hidden="true"
-            className="pointer-events-none absolute inset-y-0 right-2 my-auto hidden size-5 place-items-center rounded border bg-muted font-sans text-xs text-muted-foreground group-focus-within:hidden @min-[20rem]/search:grid"
+            className="pointer-events-none absolute inset-y-0 right-2 my-auto hidden size-5 place-items-center rounded border bg-muted font-sans text-xs text-muted-foreground group-focus-within/search:hidden @min-[20rem]/search:grid"
           >
             /
           </kbd>
@@ -220,13 +223,19 @@ export const MailListSearch = React.memo(function MailListSearch({
                 title={menuLabel}
                 aria-label={menuLabel}
                 className={cn(
-                  "h-full min-w-0 max-w-full focus-visible:ring-inset focus-visible:ring-offset-0",
+                  "group/menu h-full min-w-0 max-w-full focus-visible:ring-inset focus-visible:ring-offset-0",
                   compact ? "px-1.5" : "px-2",
                   active &&
                     "rounded-r-none pr-1.5 forced-colors:border-[ButtonText] forced-colors:underline"
                 )}
               >
-                <FilterIcon aria-hidden="true" />
+                <FilterIcon
+                  aria-hidden="true"
+                  className={cn(
+                    "transition-colors group-hover/menu:text-icon-hover group-focus-visible/menu:text-icon-hover group-data-[state=open]/menu:text-icon-selected",
+                    active ? "text-icon-selected" : "text-icon-muted"
+                  )}
+                />
                 <span
                   className={cn(
                     "hidden truncate @max-[11rem]/search:inline",
@@ -286,13 +295,16 @@ export const MailListSearch = React.memo(function MailListSearch({
               size="icon"
               variant="secondary"
               aria-label={uiText("清除筛选 {0}", [label])}
-              className="relative aspect-square h-full w-auto rounded-l-none before:absolute before:left-0 before:h-4 before:w-px before:bg-border focus-visible:ring-inset focus-visible:ring-offset-0"
+              className="group/clear relative aspect-square h-full w-auto rounded-l-none before:absolute before:left-0 before:h-4 before:w-px before:bg-border focus-visible:ring-inset focus-visible:ring-offset-0"
               onClick={() => {
                 onFilterChange("all")
                 trigger.current?.focus()
               }}
             >
-              <X aria-hidden="true" />
+              <X
+                aria-hidden="true"
+                className="text-icon-muted transition-colors group-hover/clear:text-icon-hover group-focus-visible/clear:text-icon-hover"
+              />
             </Button>
           )}
         </div>

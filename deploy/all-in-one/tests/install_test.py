@@ -1,10 +1,13 @@
 #!/usr/bin/env python3
 """Run the installer in an isolated directory without starting Docker."""
 import base64
+import fcntl
 import os
 from pathlib import Path
+import pty
 import subprocess
 import tempfile
+import termios
 import unittest
 
 SCRIPT = Path(__file__).resolve().parents[3] / "install.sh"
@@ -31,7 +34,7 @@ esac""")
         path.write_text("#!/bin/sh\n" + body + "\n")
         path.chmod(0o755)
 
-    def run_script(self, action="install", script=SCRIPT, **overrides):
+    def run_script(self, action="install", script=SCRIPT, terminal_input=None, **overrides):
         env = {
             "HOME": str(self.root),
             "PATH": f"{self.root}:/usr/bin:/bin",
@@ -39,8 +42,32 @@ esac""")
             "BLUE_MAIL_ADMIN_EMAIL": "admin@example.test",
             **overrides,
         }
+        command = ["bash", str(script), action]
+        if terminal_input is not None:
+            master, slave = pty.openpty()
+            try:
+                def attach_terminal():
+                    os.setsid()
+                    fcntl.ioctl(0, termios.TIOCSCTTY, 0)
+
+                with subprocess.Popen(
+                    command, cwd=self.root, env=env, stdin=slave,
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                    preexec_fn=attach_terminal,
+                ) as process:
+                    os.write(master, terminal_input.encode())
+                    try:
+                        stdout, stderr = process.communicate(timeout=10)
+                    except subprocess.TimeoutExpired:
+                        process.kill()
+                        process.communicate()
+                        raise
+                    return subprocess.CompletedProcess(command, process.returncode, stdout, stderr)
+            finally:
+                os.close(master)
+                os.close(slave)
         return subprocess.run(
-            ["bash", str(script), action], cwd=self.root, env=env,
+            command, cwd=self.root, env=env,
             capture_output=True, text=True, timeout=10, start_new_session=True,
         )
 
@@ -75,6 +102,89 @@ esac""")
         self.assertNotEqual(result.returncode, 0)
         self.assertFalse((self.root / "download").exists())
         self.assertIn("请先安装 Docker", result.stderr)
+
+    def docker_bootstrap_tools(self, downloaders):
+        template = self.root / "docker-template"
+        template.write_bytes((self.root / "docker").read_bytes())
+        template.chmod(0o755)
+        (self.root / "docker").unlink()
+        (self.root / "curl").unlink()
+        for cmd in ("bash", "sh", "dirname", "mkdir", "flock", "mktemp", "cp", "hostname",
+                    "awk", "openssl", "grep", "mv", "head", "sed", "tr", "chmod", "seq",
+                    "cat", "rm", "cmp", "ln"):
+            (self.root / cmd).symlink_to("/usr/bin/" + cmd)
+        self.stub("docker-installer", '''printf installed > "$HOME/docker-installed"
+cp "$HOME/docker-template" "$HOME/docker"''')
+        for tool in downloaders:
+            self.stub(tool, '''set -eu
+if [ "$1" = -q ] && [ "${2:-}" != -fsSL ]; then printf 200; exit 0; fi
+case "$1" in
+  -q) [ "$2" = -fsSL ] && [ "$4" = -o ] || exit 2
+    url=$3; dest=$5 ;;
+  -qO) dest=$2; url=$3 ;;
+  *) printf 200; exit 0 ;;
+esac
+[ "$url" = https://get.docker.com ] || exit 3
+printf '%s\n' "$0" "$@" > "$HOME/download"
+cp "$HOME/docker-installer" "$dest"
+exit "${TEST_DOWNLOAD_EXIT:-0}"''')
+
+    def test_docker_bootstrap_selects_available_downloader(self):
+        for tools, selected in ((("wget",), "wget"), (("curl",), "curl"),
+                                (("curl", "wget"), "curl")):
+            with self.subTest(tools=tools):
+                case = InstallTest()
+                case.setUp()
+                self.addCleanup(case.doCleanups)
+                case.docker_bootstrap_tools(tools)
+                result = case.run_script(terminal_input="y\n", PATH=str(case.root))
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertTrue((case.root / "docker-installed").is_file())
+                self.assertTrue((case.install / ".env").is_file())
+                args = (case.root / "download").read_text().splitlines()
+                self.assertEqual(Path(args[0]).name, selected)
+                if selected == "wget":
+                    self.assertEqual(args[1:2] + args[3:], ["-qO", "https://get.docker.com"])
+                    destination = args[2]
+                else:
+                    self.assertEqual(args[1:5],
+                                     ["-q", "-fsSL", "https://get.docker.com", "-o"])
+                    destination = args[5]
+                self.assertFalse(Path(destination).exists())
+
+    def test_docker_bootstrap_download_failure_does_not_run_installer(self):
+        for tool in ("curl", "wget"):
+            with self.subTest(tool=tool):
+                case = InstallTest()
+                case.setUp()
+                self.addCleanup(case.doCleanups)
+                case.docker_bootstrap_tools((tool,))
+                result = case.run_script(terminal_input="\n", PATH=str(case.root), TEST_DOWNLOAD_EXIT="23")
+                self.assertEqual(result.returncode, 23, result.stderr)
+                self.assertFalse((case.root / "docker-installed").exists())
+                self.assertFalse(case.install.exists())
+                args = (case.root / "download").read_text().splitlines()
+                destination = args[2] if tool == "wget" else args[5]
+                self.assertFalse(Path(destination).exists())
+
+    def test_docker_bootstrap_requires_a_downloader(self):
+        self.docker_bootstrap_tools(())
+        result = self.run_script(terminal_input="yes\n", PATH=str(self.root))
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("请先安装 curl 或 wget", result.stderr)
+        self.assertFalse((self.root / "docker-installed").exists())
+        self.assertFalse(self.install.exists())
+
+    def test_docker_bootstrap_decline_and_status_do_not_download(self):
+        self.docker_bootstrap_tools(("curl", "wget"))
+        for action, answer in (("install", "n\n"), ("status", "y\n")):
+            with self.subTest(action=action):
+                result = self.run_script(action, terminal_input=answer, PATH=str(self.root))
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("请先安装 Docker", result.stderr)
+                self.assertFalse((self.root / "download").exists())
+                self.assertFalse((self.root / "docker-installed").exists())
+                self.assertFalse(self.install.exists())
 
     def test_without_host_curl(self):
         (self.root / "curl").unlink()

@@ -1,6 +1,7 @@
 package storage
 
 import (
+	"context"
 	"errors"
 	"io"
 	"net/http"
@@ -36,6 +37,7 @@ func TestDriveQuotaResponseBounds(t *testing.T) {
 		name, body string
 		failure    error
 		retry      bool
+		code       string
 	}{
 		{name: "exact response limit", body: quota + strings.Repeat(" ", maxResponse-len(quota)), retry: true},
 		{name: "over response limit", body: quota + strings.Repeat(" ", maxResponse+1-len(quota))},
@@ -53,8 +55,9 @@ func TestDriveQuotaResponseBounds(t *testing.T) {
 		{name: "malformed", body: `{`},
 		{name: "trailing JSON", body: quota + `{}`},
 		{name: "trailing text", body: quota + `trailing`},
-		{name: "partial response", body: quota[:len(quota)/2], failure: io.ErrUnexpectedEOF},
-		{name: "read failure after quota", body: quota, failure: io.ErrUnexpectedEOF},
+		{name: "partial response", body: quota[:len(quota)/2], failure: io.ErrUnexpectedEOF, retry: true, code: "network_error"},
+		{name: "read failure after quota", body: quota, failure: io.ErrUnexpectedEOF, retry: true, code: "network_error"},
+		{name: "attempt timeout", body: quota[:len(quota)/2], failure: context.DeadlineExceeded, retry: true, code: "timeout"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			body := &driveQuotaResponseBody{Reader: strings.NewReader(tc.body), failure: tc.failure}
@@ -63,6 +66,9 @@ func TestDriveQuotaResponseBounds(t *testing.T) {
 			wantCode := statusError(http.StatusForbidden).Error()
 			if tc.retry {
 				wantCode = "remote_temporary_error"
+			}
+			if tc.code != "" {
+				wantCode = tc.code
 			}
 			if !errors.As(err, &failure) || failure.code != wantCode || failure.retry != tc.retry {
 				t.Fatalf("unexpected response classification: %+v", err)

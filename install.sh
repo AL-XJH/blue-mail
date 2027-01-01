@@ -34,7 +34,7 @@ umask 077
 unset CDPATH
 
 REPO="AL-XJH/blue-mail"
-VERSION="${BLUE_MAIL_VERSION:-v1.6.4}"
+VERSION="${BLUE_MAIL_VERSION:-v1.6.5}"
 DIR="${BLUE_MAIL_DIR:-/opt/blue-mail}"
 if [[ $DIR != /* ]]; then DIR="./$DIR"; fi
 HTTP_PORT="${BLUE_MAIL_HTTP_PORT:-80}"
@@ -121,6 +121,17 @@ if (( $# > 1 )); then
 	fi
 fi
 
+fetch() { # url dest
+	if command -v curl >/dev/null 2>&1; then
+		# 与就绪检查一致，忽略用户配置中的额外 URL、输出和限额。
+		curl -q -fsSL "$1" -o "$2"
+	elif command -v wget >/dev/null 2>&1; then
+		wget -qO "$2" "$1"
+	else
+		die "请先安装 curl 或 wget（用于下载文件）"
+	fi
+}
+
 # CI 和容器可能有可读的 /dev/tty 节点，实际却没有控制终端。
 has_terminal() { ( : < /dev/tty ) 2>/dev/null; }
 
@@ -138,7 +149,7 @@ if ! command -v docker >/dev/null 2>&1; then
 		# 下载成功后才执行，避免网络中断时运行不完整的脚本。
 		docker_installer="$(mktemp)"
 		trap 'rm -f -- "$docker_installer"' EXIT
-		curl -q -fsSL https://get.docker.com -o "$docker_installer"
+		fetch https://get.docker.com "$docker_installer"
 		sh "$docker_installer"
 		rm -f -- "$docker_installer"
 		trap - EXIT
@@ -171,15 +182,6 @@ if [ -n "$SELF" ] && [ -f "$SELF" ]; then
 		SRC="${SCRIPT_DIR}/deploy"
 	fi
 fi
-
-fetch() { # url dest
-	if command -v curl >/dev/null 2>&1; then
-		# 与 Docker 安装及就绪检查一致，忽略用户配置中的额外 URL、输出和限额。
-		curl -q -fsSL "$1" -o "$2"
-	else
-		wget -qO "$2" "$1"
-	fi
-}
 
 if [[ $ACTION == status ]]; then
 	[[ -d $DIR ]] || die "未找到安装目录，请检查 BLUE_MAIL_DIR"

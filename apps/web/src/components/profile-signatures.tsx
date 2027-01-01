@@ -29,6 +29,7 @@ import {
   ProfilePageControls,
   MailboxSelect,
   ProfileRetryAlert,
+  profileActionIconClassName,
 } from "@/components/profile-fields"
 
 const pageSize = 20
@@ -321,7 +322,7 @@ export default function SignaturesSection({
                       <Button
                         variant="outline"
                         size="sm"
-                        className="min-w-0 max-w-full"
+                        className={"min-w-0 max-w-full " + profileActionIconClassName}
                         disabled={pending || unavailable}
                         onClick={() => onSetDefault(item.id)}
                       >
@@ -463,6 +464,7 @@ export default function SignaturesSection({
                 <Button
                   type="button"
                   variant="outline"
+                  className={profileActionIconClassName}
                   disabled={pending}
                   onClick={() => setEditor(null)}
                 >

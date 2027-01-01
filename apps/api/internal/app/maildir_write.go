@@ -564,6 +564,10 @@ func (a *App) moveMessageMaildirLocked(ctx context.Context, messageID, targetFol
 		state.IsRead,
 		state.IsStarred,
 	)
+	targetPath, err = a.maildirPathWithMovedKeywords(ctx, state.RawPath, targetPath)
+	if err != nil {
+		return err
+	}
 	moved := false
 	if filepath.Clean(targetPath) != filepath.Clean(state.RawPath) {
 		// 同上：rename 前先推 updated_at，避免 cleanup 在 raw_path 更新前介入。

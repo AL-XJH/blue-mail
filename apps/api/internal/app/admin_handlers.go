@@ -2232,7 +2232,11 @@ func apiMessageSearchLike(q string) (string, error) {
 	if err := validateMessageSearchQuery(q); err != nil {
 		return "", err
 	}
-	return apiMessageSearchLikePattern(q)
+	literal := unquoteMessageSearchField(q)
+	if q != "" && strings.TrimSpace(literal) == "" {
+		return "", errors.New("search query is empty")
+	}
+	return apiMessageSearchLikePattern(literal)
 }
 
 func apiMessageSearchLikePattern(literal string) (string, error) {
@@ -2246,17 +2250,22 @@ func apiMessageSearchLikePattern(literal string) (string, error) {
 
 // The recipient lists are JSON. Apply JSON escaping only to those columns,
 // so an encoded address in an attachment name or message body cannot match.
-func apiMessageSearchLikeFilter(q, like string) (string, []any, error) {
+func (a *App) apiMessageSearchLikeFilter(q, like string) (string, []any, error) {
+	q = unquoteMessageSearchField(q)
 	address, err := apiMessageSearchLikePattern(recipientSearchLiteral(q))
 	if err != nil {
 		return "", nil, err
 	}
-	const filter = `LOWER(m.subject) LIKE LOWER(?) ESCAPE '!'
+	decode := a.config().DBDriver == databaseDriverSQLite && recipientJSONMayMatch(q)
+	if decode {
+		address = like
+	}
+	filter := `LOWER(m.subject) LIKE LOWER(?) ESCAPE '!'
 		OR LOWER(m.from_addr) LIKE LOWER(?) ESCAPE '!'
 		OR LOWER(m.from_name) LIKE LOWER(?) ESCAPE '!'
-		OR (m.to_addrs NOT IN ('[]','null') AND LOWER(m.to_addrs) LIKE LOWER(?) ESCAPE '!')
-		OR (m.cc_addrs NOT IN ('[]','null') AND LOWER(m.cc_addrs) LIKE LOWER(?) ESCAPE '!')
-		OR (m.bcc_addrs NOT IN ('[]','null') AND LOWER(m.bcc_addrs) LIKE LOWER(?) ESCAPE '!')
+		OR (` + recipientLike("m.to_addrs", decode) + `)
+		OR (` + recipientLike("m.cc_addrs", decode) + `)
+		OR (` + recipientLike("m.bcc_addrs", decode) + `)
 		OR LOWER(m.recipient_addr) LIKE LOWER(?) ESCAPE '!'
 		OR LOWER(m.snippet) LIKE LOWER(?) ESCAPE '!'
 		OR LOWER(m.body_text) LIKE LOWER(?) ESCAPE '!'
@@ -2324,10 +2333,12 @@ func (a *App) handleAdminMessages(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if a.canUseMessageFTS(q) {
-			where = append(where, "(m.id IN (SELECT id FROM messages WHERE rowid IN (SELECT rowid FROM messages_fts WHERE messages_fts MATCH ?) UNION SELECT sa.message_id FROM attachments sa WHERE LOWER(sa.filename) LIKE LOWER(?) ESCAPE '!') OR LOWER(mb.address) LIKE LOWER(?) ESCAPE '!' OR LOWER(u.email) LIKE LOWER(?) ESCAPE '!')")
-			args = append(args, messageFTSLiteralQuery(q, adminSearchColumns), like, like, like)
+			filter, filterArgs := apiMessageSearchFTSFilter(q, like)
+			where = append(where, "(m.id IN ("+filter+") OR LOWER(mb.address) LIKE LOWER(?) ESCAPE '!' OR LOWER(u.email) LIKE LOWER(?) ESCAPE '!')")
+			args = append(args, filterArgs...)
+			args = append(args, like, like)
 		} else {
-			filter, filterArgs, err := apiMessageSearchLikeFilter(q, like)
+			filter, filterArgs, err := a.apiMessageSearchLikeFilter(q, like)
 			if err != nil {
 				badRequest(w, err)
 				return

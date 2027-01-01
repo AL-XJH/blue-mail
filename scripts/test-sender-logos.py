@@ -27,10 +27,10 @@ class SenderLogosTest(unittest.TestCase):
         self.logos.mkdir()
         (self.root / "base.json").write_text('{"domains":{"tmall.hk":"original"}}')
 
-    def merge(self, brands):
+    def merge(self, brands, *flags):
         (self.root / "logos.json").write_text(json.dumps(brands))
         subprocess.run([sys.executable, "-B", MERGE, "--base-map", "base.json", "--gb", ".",
-                        "--assets", "assets", "--out", "map.json", "--apply"],
+                        "--assets", "assets", "--out", "map.json", *flags, "--apply"],
                        cwd=self.root, check=True, stdout=subprocess.PIPE, timeout=10)
         return json.loads((self.root / "map.json").read_text())
 
@@ -105,6 +105,234 @@ class SenderLogosTest(unittest.TestCase):
         self.assertNotIn("ele.me", domains)
         self.assertEqual({p.name for p in self.assets.iterdir()},
                          {"gb-tmall.svg", "gb-trip-com.svg", "vlz-ctrip.svg"})
+
+    def test_aspect_ratio_is_independent_of_orientation(self):
+        ratio = runpy.run_path(str(MERGE))["svg_ratio"]
+        path = self.logos / "shape.svg"
+        for width, height, expected in ((20, 200, 10), (200, 20, 10),
+                                        (32, 56, 1.75), (56, 32, 1.75), (32, 32, 1)):
+            for attributes in (f'viewBox="0 0 {width} {height}"',
+                               f'width="{width}px" height="{height}px"'):
+                with self.subTest(attributes=attributes):
+                    path.write_text(f"<svg {attributes}/>")
+                    self.assertEqual(ratio(path), expected)
+
+    def test_merge_vlz_filters_tall_marks_before_upgrading_favicon(self):
+        base = {"domains": {"tmall.hk": "original"}}
+        expected_domains = dict(base["domains"])
+        expected_files = set()
+        for shape, width, height in (("tall", 20, 200), ("wide", 200, 20),
+                                     ("boundary-tall", 32, 56), ("boundary-wide", 56, 32)):
+            brand = self.root / "vlz" / shape
+            brand.mkdir(parents=True)
+            (brand / "index.md").write_text(
+                f"---\ntitle: Shape {shape}\nwebsite: https://{shape}.test/\n---\n"
+            )
+            (brand / f"{shape}-icon.svg").write_text(f'<svg viewBox="0 0 {width} {height}"/>')
+            base["domains"][f"{shape}.test"] = f"fav-{shape}"
+            (self.assets / f"fav-{shape}.png").write_bytes(b"previous favicon")
+            slug = f"vlz-{shape}" if shape.startswith("boundary-") else f"fav-{shape}"
+            expected_domains[f"{shape}.test"] = slug
+            expected_files.add(f"{slug}.svg" if slug.startswith("vlz-") else f"{slug}.png")
+        (self.root / "base.json").write_text(json.dumps(base))
+        flags = ("--vlz", "vlz", "--upgrade-favicons", "--report", "report.json")
+        for repeat in (False, True):
+            with self.subTest(repeat=repeat):
+                result = self.merge([], *flags)
+                self.assertEqual(result["domains"], expected_domains)
+                self.assertEqual(result["names"], {"shape boundary tall": "vlz-boundary-tall",
+                                                    "shape boundary wide": "vlz-boundary-wide"})
+                self.assertEqual({p.name for p in self.assets.iterdir()}, expected_files)
+                for shape in ("tall", "wide"):
+                    self.assertEqual((self.assets / f"fav-{shape}.png").read_bytes(), b"previous favicon")
+                report = json.loads((self.root / "report.json").read_text())
+                self.assertEqual(report["sources"]["vlz"]["square"], 2)
+                self.assertEqual(report["sources"]["vlz"]["skipped_wide"], 2)
+                self.assertEqual(report["added"]["upgraded_from_favicon"], 2)
+
+    def test_merge_vlz_uses_next_suitable_variant(self):
+        variants = {
+            "tile": {"icon": (20, 200), "tile": (32, 32), "official": (40, 40)},
+            "official": {"icon": (200, 20), "tile": (20, 200), "official": (32, 32)},
+            "icon": {"icon": (32, 56), "tile": (32, 32), "official": (40, 40)},
+        }
+        for chosen, shapes in variants.items():
+            brand = self.root / "vlz" / chosen
+            brand.mkdir(parents=True)
+            (brand / "index.md").write_text(
+                f"---\ntitle: Variant {chosen}\nwebsite: https://{chosen}.test/\n---\n"
+            )
+            for suffix, (width, height) in shapes.items():
+                (brand / f"{chosen}-{suffix}.svg").write_text(
+                    f'<svg viewBox="0 0 {width} {height}" id="{suffix}"/>'
+                )
+        result = self.merge([], "--vlz", "vlz", "--report", "report.json")
+        self.assertEqual(result["domains"], {"tmall.hk": "original", **{
+            f"{chosen}.test": f"vlz-{chosen}" for chosen in variants
+        }})
+        self.assertEqual(result["names"], {f"variant {chosen}": f"vlz-{chosen}" for chosen in variants})
+        self.assertEqual({p.name for p in self.assets.iterdir()}, {f"vlz-{chosen}.svg" for chosen in variants})
+        for chosen in variants:
+            expected = (self.root / "vlz" / chosen / f"{chosen}-{chosen}.svg").read_bytes()
+            self.assertEqual((self.assets / f"vlz-{chosen}.svg").read_bytes(), expected)
+        stats = json.loads((self.root / "report.json").read_text())["sources"]["vlz"]
+        self.assertEqual((stats["square"], stats["skipped_wide"]), (3, 0))
+
+    def test_merge_all_other_vector_sources_filter_tall_marks(self):
+        svg = b'<svg viewBox="0 0 20 200"/>'
+        remote, requests = self.serve_svg_sources({
+            "/logotyp.svg": svg, "/icons/portrait/default.svg": svg, "/portrait.svg": svg,
+        })
+        (self.logos / "portrait.svg").write_bytes(svg)
+        (self.root / "logos.json").write_text(json.dumps([
+            {"name": "GB Portrait", "shortname": "portrait", "url": "https://gbportrait.test"},
+        ]))
+        library = self.root / "svglogo"
+        (library / "src/data").mkdir(parents=True)
+        (library / "static").mkdir()
+        (library / "static/portrait.svg").write_bytes(svg)
+        (library / "src/data/svgs.ts").write_text(
+            'export const svgs = [\n  {\n    title: "SVGLogo Portrait",\n'
+            '    url: "https://svglogoportrait.test",\n    route: "/portrait.svg",\n  },\n]\n'
+        )
+        (self.root / "logotyp.json").write_text(json.dumps({"rows": {
+            "logotypportrait.test": {"slug": "portrait", "brand": "LogotypPortrait",
+                                     "svg": remote + "/logotyp.svg"},
+        }}))
+        thesvg = [{"slug": "portrait", "title": "TheSVG Portrait", "url": "https://thesvgportrait.test"}]
+        svgl = [{"route": "/portrait.svg", "title": "SVGL Portrait", "url": "https://svglportrait.test"}]
+        domains = {"tmall.hk": "original", **{f"{source}portrait.test": f"fav-{source}portrait"
+                   for source in ("gb", "svglogo", "logotyp", "thesvg", "svgl")}}
+        (self.root / "base.json").write_text(json.dumps({"domains": domains}))
+        for slug in domains.values():
+            if slug.startswith("fav-"):
+                (self.assets / f"{slug}.png").write_bytes(b"previous favicon")
+        original = {p.name: p.read_bytes() for p in self.assets.iterdir()}
+        for mode in ("dry run", "download", "reuse"):
+            with self.subTest(mode=mode):
+                requests.clear()
+                if mode == "reuse":
+                    for prefix in ("lg", "ts", "svgl"):
+                        (self.assets / f"{prefix}-portrait.svg").write_bytes(svg)
+                flags = ["--gb", ".", "--svglogo", "svglogo", "--logotyp-json", "logotyp.json",
+                         "--upgrade-favicons"]
+                if mode != "dry run":
+                    flags.append("--apply")
+                if mode == "reuse":
+                    flags.append("--reuse-downloaded")
+                result, sources = self.merge_remote_sources(remote, thesvg, svgl, *flags)
+                if mode == "dry run":
+                    self.assertIsNone(result)
+                else:
+                    self.assertEqual(result, {"version": 2, "domains": domains, "names": {}})
+                self.assertEqual({p.name: p.read_bytes() for p in self.assets.iterdir()}, original)
+                for source in ("gb", "svglogo", "logotyp", "thesvg", "svgl"):
+                    self.assertEqual(sources[source]["skipped_wide"], 1, source)
+                report = json.loads((self.root / "report.json").read_text())
+                self.assertEqual(report["added"]["upgraded_from_favicon"], 0)
+                self.assertCountEqual(requests, [] if mode == "reuse" else [
+                    "/logotyp.svg", "/icons/portrait/default.svg", "/portrait.svg",
+                ])
+
+    def favicon_conflict_sources(self):
+        brand = self.root / "vlz" / "alpha"
+        brand.mkdir(parents=True)
+        (brand / "index.md").write_text(
+            "---\ntitle: Alpha\nwebsite: https://shared.test/\n---\n"
+        )
+        (brand / "alpha-icon.svg").write_text('<svg viewBox="0 0 32 32"/>')
+        (self.logos / "beta.svg").write_text('<svg viewBox="0 0 32 32"/>')
+        (self.root / "favicons.json").write_text(
+            json.dumps({"shared.test": "fav-shared", "fallback.test": "fav-fallback"})
+        )
+        for slug in ("fav-shared", "fav-fallback"):
+            (self.assets / f"{slug}.svg").write_text(f'<svg id="{slug}"/>')
+        return [{"name": "Beta", "shortname": "beta", "url": "https://shared.test/"}]
+
+    def test_merge_ambiguous_vectors_preserves_favicon_fallback(self):
+        brands = self.favicon_conflict_sources()
+        flags = ("--vlz", "vlz", "--favicons-json", "favicons.json", "--report", "report.json")
+        expected_domains = {"tmall.hk": "original", "shared.test": "fav-shared",
+                            "fallback.test": "fav-fallback"}
+        expected_files = {"vlz-alpha.svg", "gb-beta.svg", "fav-shared.svg", "fav-fallback.svg"}
+        for mode in ("initial", "repeat", "reuse output as base", "upgrade output as base"):
+            with self.subTest(mode=mode):
+                if mode.endswith("as base"):
+                    (self.root / "base.json").write_bytes((self.root / "map.json").read_bytes())
+                extra_flags = ["--upgrade-favicons"] if mode == "upgrade output as base" else []
+                result = self.merge(brands, *flags, *extra_flags)
+                self.assertEqual(result["domains"], expected_domains)
+                self.assertEqual(result["names"], {"alpha": "vlz-alpha", "beta": "gb-beta"})
+                self.assertEqual({p.name for p in self.assets.iterdir()}, expected_files)
+                self.assertEqual((self.assets / "fav-shared.svg").read_text(), '<svg id="fav-shared"/>')
+                self.assertEqual((self.assets / "fav-fallback.svg").read_text(), '<svg id="fav-fallback"/>')
+                report = json.loads((self.root / "report.json").read_text())
+                self.assertEqual(report["added"]["upgraded_from_favicon"], 0)
+
+    def test_merge_ambiguous_vectors_dry_run_plans_favicon_without_changes(self):
+        brands = self.favicon_conflict_sources()
+        (self.root / "logos.json").write_text(json.dumps(brands))
+        original_assets = {p.name: p.read_bytes() for p in self.assets.iterdir()}
+        subprocess.run([sys.executable, "-B", MERGE, "--base-map", "base.json", "--gb", ".",
+                        "--vlz", "vlz", "--favicons-json", "favicons.json", "--assets", "assets",
+                        "--out", "map.json", "--report", "report.json"],
+                       cwd=self.root, check=True, stdout=subprocess.PIPE, timeout=10)
+        report = json.loads((self.root / "report.json").read_text())
+        self.assertEqual(report["added_all"], {"shared.test": "fav-shared",
+                                               "fallback.test": "fav-fallback"})
+        self.assertEqual({p.name: p.read_bytes() for p in self.assets.iterdir()}, original_assets)
+        self.assertFalse((self.root / "map.json").exists())
+
+    def test_merge_favicon_fallback_preserves_vector_and_base_precedence(self):
+        (self.root / "favicons.json").write_text(json.dumps({
+            "vector.test": "fav-vector", "existing.test": "fav-existing-new",
+            "upgrade.test": "fav-upgrade-new", "tmall.hk": "fav-tmall",
+        }))
+        (self.root / "base.json").write_text(json.dumps({"domains": {
+            "tmall.hk": "original", "existing.test": "fav-existing-old",
+            "upgrade.test": "fav-upgrade-old",
+        }}))
+        (self.logos / "brand.svg").write_text('<svg viewBox="0 0 32 32"/>')
+        brands = [{"name": "Brand", "shortname": "brand", "url": f"https://{dom}/"}
+                  for dom in ("vector.test", "upgrade.test")]
+        flags = ("--favicons-json", "favicons.json", "--report", "report.json")
+        for upgrade in (False, True):
+            with self.subTest(upgrade=upgrade):
+                for slug in ("fav-vector", "fav-existing-new", "fav-upgrade-new", "fav-tmall",
+                             "fav-existing-old", "fav-upgrade-old"):
+                    (self.assets / f"{slug}.svg").write_text('<svg/>')
+                extra_flags = ["--upgrade-favicons"] if upgrade else []
+                result = self.merge(brands, *flags, *extra_flags)
+                self.assertEqual(result["domains"], {
+                    "tmall.hk": "original", "existing.test": "fav-existing-old",
+                    "upgrade.test": "gb-brand" if upgrade else "fav-upgrade-old",
+                    "vector.test": "gb-brand",
+                })
+                expected_files = {"fav-existing-old.svg", "gb-brand.svg"}
+                if not upgrade:
+                    expected_files.add("fav-upgrade-old.svg")
+                self.assertEqual({p.name for p in self.assets.iterdir()}, expected_files)
+                report = json.loads((self.root / "report.json").read_text())
+                self.assertEqual(report["added"]["upgraded_from_favicon"], int(upgrade))
+
+    def test_merge_favicon_fallback_requires_installed_image(self):
+        favicons = {}
+        for ext in ("svg", "png", "ico", "PNG"):
+            slug = f"fav-present-{ext}"
+            favicons[f"present-{ext.lower() if ext != 'PNG' else 'upper'}.test"] = slug
+            (self.assets / f"{slug}.{ext}").write_bytes(b"installed image")
+        favicons.update({"missing.test": "fav-missing", "text.test": "fav-text",
+                         "directory.test": "fav-directory"})
+        (self.assets / "fav-text.txt").write_text("not an image")
+        (self.assets / "fav-directory.svg").mkdir()
+        (self.root / "favicons.json").write_text(json.dumps(favicons))
+        result = self.merge([], "--favicons-json", "favicons.json")
+        self.assertEqual(result["domains"], {"tmall.hk": "original", **{
+            dom: slug for dom, slug in favicons.items() if dom.startswith("present-")
+        }})
+        for dom, slug in result["domains"].items():
+            if dom != "tmall.hk":
+                self.assertEqual(next(self.assets.glob(f"{slug}.*")).read_bytes(), b"installed image")
 
     def test_vlz_quoted_websites_match_unquoted_domains(self):
         brand = self.root / "vlz" / "sample-brand"
@@ -253,6 +481,166 @@ class SenderLogosTest(unittest.TestCase):
         result = self.merge([{"name": "Unrelated", "shortname": "../unrelated", "url": "https://unrelated.test"}])
         self.assertNotIn("unrelated.test", result["domains"])
         self.assertEqual(list(self.assets.iterdir()), [])
+
+    def serve_svg_sources(self, replies):
+        requests = []
+
+        class Provider(BaseHTTPRequestHandler):
+            def do_GET(self):
+                requests.append(self.path)
+                data = replies.get(self.path)
+                if data is None:
+                    self.send_error(404)
+                    return
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(data)
+
+            def log_message(self, *args):
+                pass
+
+        server = HTTPServer(("127.0.0.1", 0), Provider)
+        self.addCleanup(server.server_close)
+        thread = threading.Thread(target=server.serve_forever, args=(0.02,), daemon=True)
+        thread.start()
+        self.addCleanup(thread.join, 5)
+        self.addCleanup(server.shutdown)
+        return f"http://127.0.0.1:{server.server_port}", requests
+
+    def merge_remote_sources(self, remote, thesvg, svgl, *flags):
+        (self.root / "icons.json").write_text(json.dumps(thesvg))
+        (self.root / "svgs.ts").write_text("[\n" + "".join(
+            "  {\n" + "".join(f"    {key}: {json.dumps(value)},\n" for key, value in row.items())
+            + "  },\n" for row in svgl
+        ) + "]\n")
+        subprocess.run([sys.executable, "-B", MERGE, "--base-map", "base.json",
+                        "--assets", "assets", "--thesvg-json", "icons.json",
+                        "--thesvg-remote", remote, "--svgl-ts", "svgs.ts",
+                        "--svgl-remote", remote, "--out", "map.json",
+                        "--report", "report.json", *flags],
+                       cwd=self.root, check=True, stdout=subprocess.PIPE, timeout=10,
+                       env=dict(os.environ, no_proxy="127.0.0.1"))
+        output = self.root / "map.json"
+        payload = json.loads(output.read_text()) if output.exists() else None
+        return payload, json.loads((self.root / "report.json").read_text())["sources"]
+
+    def test_merge_shared_download_preserves_all_domains_and_names(self):
+        svg = b'<svg viewBox="0 0 32 32"/>'
+        remote, requests = self.serve_svg_sources({
+            "/icons/shared/default.svg": svg, "/marks/shared.svg": svg,
+        })
+        thesvg = [
+            {"slug": "shared", "title": "Shared Alias", "url": "https://one.test"},
+            {"slug": "shared", "title": "Shared Two", "url": "https://two.test"},
+            {"slug": "shared", "title": "Shared One", "url": "https://one.test"},
+            {"slug": "shared", "title": "Base Label", "url": "https://tmall.hk"},
+        ]
+        svgl = [
+            {"route": "/marks/shared.svg", "title": "Shared Remote Alias", "url": "https://three.test"},
+            {"route": "marks/shared.svg", "title": "Shared Four", "url": "https://four.test"},
+            {"route": "/marks/shared.svg", "title": "Shared Three", "url": "https://three.test"},
+            {"route": "/marks/shared.svg", "title": "Base Label", "url": "https://tmall.hk"},
+        ]
+        expected = {
+            "version": 2,
+            "domains": {"tmall.hk": "original", "one.test": "ts-shared", "two.test": "ts-shared",
+                        "three.test": "svgl-shared", "four.test": "svgl-shared"},
+            "names": {"shared one": "ts-shared", "shared two": "ts-shared",
+                      "shared three": "svgl-shared", "shared four": "svgl-shared",
+                      "shared alias": "ts-shared", "shared remote alias": "svgl-shared"},
+        }
+        for reverse, reuse in ((False, False), (True, True), (True, False)):
+            with self.subTest(reverse=reverse, reuse=reuse):
+                requests.clear()
+                flags = ["--apply", *(["--reuse-downloaded"] if reuse else [])]
+                result, stats = self.merge_remote_sources(remote, thesvg[::-1] if reverse else thesvg,
+                                                         svgl[::-1] if reverse else svgl, *flags)
+                self.assertEqual(result, expected)
+                self.assertCountEqual(requests, [] if reuse else [
+                    "/icons/shared/default.svg", "/marks/shared.svg",
+                ])
+                for source in ("thesvg", "svgl"):
+                    self.assertEqual(stats[source]["usable"], 1)
+                    self.assertEqual(stats[source]["cached"], int(reuse))
+                    self.assertEqual(stats[source]["covered_by_base"], 1)
+                self.assertEqual({p.name for p in self.assets.iterdir()}, {"ts-shared.svg", "svgl-shared.svg"})
+                for path in self.assets.iterdir():
+                    self.assertEqual(path.read_bytes(), svg)
+
+    def test_merge_same_filename_in_distinct_paths_keeps_each_asset(self):
+        replies = {path: f'<svg viewBox="0 0 32 32" id="{i}"/>'.encode()
+                   for i, path in enumerate(("/one/mark.svg", "/two/mark.svg", "/mark.svg", "/unique.svg"))}
+        remote, requests = self.serve_svg_sources(replies)
+        svgl = [
+            {"route": path, "title": f"Path Brand {i}", "url": f"https://brand{i}.test"}
+            for i, path in enumerate(replies)
+        ]
+        svgl.append({"route": "one/mark.svg", "title": "Path Alias", "url": "https://alias.test"})
+        legacy = self.assets / "svgl-mark.svg"
+        legacy.write_bytes(b'<svg viewBox="0 0 32 32" id="previous"/>')
+        result, _ = self.merge_remote_sources(remote, [], svgl, "--reuse-downloaded")
+        self.assertIsNone(result)
+        self.assertEqual(list(self.assets.iterdir()), [legacy])
+        self.assertEqual(legacy.read_bytes(), b'<svg viewBox="0 0 32 32" id="previous"/>')
+        self.assertCountEqual(requests, replies)
+        original = None
+        for reverse, reuse in ((False, True), (True, True), (True, False)):
+            with self.subTest(reverse=reverse, reuse=reuse):
+                requests.clear()
+                flags = ["--apply", *(["--reuse-downloaded"] if reuse else [])]
+                result, stats = self.merge_remote_sources(remote, [], svgl[::-1] if reverse else svgl, *flags)
+                if original is None:
+                    original = result
+                self.assertEqual(result, original)
+                self.assertEqual(result["domains"]["tmall.hk"], "original")
+                slugs = []
+                for i, (path, data) in enumerate(replies.items()):
+                    slug = result["domains"][f"brand{i}.test"]
+                    slugs.append(slug)
+                    self.assertEqual(result["names"][f"path brand {i}"], slug)
+                    self.assertEqual((self.assets / f"{slug}.svg").read_bytes(), data)
+                self.assertEqual(len(set(slugs)), len(replies))
+                self.assertEqual(result["domains"]["alias.test"], slugs[0])
+                self.assertEqual(result["names"]["path alias"], slugs[0])
+                self.assertEqual(slugs[-1], "svgl-unique")
+                self.assertFalse(legacy.exists())
+                self.assertEqual({p.stem for p in self.assets.iterdir()}, set(slugs))
+                self.assertCountEqual(requests, [] if reverse and reuse else replies)
+                self.assertEqual(stats["svgl"]["usable"], len(replies))
+                self.assertEqual(stats["svgl"]["cached"], len(replies) if reverse and reuse else 0)
+
+    def test_merge_same_filename_preserves_asset_for_existing_base_domain(self):
+        previous = b'<svg viewBox="0 0 32 32" id="previous"/>'
+        current = b'<svg viewBox="0 0 32 32" id="current"/>'
+        remote, requests = self.serve_svg_sources({
+            "/previous/mark.svg": previous, "/current/mark.svg": current,
+        })
+        base = {"domains": {"previous.test": "svgl-mark"}, "names": {"previous brand": "svgl-mark"}}
+        (self.root / "base.json").write_text(json.dumps(base))
+        (self.assets / "svgl-mark.svg").write_bytes(previous)
+        entries = [
+            {"route": "/previous/mark.svg", "title": "Previous Brand", "url": "https://previous.test"},
+            {"route": "/current/mark.svg", "title": "Current Brand", "url": "https://current.test"},
+        ]
+        original = None
+        for reverse in (False, True):
+            with self.subTest(reverse=reverse):
+                requests.clear()
+                result, stats = self.merge_remote_sources(remote, [], entries[::-1] if reverse else entries,
+                                                         "--apply", "--reuse-downloaded")
+                if original is None:
+                    original = result
+                self.assertEqual(result, original)
+                self.assertEqual(result["domains"]["previous.test"], "svgl-mark")
+                self.assertEqual(result["names"]["previous brand"], "svgl-mark")
+                self.assertEqual((self.assets / "svgl-mark.svg").read_bytes(), previous)
+                slug = result["domains"]["current.test"]
+                self.assertNotEqual(slug, "svgl-mark")
+                self.assertEqual(result["names"]["current brand"], slug)
+                self.assertEqual((self.assets / f"{slug}.svg").read_bytes(), current)
+                self.assertCountEqual(requests, [] if reverse else ["/current/mark.svg"])
+                self.assertEqual(stats["svgl"]["covered_by_base"], 1)
+                self.assertEqual(stats["svgl"]["cached"], int(reverse))
 
     def test_reuse_installed_downloads_and_refresh_misses_only(self):
         requests = []

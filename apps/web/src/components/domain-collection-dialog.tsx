@@ -1,12 +1,18 @@
 import { adminApi } from "@/lib/admin-api"
 import { memo, useMemo, useRef, useState, type RefObject } from "react"
 import { useIsMutating, useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
+import { Inbox, Save } from "lucide-react"
 import { uiText, useLanguage } from "@/lib/language"
 import { ApiError, errorMessage } from "@/lib/ui-errors"
 import { authSessionGeneration } from "@/lib/auth-session"
 import { refreshAfterWrite } from "@/lib/query-cache"
-import { isComposing } from "@/lib/utils"
-import { AdminRetryAlert, AdminRetryButton } from "@/components/admin-fields"
+import { cn, isComposing } from "@/lib/utils"
+import { ActionLabel } from "@/components/action-label"
+import {
+  AdminRetryAlert,
+  AdminRetryButton,
+  adminActionIconClassName,
+} from "@/components/admin-fields"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
@@ -73,8 +79,12 @@ export function DomainCollectionDialog({
       }}
     >
       <DialogTrigger asChild>
-        <Button size="sm" variant="outline">
-          {uiText("统一收件")}
+        <Button
+          size="sm"
+          variant="outline"
+          className={cn("min-w-0 max-w-full", adminActionIconClassName)}
+        >
+          <ActionLabel icon={Inbox}>{uiText("统一收件")}</ActionLabel>
         </Button>
       </DialogTrigger>
       <DialogContent
@@ -355,8 +365,15 @@ function CollectionForm({
       )}
       {savedTargetMailboxId && <DeliveryJobs mailboxId={savedTargetMailboxId} />}
       <DialogFooter>
-        <Button type="submit" disabled={blocked}>
-          {save.isPending ? uiText("保存中...") : uiText("保存")}
+        <Button
+          type="submit"
+          className="min-w-0 max-w-full"
+          disabled={blocked}
+          aria-busy={save.isPending}
+        >
+          <ActionLabel icon={Save} pendingText={save.isPending ? uiText("保存中...") : undefined}>
+            {uiText("保存")}
+          </ActionLabel>
         </Button>
       </DialogFooter>
     </form>

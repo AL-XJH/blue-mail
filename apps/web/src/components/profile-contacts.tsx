@@ -19,6 +19,7 @@ import { Button } from "@/components/ui/button"
 import { contactProblems } from "@/lib/profile-contact-input"
 import { sameContact } from "@/lib/profile-contact"
 import { contactsToVCard, singleLineContactName } from "@/lib/contact-vcard"
+import { cn } from "@/lib/utils"
 import { PaginationBar } from "@/components/ui/pagination-bar"
 import { Checkbox } from "@/components/ui/checkbox"
 import { Label } from "@/components/ui/label"
@@ -34,7 +35,12 @@ import {
   DialogTrigger,
 } from "@/components/ui/dialog"
 import { ConfirmDialog } from "@/components/confirm-dialog"
-import { Field, EmptyState, ProfileRetryAlert } from "@/components/profile-fields"
+import {
+  Field,
+  EmptyState,
+  ProfileRetryAlert,
+  profileActionIconClassName,
+} from "@/components/profile-fields"
 
 const ContactImport = React.lazy(() => import("@/components/profile-contact-import"))
 const contactsPerPage = 50
@@ -189,7 +195,7 @@ export default function ContactsSection({
                   type="button"
                   size="sm"
                   variant="outline"
-                  className="min-w-0 max-w-full"
+                  className={cn("min-w-0 max-w-full", profileActionIconClassName)}
                   disabled={actionsDisabled}
                 >
                   <ActionLabel icon={Upload}>{uiText("导入 vCard")}</ActionLabel>
@@ -249,10 +255,10 @@ export default function ContactsSection({
               disabled={actionsDisabled || (!selected.length && !matches.length)}
             />
           </div>
-          <div className="relative">
+          <div className="group/search relative">
             <Search
-              aria-hidden
-              className="pointer-events-none absolute left-3 top-1/2 size-4 -translate-y-1/2 text-icon-muted"
+              aria-hidden="true"
+              className="pointer-events-none absolute left-3 top-1/2 size-4 -translate-y-1/2 text-icon-muted transition-colors group-hover/search:text-icon-hover group-focus-within/search:text-icon-hover"
             />
             <Input
               ref={searchInput}
@@ -315,7 +321,7 @@ export default function ContactsSection({
                       type="button"
                       size="sm"
                       variant="ghost"
-                      className="min-w-0 max-w-full"
+                      className={cn("min-w-0 max-w-full", profileActionIconClassName)}
                       disabled={actionsDisabled}
                       onClick={() => selectContacts(matches, !allMatched)}
                     >
@@ -334,7 +340,10 @@ export default function ContactsSection({
                     type="button"
                     size="sm"
                     variant={reviewing ? "secondary" : "ghost"}
-                    className="min-w-0 max-w-full forced-colors:aria-pressed:underline"
+                    className={cn(
+                      "min-w-0 max-w-full forced-colors:aria-pressed:underline",
+                      profileActionIconClassName
+                    )}
                     aria-pressed={reviewing}
                     onClick={() => {
                       setOnlySelected(!reviewing)
@@ -347,7 +356,7 @@ export default function ContactsSection({
                     type="button"
                     variant="outline"
                     size="sm"
-                    className="ml-auto min-w-0 max-w-full"
+                    className={cn("ml-auto min-w-0 max-w-full", profileActionIconClassName)}
                     disabled={actionsDisabled}
                     onClick={() => onCopy(selectedEmails)}
                   >
@@ -359,7 +368,7 @@ export default function ContactsSection({
                     type="button"
                     variant="ghost"
                     size="sm"
-                    className="min-w-0 max-w-full"
+                    className={cn("min-w-0 max-w-full", profileActionIconClassName)}
                     onClick={() => setSelectedIds(new Set())}
                   >
                     <ActionLabel icon={X}>{uiText("清空选择")}</ActionLabel>
@@ -445,7 +454,7 @@ export default function ContactsSection({
                       type="button"
                       variant="outline"
                       size="sm"
-                      className="max-w-full"
+                      className={cn("max-w-full", profileActionIconClassName)}
                       onClick={() => setEditing(latest)}
                     >
                       <ActionLabel icon={PencilLine}>{uiText("已核对，继续编辑")}</ActionLabel>
@@ -681,7 +690,12 @@ function ContactForm({
         )}
         <div className="flex min-w-0 flex-wrap justify-end gap-2 [&>button]:min-w-0 [&>button]:max-w-full">
           {onCancel && (
-            <Button type="button" variant="outline" onClick={onCancel}>
+            <Button
+              type="button"
+              variant="outline"
+              className={profileActionIconClassName}
+              onClick={onCancel}
+            >
               <ActionLabel icon={X}>{uiText("取消")}</ActionLabel>
             </Button>
           )}
@@ -689,7 +703,7 @@ function ContactForm({
             <Button
               type="button"
               variant="outline"
-              className={item ? undefined : "w-full"}
+              className={cn(profileActionIconClassName, !item && "w-full")}
               onClick={onRetry}
             >
               <ActionLabel icon={RotateCcw}>{uiText("无法核对邮箱，重新加载联系人")}</ActionLabel>
@@ -765,7 +779,7 @@ function ExportContacts({
           type="button"
           variant="outline"
           size="sm"
-          className="min-w-0 max-w-full"
+          className={cn("min-w-0 max-w-full", profileActionIconClassName)}
           disabled={disabled}
         >
           <ActionLabel icon={Download}>{uiText(selected ? "导出已选" : "导出")}</ActionLabel>
@@ -812,7 +826,12 @@ function ExportContacts({
           </p>
         )}
         <DialogFooter className="[&>button]:min-w-0">
-          <Button type="button" variant="outline" onClick={() => review(false)}>
+          <Button
+            type="button"
+            variant="outline"
+            className={profileActionIconClassName}
+            onClick={() => review(false)}
+          >
             <ActionLabel icon={X}>{uiText("取消")}</ActionLabel>
           </Button>
           {changed ? (

@@ -315,8 +315,11 @@ function ShareUserSearch({
   })
   return (
     <Field label={uiText("站内用户")}>
-      <div className="relative">
-        <Search className="pointer-events-none absolute left-3 top-2.5 h-4 w-4 text-muted-foreground" />
+      <div className="group/search relative">
+        <Search
+          aria-hidden="true"
+          className="pointer-events-none absolute left-3 top-1/2 size-4 -translate-y-1/2 text-icon-muted transition-colors group-hover/search:text-icon-hover group-focus-within/search:text-icon-hover"
+        />
         <Input
           value={userQuery}
           onChange={(event) => {
@@ -871,10 +874,10 @@ const ShareHistory = React.memo(function ShareHistory({
   return (
     <>
       <div className="grid grid-cols-2 items-center gap-2 md:grid-cols-[minmax(0,1fr)_9rem_9rem]">
-        <div className="relative col-span-2 md:col-span-1">
+        <div className="group/search relative col-span-2 md:col-span-1">
           <Search
             aria-hidden="true"
-            className="pointer-events-none absolute left-3 top-1/2 size-4 -translate-y-1/2 text-muted-foreground"
+            className="pointer-events-none absolute left-3 top-1/2 size-4 -translate-y-1/2 text-icon-muted transition-colors group-hover/search:text-icon-hover group-focus-within/search:text-icon-hover"
           />
           <Input
             ref={search}

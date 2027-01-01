@@ -381,7 +381,18 @@ func (a *App) handleTelegramCallback(ctx context.Context, settings telegramSetti
 	}
 	card, payload, err := a.telegramOutboxContent(ctx, settings, outboxID, cb.Message.Chat, cb.Message.MessageID)
 	if err != nil {
-		a.sendTelegramPlain(ctx, token, chatID, "这条推送已经找不到了")
+		text := "暂时无法读取这条推送，请稍后重试。"
+		if errors.Is(err, sql.ErrNoRows) {
+			text = "这条推送已经找不到了"
+		} else {
+			var syntaxError *json.SyntaxError
+			var typeError *json.UnmarshalTypeError
+			if errors.As(err, &syntaxError) || errors.As(err, &typeError) {
+				text = "这条推送内容无法解析，请在网页端查看邮件。"
+			}
+			a.log.Warn("Telegram callback content read failed", "outbox", outboxID, "error", err)
+		}
+		a.sendTelegramPlain(ctx, token, chatID, text)
 		return
 	}
 	var text string
@@ -502,7 +513,13 @@ func (a *App) telegramPreviewFlags(ctx context.Context, settings telegramSetting
 	}
 	scope.where += " AND " + flagAccountSQL + "=?"
 	scope.args = append(scope.args, target.accountID)
-	return target, a.persistScopedFlagsLocked(ctx, target.id, state, target.read, target.starred, &scope)
+	if err := a.persistScopedFlagsLocked(ctx, target.id, state, target.read, target.starred, &scope); err != nil {
+		return target, err
+	}
+	if target.read != state.IsRead || target.starred != state.IsStarred {
+		a.publishSyncEventForMailboxes(ctx, []string{state.MailboxID})
+	}
+	return target, nil
 }
 
 func (target telegramFlagTarget) syncRemote(ctx context.Context, a *App, flag string) {
@@ -589,6 +606,15 @@ func (a *App) telegramReplyOutboxTarget(ctx context.Context, userID, chatID stri
 	return mailboxID, messageID, nil
 }
 
+func (a *App) sendTelegramReplyLookupError(ctx context.Context, token, chatID string, err error, notFoundText string) {
+	text := notFoundText
+	if !errors.Is(err, sql.ErrNoRows) {
+		a.log.Warn("Telegram reply lookup failed", "error", err)
+		text = "暂时无法读取原邮件，请稍后重试回复同一条推送。"
+	}
+	a.sendTelegramPlain(ctx, token, chatID, text)
+}
+
 // RFC 5322 §3.6.4：回信的直接父级是被回复的邮件。原信无 References
 // 且仅有一个 In-Reply-To 时，才用它补齐祖先。
 func telegramReplyHeaders(originalID, parent, references string) (string, string) {
@@ -616,8 +642,7 @@ func (a *App) handleTelegramReply(ctx context.Context, settings telegramSettings
 	chatID := strconv.FormatInt(msg.Chat.ID, 10)
 	mailboxID, messageID, err := a.telegramReplyOutboxTarget(ctx, settings.UserID, chatID, msg.ReplyToMessage.MessageID)
 	if err != nil {
-		a.log.Warn("Telegram reply target not found", "error", err, "chat_id", chatID, "reply_message_id", msg.ReplyToMessage.MessageID)
-		a.sendTelegramPlain(ctx, token, chatID, "没找到这条推送对应的邮件，请直接回复最新一条推送。")
+		a.sendTelegramReplyLookupError(ctx, token, chatID, err, "没找到这条推送对应的邮件，请直接回复最新一条推送。")
 		return
 	}
 	user, err := a.userByID(ctx, settings.UserID)
@@ -627,7 +652,7 @@ func (a *App) handleTelegramReply(ctx context.Context, settings telegramSettings
 	}
 	mailbox, err := a.mailboxForUserByID(ctx, user.ID, mailboxID)
 	if err != nil {
-		a.sendTelegramPlain(ctx, token, chatID, "原邮箱已不存在，无法回复。")
+		a.sendTelegramReplyLookupError(ctx, token, chatID, err, "原邮箱已不存在，无法回复。")
 		return
 	}
 	// 地址与会话头必须来自推送所属邮箱里的同一封原信。
@@ -635,7 +660,7 @@ func (a *App) handleTelegramReply(ctx context.Context, settings telegramSettings
 	if err := a.db.QueryRowContext(ctx, `SELECT from_addr,COALESCE(reply_to,''),subject,message_id,
 		COALESCE(in_reply_to,''),COALESCE(msg_references,'') FROM messages WHERE id=? AND mailbox_id=?`,
 		messageID, mailbox.ID).Scan(&fromAddr, &replyTo, &subject, &originalID, &parent, &references); err != nil {
-		a.sendTelegramPlain(ctx, token, chatID, "原邮件已不存在，无法回复。")
+		a.sendTelegramReplyLookupError(ctx, token, chatID, err, "原邮件已不存在，无法回复。")
 		return
 	}
 	if strings.TrimSpace(replyTo) != "" {
@@ -689,7 +714,10 @@ func (a *App) telegramOutboxContent(ctx context.Context, settings telegramSettin
 		return "", telegramNotificationPayload{}, sql.ErrNoRows
 	}
 	user, err := a.userByID(ctx, settings.UserID)
-	if err != nil || !canReceiveTelegramMail(user) {
+	if err != nil {
+		return "", telegramNotificationPayload{}, err
+	}
+	if !canReceiveTelegramMail(user) {
 		return "", telegramNotificationPayload{}, sql.ErrNoRows
 	}
 	var payload telegramNotificationPayload

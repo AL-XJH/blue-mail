@@ -447,10 +447,29 @@ func TestInlineImageMigrationAttachmentReads(t *testing.T) {
 	}
 }
 
+func TestInlineImageMigrationCompletesWithoutCandidates(t *testing.T) {
+	a := newTestApp(t)
+	stopTestWorkers(a)
+	ctx := t.Context()
+	for _, root := range []string{"", "   "} {
+		a.updateConfig(func(c *Config) { c.MaildirRoot = root })
+		if _, err := a.db.ExecContext(ctx, `DELETE FROM system_settings WHERE key=?`, inlineImageMigrationMarker); err != nil {
+			t.Fatal(err)
+		}
+		if err := a.migrateInlineImageContentIDs(ctx); err != nil {
+			t.Fatalf("migration without candidates, root=%q: %v", root, err)
+		}
+		var marker string
+		if err := a.db.QueryRowContext(ctx, `SELECT value FROM system_settings WHERE key=?`, inlineImageMigrationMarker).Scan(&marker); err != nil || marker != "v1" {
+			t.Fatalf("marker without candidates, root=%q: %q err=%v", root, marker, err)
+		}
+	}
+}
+
 func TestInlineImageMigrationDefersWhenMaildirRootUnavailable(t *testing.T) {
 	const legacy = `<p>Legacy image</p><img alt="logo">`
 	const cid = "logo@example.test"
-	for _, state := range []string{"missing", "regular-file", "replaced-during-migration"} {
+	for _, state := range []string{"unconfigured", "whitespace", "missing", "regular-file", "replaced-during-migration"} {
 		t.Run(state, func(t *testing.T) {
 			a, ctx, mailboxID := invariantFixture(t)
 			stopTestWorkers(a)
@@ -477,7 +496,14 @@ func TestInlineImageMigrationDefersWhenMaildirRootUnavailable(t *testing.T) {
 			root := a.config().MaildirRoot
 			moved := filepath.Join(t.TempDir(), "offline")
 			firstRun := a
-			if state == "replaced-during-migration" {
+			if state == "unconfigured" || state == "whitespace" {
+				a.updateConfig(func(c *Config) {
+					c.MaildirRoot = ""
+					if state == "whitespace" {
+						c.MaildirRoot = "   "
+					}
+				})
+			} else if state == "replaced-during-migration" {
 				// 原件已读取，正文事务即将开始。即使新挂载点也是目录，
 				// 也不能让旧目录的修复结果阻止下一次启动重试。
 				firstRun = interleaveBeforeTransaction(t, a, func() {
@@ -522,13 +548,17 @@ func TestInlineImageMigrationDefersWhenMaildirRootUnavailable(t *testing.T) {
 					t.Errorf("changed legacy message with an unavailable root: body=%q CID=%q", body, mapping)
 				}
 			}
-			if state != "missing" {
-				if err := os.Remove(root); err != nil {
+			if state == "unconfigured" || state == "whitespace" {
+				a.updateConfig(func(c *Config) { c.MaildirRoot = root })
+			} else {
+				if state != "missing" {
+					if err := os.Remove(root); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if err := os.Rename(moved, root); err != nil {
 					t.Fatal(err)
 				}
-			}
-			if err := os.Rename(moved, root); err != nil {
-				t.Fatal(err)
 			}
 			if err := a.migrateInlineImageContentIDs(ctx); err != nil {
 				t.Fatal(err)

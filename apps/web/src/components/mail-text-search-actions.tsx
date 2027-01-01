@@ -24,13 +24,13 @@ export function MailTextSearchActions({
         type="button"
         variant={caseSensitive ? "secondary" : "ghost"}
         size="icon"
-        className="size-8 forced-colors:aria-pressed:border-[ButtonText]"
+        className="size-8 aria-pressed:border-brand/30 aria-pressed:bg-brand-soft aria-pressed:text-icon-selected aria-pressed:hover:bg-brand-soft forced-colors:aria-pressed:border-[ButtonText]"
         aria-pressed={caseSensitive}
         aria-label={uiText("区分大小写")}
         title={uiText("区分大小写")}
         onClick={onToggleCase}
       >
-        <CaseSensitive />
+        <CaseSensitive aria-hidden="true" />
       </Button>
       <span
         role="status"
@@ -52,7 +52,7 @@ export function MailTextSearchActions({
         title={uiText("上一个匹配项 (Shift + Enter)")}
         onClick={() => onAdvance(-1)}
       >
-        <ChevronUp />
+        <ChevronUp aria-hidden="true" />
       </Button>
       <Button
         type="button"
@@ -64,7 +64,7 @@ export function MailTextSearchActions({
         title={uiText("下一个匹配项 (Enter)")}
         onClick={() => onAdvance(1)}
       >
-        <ChevronDown />
+        <ChevronDown aria-hidden="true" />
       </Button>
     </div>
   )

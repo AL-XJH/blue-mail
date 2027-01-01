@@ -110,7 +110,7 @@ export function ImageAttachmentPreview({
             variant="ghost"
             size="icon"
             className={cn(
-              "size-8 text-xs",
+              "size-8 text-xs forced-colors:aria-pressed:border-[ButtonText] forced-colors:aria-pressed:underline",
               layout &&
                 item.active &&
                 "border-brand/30 bg-brand-soft text-icon-selected hover:bg-brand-soft"
@@ -119,6 +119,7 @@ export function ImageAttachmentPreview({
             aria-keyshortcuts={item.shortcut === "+" ? "Plus =" : item.shortcut}
 
             aria-label={uiText(item.label)}
+            aria-pressed={layout ? item.active : undefined}
             disabled={!layout || item.zoom === undefined}
             onClick={() => changeView(item.zoom, item.action === "rotate")}
           >

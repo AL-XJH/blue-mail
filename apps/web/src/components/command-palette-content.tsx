@@ -162,8 +162,11 @@ function CommandSearch({
   return (
     <>
       <DialogTitle className="px-2 pt-1 text-sm">命令面板</DialogTitle>
-      <div className="relative">
-        <Search className="absolute left-3 top-1/2 size-4 -translate-y-1/2 text-muted-foreground" />
+      <div className="group/search relative">
+        <Search
+          aria-hidden="true"
+          className="pointer-events-none absolute left-3 top-1/2 size-4 -translate-y-1/2 text-icon-muted transition-colors group-hover/search:text-icon-hover group-focus-within/search:text-icon-hover"
+        />
         <Input
           role="combobox"
           aria-label="搜索命令"

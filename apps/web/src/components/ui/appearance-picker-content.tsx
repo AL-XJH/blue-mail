@@ -33,8 +33,12 @@ const shapeLabels = { classic: "经典", soft: "柔和", raised: "立体", flat:
 
 const option = "h-[4.25rem] min-w-0 max-w-full flex-col gap-1.5 px-1.5 text-[0.8125rem]"
 const selectedOption = "font-semibold forced-colors:border-[ButtonText] forced-colors:underline"
+const appearanceActionIconClassName =
+  "[&>svg]:text-icon-muted [&>svg]:transition-colors hover:[&>svg]:text-icon-hover focus-visible:[&>svg]:text-icon-hover"
 const preferenceTile =
-  "flex min-w-0 cursor-pointer items-center gap-2 rounded-lg border bg-muted/50 px-2.5 py-2.5 transition-colors hover:bg-accent/65 has-[[data-state=checked]]:border-brand/40 sm:px-3"
+  "group/preference flex min-w-0 cursor-pointer items-center gap-2 rounded-lg border bg-muted/50 px-2.5 py-2.5 transition-colors hover:bg-accent/65 has-[[data-state=checked]]:border-brand/40 sm:px-3"
+const preferenceIconClassName =
+  "hidden size-4 shrink-0 text-icon-muted transition-colors group-hover/preference:text-icon-hover group-focus-within/preference:text-icon-hover group-has-[[data-state=checked]]/preference:text-icon-selected min-[390px]:block"
 
 // 键盘在当前网格内移动。复用点击路径，让跨标签页合并、保存失败提示保持一致。
 function moveOption(event: React.KeyboardEvent<HTMLDivElement>, columns: number) {
@@ -113,18 +117,12 @@ export default function AppearancePickerContent({
       <div className="-mx-1 min-h-0 space-y-3.5 overflow-y-auto px-1 py-1 sm:space-y-5">
         <div className="grid grid-cols-2 gap-2 text-[0.8125rem] font-medium">
           <label htmlFor={switchId} className={preferenceTile}>
-            <Moon
-              aria-hidden="true"
-              className="hidden size-4 shrink-0 text-brand-strong min-[390px]:block"
-            />
+            <Moon aria-hidden="true" className={preferenceIconClassName} />
             <span className="flex-1">{uiText("深色模式")}</span>
             <Switch id={switchId} checked={dark} onCheckedChange={changeMode} />
           </label>
           <label htmlFor={contrastId} className={preferenceTile}>
-            <Contrast
-              aria-hidden="true"
-              className="hidden size-4 shrink-0 text-brand-strong min-[390px]:block"
-            />
+            <Contrast aria-hidden="true" className={preferenceIconClassName} />
             <span className="flex-1">{uiText("高对比度")}</span>
             <Switch
               id={contrastId}
@@ -262,7 +260,7 @@ export default function AppearancePickerContent({
               type="button"
               variant="outline"
               size="sm"
-              className="min-w-0 max-w-full"
+              className={cn("min-w-0 max-w-full", appearanceActionIconClassName)}
               onClick={() => {
                 const success = retryThemePreferences()
                 setRetryFailed(!success)
@@ -279,7 +277,7 @@ export default function AppearancePickerContent({
         <Button
           type="button"
           variant="ghost"
-          className="min-w-0 max-w-full px-2"
+          className={cn("min-w-0 max-w-full px-2", appearanceActionIconClassName)}
           onClick={() => {
             applyAppearance(defaultAppearance)
             changeMode(false)

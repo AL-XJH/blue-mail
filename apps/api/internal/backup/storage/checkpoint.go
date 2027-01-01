@@ -77,7 +77,9 @@ func loadTransfer(ctx context.Context, store CheckpointStore, d Destination, bin
 		if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
 			return nil, classify(err)
 		}
-		return nil, &uploadError{code: "checkpoint_unavailable"}
+		// Match Save: retry transient storage failures within the upload attempt
+		// limit, but stop when the store reports a permanent checkpoint error.
+		return nil, &uploadError{code: "checkpoint_unavailable", retry: !errors.Is(err, errCheckpointFile)}
 	}
 	if state == nil {
 		var nonce [16]byte

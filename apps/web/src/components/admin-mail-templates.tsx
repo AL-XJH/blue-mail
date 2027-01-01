@@ -11,12 +11,18 @@ import type { MailTemplate } from "@/lib/api-types"
 import { authSessionGeneration, credentialMutationOptions } from "@/lib/auth-session"
 import { refreshAfterWrite } from "@/lib/query-cache"
 import { ApiError, errorMessage } from "@/lib/ui-errors"
-import { adminActionAlertClass, AdminRetryAlert, Empty } from "@/components/admin-fields"
+import {
+  adminActionAlertClass,
+  adminActionIconClassName,
+  AdminRetryAlert,
+  Empty,
+} from "@/components/admin-fields"
 import { SelectField } from "@/components/admin-form-fields"
 import { ConfirmDialog } from "@/components/confirm-dialog"
 import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
 import { Textarea } from "@/components/ui/textarea"
+import { cn } from "@/lib/utils"
 
 const templateKey = ["admin", "mail-templates"]
 type TemplateList = Awaited<ReturnType<typeof adminApi.mailTemplates>>
@@ -195,7 +201,7 @@ const MailTemplatesPanel = React.memo(function MailTemplatesPanel({
                 type="button"
                 variant="outline"
                 size="sm"
-                className="min-w-0 max-w-full"
+                className={cn("min-w-0 max-w-full", adminActionIconClassName)}
                 disabled={busy}
                 onClick={() => setPendingTemplateKey(selected.key)}
               >
@@ -263,7 +269,7 @@ const MailTemplatesPanel = React.memo(function MailTemplatesPanel({
               <Button
                 type="button"
                 variant="outline"
-                className="min-w-0 max-w-full"
+                className={cn("min-w-0 max-w-full", adminActionIconClassName)}
                 disabled={locked}
                 onClick={() => setConfirmReset(selected)}
               >

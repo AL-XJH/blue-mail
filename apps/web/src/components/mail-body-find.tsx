@@ -315,7 +315,7 @@ export default function MailBodyFind({
           variant="outline"
           size="sm"
           aria-expanded={quotes === "expanded"}
-          className="min-w-0 max-w-full gap-1 px-1.5"
+          className="group/expand min-w-0 max-w-full gap-1 px-1.5"
           onClick={() => {
             doc?.querySelectorAll<HTMLDetailsElement>(mailQuoteSelector).forEach((item) => {
               item.open = quotes === "collapsed"
@@ -326,7 +326,7 @@ export default function MailBodyFind({
           <ChevronDown
             aria-hidden
             className={cn(
-              "motion-safe:transition-transform",
+              "text-icon-muted transition-[color,rotate] group-hover/expand:text-icon-hover group-focus-visible/expand:text-icon-hover group-aria-expanded/expand:text-icon-selected",
               quotes === "expanded" && "rotate-180"
             )}
           />

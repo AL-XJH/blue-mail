@@ -360,8 +360,8 @@ function MessageStarButton({
       aria-label={starred ? uiText("取消星标") : uiText("添加星标")}
       aria-pressed={starred}
       className={cn(
-        "mail-star-hover size-7 transition focus-visible:ring-inset focus-visible:ring-offset-0",
-        // 普通行的时间栏高 20px，使用上下各 4px 留白，保持与骨架行对齐。
+        "mail-star-hover size-8 transition focus-visible:ring-inset focus-visible:ring-offset-0",
+        // 普通行的时间栏高 24px，按钮上下各伸出 4px，保持与骨架行对齐。
         !compact && "-my-1",
         !compact &&
           !starred &&
@@ -494,7 +494,7 @@ export function CompactMessageRow({
                 <Paperclip className="size-3.5 shrink-0 text-icon-muted" />
               )}
               {verificationCode && (
-                <VerificationCodeChip key={verificationCode} code={verificationCode} compact />
+                <VerificationCodeChip key={verificationCode} code={verificationCode} />
               )}
               {message.snippet && (
                 <span
@@ -567,13 +567,7 @@ export function CompactMessageRow({
 }
 
 // 验证码徽标：等宽数字和操作图标，宽窄布局均可直接复制。
-const VerificationCodeChip = React.memo(function VerificationCodeChip({
-  code,
-  compact = false,
-}: {
-  code: string
-  compact?: boolean
-}) {
+const VerificationCodeChip = React.memo(function VerificationCodeChip({ code }: { code: string }) {
   useUiLanguage()
   const [copied, setCopied] = React.useState(false)
   const timer = React.useRef<number | undefined>(undefined)
@@ -592,10 +586,7 @@ const VerificationCodeChip = React.memo(function VerificationCodeChip({
       size="sm"
       data-copied={copied ? "true" : undefined}
       aria-label={copied ? uiText("已复制") : uiText("复制验证码")}
-      className={cn(
-        "verification-code-chip h-[22px] min-w-0 max-w-full shrink-0 cursor-pointer px-2 text-[13px]",
-        compact && "@xl/mail:h-7"
-      )}
+      className="verification-code-chip min-w-0 max-w-full shrink-0"
       title={copied ? uiText("已复制") : uiText("点击复制验证码")}
       onClick={async (event) => {
         // 触屏滑动可能从验证码上开始。等实际点击后再写，键盘与指针共用一次操作。
@@ -715,7 +706,7 @@ export function MessageRow({
                 <Paperclip className="size-3.5 shrink-0 text-icon-muted" />
               )}
             </div>
-            <div className="ml-auto flex min-h-5 max-w-full shrink-0 items-center justify-end gap-1">
+            <div className="ml-auto flex min-h-6 max-w-full shrink-0 items-center justify-end gap-1">
               <span
                 className={cn(
                   "truncate text-right text-xs tabular-nums",

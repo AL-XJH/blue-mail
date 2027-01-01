@@ -18,7 +18,7 @@ Sources
        exists in one of the three libraries above.
   lg   logotyp.us: crawled brand pages state the brand's own website, so this
        source is domain-keyed like vlz/gb (see fetch-logotyp-logos.py).
-  fav  favicon fallback for domains no library covers (low resolution, last resort).
+  fav  favicon fallback when no vector candidate resolves (low resolution, last resort).
 
 New assets are named with a source prefix (vlz-, gb-, si-, lg-, fav-) so they can
 never collide with a logohub slug.
@@ -328,7 +328,7 @@ BLOCK_DOMAINS = {
     "assat.com",           # abstract disc with no wordmark
 }
 
-SVG_ASPECT_OK = 1.75  # widest aspect ratio that still reads at 28px
+SVG_ASPECT_OK = 1.75  # largest long-to-short-side ratio that still reads at 28px
 MAX_SVG_BYTES = 8 * 1024 * 1024
 SVG_ROOTS = ("svg", "{http://www.w3.org/2000/svg}svg")
 
@@ -347,6 +347,7 @@ def read_svg(stream) -> bytes | None:
 
 
 def svg_ratio(path: Path) -> float | None:
+    """Return the viewport's long-to-short-side ratio, regardless of orientation."""
     # Only the root defines the viewport. A nested rect or symbol may have
     # completely different dimensions. Keep metadata reads bounded.
     try:
@@ -364,7 +365,7 @@ def svg_ratio(path: Path) -> float | None:
         return None
     if not all(math.isfinite(value) and value > 0 for value in (width, height)):
         return None
-    return width / height
+    return max(width, height) / min(width, height)
 
 
 def manual_asset_targets(asset_plan: dict[str, Path], wanted: set[str]) -> dict[str, str]:
@@ -531,15 +532,14 @@ def merge(args: argparse.Namespace, incoming: Path) -> None:
             cand = None
             for suffix in ("-icon.svg", "-tile.svg", "-official.svg"):
                 f = brand_dir / f"{brand_dir.name}{suffix}"
-                if f.is_file():
-                    cand = f
-                    break
+                if not f.is_file():
+                    continue
+                ratio = svg_ratio(f)
+                if ratio is not None and ratio > SVG_ASPECT_OK:
+                    continue
+                cand = f
+                break
             if cand is None:
-                vlz_stats["skipped_wide"] += 1
-                continue
-            ratio = svg_ratio(cand)
-            if ratio is not None and ratio > SVG_ASPECT_OK:
-                # tall/very wide marks (some "icon" files are still wordmarks)
                 vlz_stats["skipped_wide"] += 1
                 continue
             vlz_stats["square"] += 1
@@ -739,17 +739,18 @@ def merge(args: argparse.Namespace, incoming: Path) -> None:
                 targets.append(dom)
             if not targets:
                 continue
-            ts_plan[f"ts-{slug}"] = (rel.lstrip("/"), brand, targets)
+            _, rows = ts_plan.setdefault(rel.lstrip("/"), (f"ts-{slug}", []))
+            rows.append((brand, targets))
 
         def download_ts(item):
-            stem, (rel, brand, targets) = item
+            rel, (stem, rows) = item
             # Some icons only ship the color variant.
             variants = (rel, rel.replace("/default.svg", "/color.svg"))
             urls = [f"{args.thesvg_remote}/{path}" for path in variants]
-            return stem, brand, targets, *download_svg(stem, urls)
+            return stem, rows, *download_svg(stem, urls)
 
         with ThreadPoolExecutor(max_workers=16) as pool:
-            for stem, brand, targets, dest, cached in pool.map(download_ts, ts_plan.items()):
+            for stem, rows, dest, cached in pool.map(download_ts, ts_plan.items()):
                 if dest is None:
                     ts_stats["failed"] += 1
                     continue
@@ -761,9 +762,13 @@ def merge(args: argparse.Namespace, incoming: Path) -> None:
                 ts_stats["usable"] += 1
                 if cached:
                     ts_stats["cached"] += 1
-                for dom in targets:
-                    claims[dom].append({"source": "ts", "slug": stem, "brand": brand, "asset": dest})
-                names_claims[norm(brand)].add(stem)
+                claimed = set()
+                for brand, targets in rows:
+                    for dom in targets:
+                        if dom not in claimed:
+                            claims[dom].append({"source": "ts", "slug": stem, "brand": brand, "asset": dest})
+                            claimed.add(dom)
+                    names_claims[norm(brand)].add(stem)
 
     # ---- svgl (github.com/pheralb/svgl, MIT) ----
     # Same shape as thesvg: src/data/svgs.ts carries title + official url per entry,
@@ -775,7 +780,8 @@ def merge(args: argparse.Namespace, incoming: Path) -> None:
 
         svgl_stats["cached"] = 0
         body = Path(args.svgl_ts).read_text(encoding="utf-8")
-        svgl_plan = {}
+        svgl_plan = defaultdict(list)
+        svgl_paths = defaultdict(set)
         for chunk in body.split("\n  {\n")[1:]:
             blk = chunk.split("\n  },", 1)[0]
             title = ts_field(blk, "title") or ""
@@ -794,6 +800,10 @@ def merge(args: argparse.Namespace, incoming: Path) -> None:
             if not route:
                 continue
             svgl_stats["entries"] += 1
+            rel = route.lstrip("/")
+            stem = f"svgl-{Path(rel).stem}"
+            # Covered domains still identify files that must not share a cache.
+            svgl_paths[stem].add(rel)
             targets = []
             for dom in host_suffixes(url):
                 if dom in skip:
@@ -805,15 +815,27 @@ def merge(args: argparse.Namespace, incoming: Path) -> None:
                 targets.append(dom)
             if not targets:
                 continue
-            stem = f"svgl-{Path(route).stem}"
-            svgl_plan[stem] = (route.lstrip("/"), title, targets)
+            svgl_plan[rel].append((title, targets))
+
+        svgl_stems = {}
+        allocated = set(svgl_paths)
+        for rel in sorted(svgl_plan):
+            stem = f"svgl-{Path(rel).stem}"
+            if len(svgl_paths[stem]) > 1:
+                # Keep identifiers independent of metadata order and base coverage.
+                stem = f"{stem}-{uuid.uuid5(uuid.NAMESPACE_URL, rel).hex}"
+                while stem in allocated:
+                    stem += "-"
+                allocated.add(stem)
+            svgl_stems[rel] = stem
 
         def download_svgl(item):
-            stem, (rel, title, targets) = item
-            return stem, title, targets, *download_svg(stem, [f"{args.svgl_remote}/{rel}"])
+            rel, rows = item
+            stem = svgl_stems[rel]
+            return stem, rows, *download_svg(stem, [f"{args.svgl_remote}/{rel}"])
 
         with ThreadPoolExecutor(max_workers=16) as pool:
-            for stem, title, targets, dest, cached in pool.map(download_svgl, svgl_plan.items()):
+            for stem, rows, dest, cached in pool.map(download_svgl, svgl_plan.items()):
                 if dest is None:
                     svgl_stats["failed"] += 1
                     continue
@@ -825,9 +847,13 @@ def merge(args: argparse.Namespace, incoming: Path) -> None:
                 svgl_stats["usable"] += 1
                 if cached:
                     svgl_stats["cached"] += 1
-                for dom in targets:
-                    claims[dom].append({"source": "svgl", "slug": stem, "brand": title, "asset": dest})
-                names_claims[norm(title)].add(stem)
+                claimed = set()
+                for title, targets in rows:
+                    for dom in targets:
+                        if dom not in claimed:
+                            claims[dom].append({"source": "svgl", "slug": stem, "brand": title, "asset": dest})
+                            claimed.add(dom)
+                    names_claims[norm(title)].add(stem)
 
     # ---- Simple Icons (assets + tint only; domains come from MANUAL_DOMAINS) ----
     si_stats = {"icons": 0}
@@ -875,15 +901,6 @@ def merge(args: argparse.Namespace, incoming: Path) -> None:
             continue
         claims[norm_dom] = [{"source": "man", "slug": target, "brand": slug, "asset": None}]
 
-    # ---- favicon fallback ----
-    fav = {}
-    if args.favicons_json:
-        fav = json.loads(Path(args.favicons_json).read_text(encoding="utf-8"))
-        for dom, slug in fav.items():
-            if dom in claims:  # an SVG library already covers it with a better asset
-                continue
-            claims[dom] = [{"source": "fav", "slug": slug, "brand": slug, "asset": None}]
-
     # ---- resolve domains ----
     added: dict[str, str] = {}
     upgraded: dict[str, str] = {}
@@ -894,7 +911,7 @@ def merge(args: argparse.Namespace, incoming: Path) -> None:
             existing = base_domains[dom]
             if not existing.startswith("fav-"):
                 continue
-            if not args.upgrade_favicons or claims[dom][0]["source"] == "fav":
+            if not args.upgrade_favicons:
                 continue
         if dom in skip:
             continue
@@ -904,9 +921,6 @@ def merge(args: argparse.Namespace, incoming: Path) -> None:
         manual = [c for c in cl if c["source"] == "man"]
         if manual:
             added[dom] = manual[0]["slug"]
-            continue
-        if cl[0]["source"] == "fav":
-            added[dom] = cl[0]["slug"]
             continue
         root = dom.split(".")[0].replace("-", "")
         # two libraries describing the brand of the same site are not a conflict:
@@ -931,6 +945,16 @@ def merge(args: argparse.Namespace, incoming: Path) -> None:
         added[dom] = best["slug"]
         if len({c["slug"] for c in cl}) > 1:
             conflicts.append((dom, best["slug"], sorted({c["source"] for c in cl})))
+
+    # A vector claim may remain ambiguous. Fill only unresolved domains, and
+    # retain the installed fallback asset when publishing and pruning.
+    if args.favicons_json:
+        fav = json.loads(Path(args.favicons_json).read_text(encoding="utf-8"))
+        for dom, slug in fav.items():
+            if dom in base_domains or dom in added or dom in skip or "." not in dom:
+                continue
+            if slug in existing_assets:
+                added[dom] = slug
 
     # ---- resolve names ----
     upgraded = {d: s for d, s in added.items() if d in base_domains}

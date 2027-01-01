@@ -6,6 +6,9 @@ import { Skeleton } from "@/components/ui/skeleton"
 import { uiText, useLanguage as useUiLanguage } from "@/lib/language"
 import * as React from "react"
 
+export const adminActionIconClassName =
+  "[&>svg]:text-icon-muted [&>svg]:transition-colors hover:[&>svg]:text-icon-hover focus-visible:[&>svg]:text-icon-hover"
+
 export const adminDetailButtonClass =
   "max-w-full justify-start px-0 align-middle underline hover:decoration-2 focus-visible:decoration-2"
 
@@ -29,7 +32,7 @@ export function AdminRetryButton({
       type="button"
       variant="outline"
       size="sm"
-      className="min-w-0 max-w-full"
+      className={cn("min-w-0 max-w-full", adminActionIconClassName)}
       aria-busy={busy}
       {...action}
     >

@@ -3,8 +3,14 @@ import * as React from "react"
 import { useQuery, type UseInfiniteQueryResult } from "@tanstack/react-query"
 import { ChevronDown } from "lucide-react"
 import { uiText } from "@/lib/language"
+import { cn } from "@/lib/utils"
 import { ActionLabel } from "@/components/action-label"
-import { AdminRetryButton, Empty, ListSkeleton } from "@/components/admin-fields"
+import {
+  adminActionIconClassName,
+  AdminRetryButton,
+  Empty,
+  ListSkeleton,
+} from "@/components/admin-fields"
 import { RefreshIcon } from "@/components/refresh-icon"
 import { Button } from "@/components/ui/button"
 import {
@@ -34,7 +40,7 @@ export function RefreshActivity({ query, pending }: { query: ActivityQuery; pend
     <Button
       variant="outline"
       size="icon"
-      className="shrink-0"
+      className={cn("shrink-0", adminActionIconClassName)}
       aria-label={label}
       aria-busy={refreshing}
       title={label}
@@ -90,7 +96,7 @@ export function ActivityFooter({
       <Button
         variant="outline"
         size="sm"
-        className="min-w-0 max-w-full"
+        className={cn("min-w-0 max-w-full", adminActionIconClassName)}
         aria-busy={query.isFetchingNextPage}
         disabled={pending || query.isFetching}
         onClick={() => void query.fetchNextPage({ cancelRefetch: false })}

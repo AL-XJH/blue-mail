@@ -11,9 +11,15 @@ import { ActionLabel } from "@/components/action-label"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { uiText } from "@/lib/language"
+import { cn } from "@/lib/utils"
 
-const navigationButtonClassName =
-  "min-w-0 max-w-full flex-1 @max-[14rem]/pagination:size-8 @max-[14rem]/pagination:flex-none @max-[14rem]/pagination:p-0 @max-[14rem]/pagination:[&>span]:hidden"
+const paginationActionClassName =
+  "[&>svg]:text-icon-muted [&>svg]:transition-colors hover:[&>svg]:text-icon-hover focus-visible:[&>svg]:text-icon-hover"
+
+const navigationButtonClassName = cn(
+  "min-w-0 max-w-full flex-1 @max-[14rem]/pagination:size-8 @max-[14rem]/pagination:flex-none @max-[14rem]/pagination:p-0 @max-[14rem]/pagination:[&>span]:hidden",
+  paginationActionClassName
+)
 
 export const PaginationBar = React.memo(function PaginationBar({
   page,
@@ -58,7 +64,7 @@ export const PaginationBar = React.memo(function PaginationBar({
               type="button"
               variant="outline"
               size="icon"
-              className="size-8"
+              className={cn("size-8", paginationActionClassName)}
               aria-label={uiText("第一页")}
               title={uiText("第一页")}
               disabled={page <= 1}
@@ -96,7 +102,7 @@ export const PaginationBar = React.memo(function PaginationBar({
               type="button"
               variant="outline"
               size="icon"
-              className="size-8"
+              className={cn("size-8", paginationActionClassName)}
               aria-label={uiText("最后一页")}
               title={uiText("最后一页")}
               disabled={page >= totalPages}
@@ -135,7 +141,7 @@ export const PaginationBar = React.memo(function PaginationBar({
                 type="button"
                 variant="outline"
                 size="sm"
-                className="min-w-0 max-w-1/2 shrink-0"
+                className={cn("min-w-0 max-w-1/2 shrink-0", paginationActionClassName)}
                 title={uiText("跳转")}
                 disabled={!valid || target === page}
                 onClick={jump}

@@ -157,19 +157,23 @@ func TestContactUploadVCardFoldedCharset(t *testing.T) {
 }
 
 func TestContactUploadVCardFoldedEncoding(t *testing.T) {
-	const header = `FN;ALTREP="cid:abc;encoding=b;extra";ENCODING=QUOTED-PRINTABLE;PREF=1:`
-	for i := 1; i < len(header); i++ {
-		data := strings.Join([]string{
-			"BEGIN:VCARD", "VERSION:2.1", header[:i], " " + header[i:] + "=E6=B5=8B=",
-			"=E8=AF=95", "EMAIL:test@example.test", "END:VCARD",
-		}, "\r\n")
-		var batch contactImportBatch
-		if err := parseContactUploadVCards(data, &batch); err != nil {
-			t.Fatal(err)
-		}
-		if len(batch.entries) != 1 || batch.entries[0].name != "测试" {
-			t.Errorf("fold at %d: entries = %+v, errors = %+v", i, batch.entries, batch.result.Errors)
-		}
+	for _, encoding := range []string{"QUOTED-PRINTABLE", `"QUOTED-PRINTABLE"`} {
+		t.Run(encoding, func(t *testing.T) {
+			header := `FN;ALTREP="cid:abc;encoding=b;extra";ENCODING=` + encoding + `;PREF=1:`
+			for i := 1; i < len(header); i++ {
+				data := strings.Join([]string{
+					"BEGIN:VCARD", "VERSION:2.1", header[:i], " " + header[i:] + "=E6=B5=8B=",
+					"=E8=AF=95", "EMAIL:test@example.test", "END:VCARD",
+				}, "\r\n")
+				var batch contactImportBatch
+				if err := parseContactUploadVCards(data, &batch); err != nil {
+					t.Fatal(err)
+				}
+				if len(batch.entries) != 1 || batch.entries[0].name != "测试" {
+					t.Errorf("fold at %d: entries = %+v, errors = %+v", i, batch.entries, batch.result.Errors)
+				}
+			}
+		})
 	}
 }
 

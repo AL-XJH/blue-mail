@@ -85,7 +85,7 @@ export const RejectedAttachments = React.memo(function RejectedAttachments({
               type="button"
               variant="ghost"
               size="sm"
-              className="ml-auto min-w-0 max-w-full px-2"
+              className={cn("ml-auto min-w-0 max-w-full px-2", toolbarIconClass)}
               onClick={() => onResolve("all", false)}
             >
               <ActionLabel icon={X}>{uiText("全部忽略")}</ActionLabel>
@@ -113,7 +113,7 @@ export const RejectedAttachments = React.memo(function RejectedAttachments({
                       type="button"
                       size="sm"
                       variant="outline"
-                      className="min-w-0 max-w-full px-2"
+                      className={cn("min-w-0 max-w-full px-2", toolbarIconClass)}
                       aria-label={uiText("重试添加 {0}", [file.name])}
                       onClick={() => onResolve(index, true)}
                     >
@@ -124,7 +124,7 @@ export const RejectedAttachments = React.memo(function RejectedAttachments({
                     type="button"
                     size="sm"
                     variant="ghost"
-                    className="min-w-0 max-w-full px-2"
+                    className={cn("min-w-0 max-w-full px-2", toolbarIconClass)}
                     aria-label={uiText("忽略 {0}", [file.name])}
                     onClick={() => onResolve(index, false)}
                   >
@@ -138,9 +138,9 @@ export const RejectedAttachments = React.memo(function RejectedAttachments({
             <div className="px-2.5 py-1 sm:px-3">
               <Button
                 type="button"
-                variant="link"
+                variant="outline"
                 size="sm"
-                className="min-w-0 max-w-full"
+                className={cn("min-w-0 max-w-full", toolbarIconClass)}
                 onClick={() => setVisible(visible + 20)}
               >
                 <ActionLabel icon={ChevronDown}>{uiText("显示更多")}</ActionLabel>
@@ -291,10 +291,10 @@ export function RecipientReview({
       </Button>
       {open && (items.length >= 6 || duplicates > 0 || query || duplicatesOnly) && (
         <div className="flex flex-wrap items-center gap-1.5 py-1.5">
-          <div className="group relative min-w-0 flex-1 basis-full @md:basis-44">
+          <div className="group/search relative min-w-0 flex-1 basis-full @md:basis-44">
             <Search
               aria-hidden="true"
-              className="pointer-events-none absolute top-1/2 left-2.5 size-4 -translate-y-1/2 text-icon-muted transition-colors group-focus-within:text-icon-hover"
+              className="pointer-events-none absolute top-1/2 left-2.5 size-4 -translate-y-1/2 text-icon-muted transition-colors group-hover/search:text-icon-hover group-focus-within/search:text-icon-hover"
             />
             <Input
               ref={searchRef}
@@ -323,7 +323,7 @@ export function RecipientReview({
             <Button
               type="button"
               size="sm"
-              className={recipientToggleClass}
+              className={cn(recipientToggleClass, toolbarIconClass)}
               variant={duplicatesOnly ? "secondary" : "outline"}
               aria-pressed={duplicatesOnly}
               onClick={() => updateFilter(query, !duplicatesOnly)}
@@ -347,7 +347,7 @@ export function RecipientReview({
               type="button"
               size="sm"
               variant="ghost"
-              className="ml-auto min-w-0 max-w-full px-2"
+              className={cn("ml-auto min-w-0 max-w-full px-2", toolbarIconClass)}
               onClick={() => {
                 updateFilter("", false)
                 searchRef.current?.focus()
@@ -384,9 +384,9 @@ export function RecipientReview({
           {visible.length > limit && (
             <Button
               type="button"
-              variant="link"
+              variant="outline"
               size="sm"
-              className="min-w-0 max-w-full"
+              className={cn("min-w-0 max-w-full", toolbarIconClass)}
               onClick={() => setLimit(limit + 50)}
             >
               <ActionLabel icon={ChevronDown}>
@@ -446,7 +446,11 @@ const RecipientReviewRow = React.memo(function RecipientReviewRow({
               type="button"
               variant="outline"
               size="sm"
-              className="min-w-0 max-w-full px-2"
+              className={cn(
+                "min-w-0 max-w-full px-2",
+                toolbarIconClass,
+                "aria-expanded:[&>svg]:text-icon-selected"
+              )}
               aria-expanded={moving}
               aria-label={uiText("移动{0}中的 {1}", [uiText(recipientLabels[range.name]), address])}
               onClick={() => setMoving(moving ? undefined : item)}
@@ -489,7 +493,7 @@ const RecipientReviewRow = React.memo(function RecipientReviewRow({
                     type="button"
                     variant="ghost"
                     size="sm"
-                    className="min-w-0 max-w-full px-2"
+                    className={cn("min-w-0 max-w-full px-2", toolbarIconClass)}
                     onClick={() => {
                       setMoving(undefined)
                       setOpen(false)
@@ -589,7 +593,7 @@ export function RenameAttachmentDialog({
               <Button
                 type="button"
                 variant="outline"
-                className="min-w-0"
+                className={cn("min-w-0", toolbarIconClass)}
                 onClick={() => setEditing(undefined)}
               >
                 <ActionLabel icon={X}>{uiText("取消")}</ActionLabel>
@@ -732,7 +736,11 @@ function DeferredScheduleForm(props: React.ComponentProps<ScheduleModule["defaul
   return <loaded.default {...props} />
 }
 
-export const activeToolClass = "forced-colors:border-current forced-colors:underline"
+export const toolbarIconClass =
+  "[&>svg]:text-icon-muted [&>svg]:transition-[color,rotate] hover:[&>svg]:text-icon-hover focus-visible:[&>svg]:text-icon-hover aria-pressed:[&>svg]:text-icon-selected data-[state=open]:[&>svg]:text-icon-selected"
+
+export const activeToolClass =
+  "[&>svg]:text-icon-selected forced-colors:border-current forced-colors:underline"
 
 export const toolbarTextClass =
   "w-8 min-w-0 max-w-full shrink-0 px-0 @xl/composer:w-auto @xl/composer:px-2"
@@ -759,6 +767,7 @@ export function ToolbarTextButton({
       size="sm"
       className={cn(
         toolbarTextClass,
+        toolbarIconClass,
         active
           ? activeToolClass
           : "text-icon-muted hover:text-icon-hover focus-visible:text-icon-hover"
@@ -877,7 +886,7 @@ export function InsertContentDialog({
             <Button
               type="button"
               variant="outline"
-              className="min-w-0"
+              className={cn("min-w-0", toolbarIconClass)}
               onClick={() => onOpenChange(false)}
             >
               <ActionLabel icon={X}>{uiText("取消")}</ActionLabel>
@@ -914,7 +923,7 @@ export function ToolbarButton({
       type="button"
       variant={active ? "secondary" : "ghost"}
       size="icon"
-      className={cn("size-8", active && activeToolClass)}
+      className={cn("size-8", toolbarIconClass, active && activeToolClass)}
       title={uiText(label)}
       aria-label={uiText(label)}
       aria-pressed={active || undefined}

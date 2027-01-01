@@ -17,13 +17,16 @@ import { attachmentPreviewPolicy, prepareAttachmentPreview } from "@/lib/mail-at
 import { AttachmentPreviewError, checkAttachmentSession } from "@/lib/mail-attachment-blob"
 import type { Attachment, MailMessage } from "@/lib/api-types"
 import { attachmentHref, indexMailAttachments } from "@/lib/mail-format"
-import { formatBytes } from "@/lib/utils"
+import { cn, formatBytes } from "@/lib/utils"
 import { ActionLabel } from "@/components/action-label"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { uiText, useLanguage } from "@/lib/language"
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog"
 import { authSessionGeneration, useAuthSession } from "@/lib/auth-session"
+
+const attachmentActionClassName =
+  "min-w-0 max-w-full [&>svg]:text-icon-muted [&>svg]:transition-colors hover:[&>svg]:text-icon-hover focus-visible:[&>svg]:text-icon-hover aria-expanded:[&>svg]:text-icon-selected"
 
 function previewStatusText(allowed: boolean, tooLarge: boolean, previewable: boolean) {
   if (!allowed) return "无附件访问权限"
@@ -44,9 +47,9 @@ function AttachmentDownloadButton({
   icon?: boolean
 }) {
   return (
-    <Button variant="outline" size="sm" className="min-w-0 max-w-full" asChild>
+    <Button variant="outline" size="sm" className={attachmentActionClassName} asChild>
       <a href={href} download={filename}>
-        {icon && <Download />}
+        {icon && <Download aria-hidden="true" />}
         <span className="truncate">{label}</span>
       </a>
     </Button>
@@ -141,10 +144,10 @@ function MessageAttachmentList({
     <div className="@container flex min-w-0 flex-col gap-2">
       {canFilter && total > 0 && (
         <div className="flex flex-wrap items-center gap-x-2 gap-y-1.5">
-          <div className="relative min-w-0 flex-1 basis-full @md:basis-64">
+          <div className="group/search relative min-w-0 flex-1 basis-full @md:basis-64">
             <Search
               aria-hidden="true"
-              className="pointer-events-none absolute top-1/2 left-2.5 size-4 -translate-y-1/2 text-icon-muted"
+              className="pointer-events-none absolute top-1/2 left-2.5 size-4 -translate-y-1/2 text-icon-muted transition-colors group-hover/search:text-icon-hover group-focus-within/search:text-icon-hover"
             />
             <Input
               ref={inputRef}
@@ -177,7 +180,7 @@ function MessageAttachmentList({
               type="button"
               variant="outline"
               aria-label={uiText("清除附件筛选")}
-              className="ml-auto min-w-0 max-w-full"
+              className={cn("ml-auto", attachmentActionClassName)}
               onClick={clearQuery}
             >
               <ActionLabel icon={X}>{uiText("清除")}</ActionLabel>
@@ -232,15 +235,15 @@ export function ComposeAttachmentName({ file }: { file: File }) {
         ref={trigger}
         type="button"
         size="sm"
-        variant="link"
-        className="min-w-0 shrink px-0"
+        variant="outline"
+        className={cn(attachmentActionClassName, "shrink")}
         aria-haspopup="dialog"
         aria-label={uiText("预览附件 {0}", [file.name])}
         aria-expanded={open}
         aria-controls={open ? dialogId : undefined}
         onClick={() => setSelected(file)}
       >
-        <Eye />
+        <Eye aria-hidden="true" />
         {name}
       </Button>
       {open && (
@@ -327,7 +330,7 @@ export const MailAttachment = React.memo(function MailAttachment({
                 variant="outline"
                 size="sm"
                 aria-haspopup="dialog"
-                className="min-w-0 max-w-full"
+                className={attachmentActionClassName}
                 aria-expanded={!!open}
                 aria-controls={open ? dialogId : undefined}
                 onClick={() => setOpen(true)}
@@ -560,7 +563,7 @@ function AttachmentPreview({
               type="button"
               variant="outline"
               size="sm"
-              className="min-w-0 max-w-full"
+              className={attachmentActionClassName}
               onClick={() => setRetryVersion((version) => version + 1)}
             >
               <ActionLabel icon={RotateCcw}>{t("重试")}</ActionLabel>

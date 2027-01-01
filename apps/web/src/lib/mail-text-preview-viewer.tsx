@@ -1,11 +1,14 @@
 import * as React from "react"
-import { Copy, FileText } from "lucide-react"
+import { Copy, FileText, WrapText } from "lucide-react"
+import { ActionLabel } from "@/components/action-label"
+import { mailReaderActionClassName } from "@/lib/mail-reader-styles"
 import { MailTextSearchActions } from "@/components/mail-text-search-actions"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { uiText } from "@/lib/language"
 import { copyToClipboard } from "@/lib/clipboard"
 import { toast } from "@/hooks/use-toast"
+import { cn } from "@/lib/utils"
 import {
   Select,
   SelectContent,
@@ -100,23 +103,25 @@ export function TextAttachmentPreview({
               size="sm"
               variant={wrap ? "secondary" : "outline"}
               aria-pressed={wrap}
-              className="px-2.5 aria-pressed:border-brand/30 aria-pressed:bg-brand-soft aria-pressed:text-brand-strong"
+              className={cn(
+                "min-w-0 max-w-full px-2.5 aria-pressed:border-brand/30 aria-pressed:bg-brand-soft aria-pressed:text-brand-strong forced-colors:aria-pressed:border-[ButtonText] forced-colors:aria-pressed:underline aria-pressed:[&>svg]:text-icon-selected",
+                mailReaderActionClassName
+              )}
               onClick={() => setWrap((value) => !value)}
             >
-              {uiText("自动换行")}
+              <ActionLabel icon={WrapText}>{uiText("自动换行")}</ActionLabel>
             </Button>
             <Button
               type="button"
               size="sm"
               variant="outline"
-              className="gap-1.5 px-2.5"
+              className={cn("min-w-0 max-w-full px-2.5", mailReaderActionClassName)}
               onClick={async () => {
                 const copied = await copyToClipboard(text)
                 toast({ title: uiText(copied ? "附件文本已复制" : "复制失败，请手动选择文本") })
               }}
             >
-              <Copy aria-hidden="true" />
-              {uiText("复制文本")}
+              <ActionLabel icon={Copy}>{uiText("复制文本")}</ActionLabel>
             </Button>
           </>
         )}

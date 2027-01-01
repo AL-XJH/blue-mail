@@ -14,6 +14,7 @@ import { translateUiText, uiText, useLanguage } from "@/lib/language"
 import { Button } from "@/components/ui/button"
 import { ImageOff, Search, X } from "lucide-react"
 import { cn } from "@/lib/utils"
+import { mailReaderActionClassName } from "@/lib/mail-reader-styles"
 import { useMe } from "@/hooks/use-me"
 
 type FindModule = typeof import("@/components/mail-body-find")
@@ -45,7 +46,7 @@ function DeferredBodyFind(props: React.ComponentProps<FindModule["default"]>) {
         type="button"
         variant="ghost"
         size="sm"
-        className="min-w-0 max-w-full"
+        className={cn("min-w-0 max-w-full", mailReaderActionClassName)}
         onClick={props.onClose}
       >
         <X aria-hidden="true" />
@@ -479,7 +480,7 @@ export function MailHtmlFrame({
                 type="button"
                 variant="outline"
                 size="sm"
-                className="min-w-0 max-w-full"
+                className={cn("min-w-0 max-w-full", mailReaderActionClassName)}
                 onClick={remoteImageConsent?.allow ?? (() => setAllowedHtml(bodyHtml))}
               >
                 <ImageOff aria-hidden="true" />
@@ -492,7 +493,7 @@ export function MailHtmlFrame({
                 type="button"
                 variant="outline"
                 size="sm"
-                className="min-w-0 max-w-full"
+                className={cn("min-w-0 max-w-full", mailReaderActionClassName)}
                 onClick={() => toggleFind(true)}
               >
                 <Search aria-hidden="true" />

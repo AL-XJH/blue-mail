@@ -2411,6 +2411,14 @@ func parseMIMEPart(header textproto.MIMEHeader, body io.Reader, parsed *parsedMa
 		parsed.DroppedParts++
 		return nil
 	}
+	// 独立日历供下载导入，Content-ID 不使其从属于某个正文版本。
+	// multipart/related 中的资源仍随所属正文选择。
+	if !partContext.relatedResource {
+		switch mediaType {
+		case "text/calendar", "application/ics", "application/icalendar":
+			alternativeResource = ""
+		}
+	}
 	if filename == "" {
 		filename = "attachment.bin"
 	}
@@ -2505,12 +2513,22 @@ func decodeMIMEBody(body []byte, charset, mediaType string) string {
 		switch {
 		case bytes.HasPrefix(body, []byte{0xff, 0xfe}), bytes.HasPrefix(body, []byte{0xfe, 0xff}):
 			charset = "utf-16"
-		case mediaType == "text/html" && !utf8.Valid(body):
-			enc, _, _ := htmlcharset.DetermineEncoding(body, "")
-			if decoded, err := enc.NewDecoder().Bytes(body); err == nil {
-				return string(decoded)
+		case mediaType == "text/html":
+			validUTF8 := utf8.Valid(body)
+			if validUTF8 && !bytes.ContainsRune(body, '\x1b') {
+				return string(body)
 			}
-			return string(body)
+			enc, name, _ := htmlcharset.DetermineEncoding(body, "")
+			// ISO-2022-JP 的七位编码也满足 UTF-8，但需要先解码切换序列。
+			// 已有非 ASCII 的 UTF-8 正文仍优先于过时的 HTML 声明。
+			if validUTF8 && (name != "iso-2022-jp" || bytes.ContainsFunc(body, func(r rune) bool { return r >= utf8.RuneSelf })) {
+				return string(body)
+			}
+			decoded, err := enc.NewDecoder().Bytes(body)
+			if err != nil || (validUTF8 && bytes.ContainsRune(decoded, utf8.RuneError)) {
+				return string(body)
+			}
+			return string(decoded)
 		default:
 			return string(body)
 		}

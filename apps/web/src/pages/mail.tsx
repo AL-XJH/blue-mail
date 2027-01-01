@@ -268,6 +268,7 @@ import {
   MessageSkeleton,
   ReaderEmptyState,
 } from "@/components/mail-list-parts"
+import { mailReaderActionClassName } from "@/lib/mail-reader-styles"
 import { MessageRows } from "@/components/mail-message-row"
 
 import { draftHasSchedule, loadDraftForEditing, refreshDraftSchedules } from "@/lib/draft-schedule"
@@ -4783,12 +4784,13 @@ export function MailPage() {
               type="button"
               variant="outline"
               size="icon"
+              className={mailReaderActionClassName}
               onClick={copyCurrentMailbox}
               disabled={!selectedMailbox}
               aria-label={uiText("复制邮箱地址")}
               title={uiText("复制邮箱地址")}
             >
-              <Copy className="h-4 w-4" />
+              <Copy aria-hidden="true" />
             </Button>
           )}
         </div>
@@ -4900,10 +4902,8 @@ export function MailPage() {
                                   </span>
                                 </span>
                                 <ChevronDown
-                                  className={cn(
-                                    "h-4 w-4 text-muted-foreground transition-transform",
-                                    !expanded && "-rotate-90"
-                                  )}
+                                  aria-hidden="true"
+                                  className={cn(!expanded && "-rotate-90")}
                                 />
                               </>
                             )}
@@ -4953,7 +4953,7 @@ export function MailPage() {
                     <Button
                       variant="ghost"
                       size="sm"
-                      className="min-w-0 max-w-full"
+                      className={cn("min-w-0 max-w-full", mailReaderActionClassName)}
                       aria-busy={externalMailAccounts.isFetching}
                       disabled={externalMailAccounts.isFetching}
                       onClick={() => void externalMailAccounts.refetch()}
@@ -5412,12 +5412,22 @@ export function MailPage() {
                       </Button>
                     )}
                     {canComposeMail && (
-                      <Button variant="outline" size="sm" onClick={() => openReplyAll(selected)}>
+                      <Button
+                        variant="outline"
+                        size="sm"
+                        className={mailReaderActionClassName}
+                        onClick={() => openReplyAll(selected)}
+                      >
                         <ActionLabel icon={ReplyAll}>{uiText("全部回复")}</ActionLabel>
                       </Button>
                     )}
                     {canComposeMail && (
-                      <Button variant="outline" size="sm" onClick={() => openForward(selected)}>
+                      <Button
+                        variant="outline"
+                        size="sm"
+                        className={mailReaderActionClassName}
+                        onClick={() => openForward(selected)}
+                      >
                         <ActionLabel icon={Forward}>{uiText("转发")}</ActionLabel>
                       </Button>
                     )}
@@ -5425,6 +5435,7 @@ export function MailPage() {
                       <Button
                         variant="outline"
                         size="sm"
+                        className={mailReaderActionClassName}
                         onClick={() => openMessageSendTimeline(selected)}
                       >
                         <ActionLabel icon={History}>{uiText("投递时间线")}</ActionLabel>
@@ -5446,6 +5457,7 @@ export function MailPage() {
                         <Button
                           variant="outline"
                           size="sm"
+                          className={mailReaderActionClassName}
                           onClick={() => moveMessageToFolder(selected, "Inbox")}
                         >
                           <ActionLabel icon={ArchiveRestore}>{uiText("取消归档")}</ActionLabel>
@@ -5454,6 +5466,7 @@ export function MailPage() {
                         <Button
                           variant="outline"
                           size="sm"
+                          className={mailReaderActionClassName}
                           onClick={() => moveMessageToFolder(selected, "Archive")}
                         >
                           <ActionLabel icon={Archive}>{uiText("归档")}</ActionLabel>
@@ -6340,9 +6353,17 @@ function BulkActionMenu({
   return (
     <DropdownMenu>
       <DropdownMenuTrigger asChild>
-        <Button variant="outline" size="sm" className="min-w-0 max-w-full" disabled={pending}>
+        <Button
+          variant="outline"
+          size="sm"
+          className="group/menu min-w-0 max-w-full"
+          disabled={pending}
+        >
           <span className="truncate">{uiText("批量操作")}</span>
-          <ChevronDown aria-hidden="true" />
+          <ChevronDown
+            aria-hidden="true"
+            className="text-icon-muted transition-[color,rotate] group-hover/menu:text-icon-hover group-focus-visible/menu:text-icon-hover group-data-[state=open]/menu:text-icon-selected group-data-[state=open]/menu:rotate-180"
+          />
         </Button>
       </DropdownMenuTrigger>
       <DropdownMenuContent align="end">
@@ -6453,7 +6474,7 @@ const RenameDialog = React.memo(
               <Button
                 type="button"
                 variant="outline"
-                className="min-w-0"
+                className={cn("min-w-0", mailReaderActionClassName)}
                 onClick={() => onOpenChange(false)}
               >
                 <ActionLabel icon={X}>{uiText("取消")}</ActionLabel>
@@ -6575,13 +6596,16 @@ function MailSidebarGroupHeading({
         type="button"
         variant="ghost"
         size="sm"
-        className="min-w-0 px-2 font-semibold uppercase text-icon-muted hover:text-icon-hover focus-visible:text-icon-hover pointer-coarse:h-9"
+        className="group/expand min-w-0 px-2 font-semibold uppercase text-icon-muted hover:text-icon-hover focus-visible:text-icon-hover pointer-coarse:h-9"
         aria-expanded={!collapsed}
         {...toggleProps}
       >
         <ChevronDown
           aria-hidden="true"
-          className={cn("transition-transform", collapsed && "-rotate-90")}
+          className={cn(
+            "text-icon-muted transition-[color,rotate] group-hover/expand:text-icon-hover group-focus-visible/expand:text-icon-hover group-aria-expanded/expand:text-icon-selected",
+            collapsed && "-rotate-90"
+          )}
         />
         <span data-sidebar="group-label" className="truncate">
           {label}
@@ -6661,7 +6685,7 @@ const CreateSidebarItemDialog = React.memo(
               <Button
                 type="button"
                 variant="outline"
-                className="min-w-0"
+                className={cn("min-w-0", mailReaderActionClassName)}
                 onClick={() => onOpenChange(false)}
               >
                 <ActionLabel icon={X}>{uiText("取消")}</ActionLabel>

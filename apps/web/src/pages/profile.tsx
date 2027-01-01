@@ -661,7 +661,9 @@ export function ProfilePage() {
               </Button>
             </header>
             <ScrollArea className="min-h-0 min-w-0 flex-1">
-              <main className="w-full min-w-0 max-w-full overflow-x-hidden p-4">{renderTab()}</main>
+              <main className="w-full min-w-0 max-w-full overflow-x-hidden p-4 pt-6">
+                {renderTab()}
+              </main>
             </ScrollArea>
           </div>
         ) : (
@@ -670,15 +672,8 @@ export function ProfilePage() {
               {sidebarContent}
             </DesktopSidebar>
             <section className="flex h-full min-h-0 min-w-0 flex-1 flex-col">
-              <header className="flex h-16 shrink-0 items-center border-b border-border/70 bg-card">
-                <div className="mx-auto flex w-full max-w-4xl items-center justify-between gap-3 px-6">
-                  <div className="text-xl font-semibold tracking-tight">
-                    {uiText(tabs[tab].label)}
-                  </div>
-                </div>
-              </header>
               <ScrollArea className="min-h-0 flex-1">
-                <main className="mx-auto w-full max-w-4xl p-6">{renderTab()}</main>
+                <main className="mx-auto w-full max-w-4xl p-6 pt-8">{renderTab()}</main>
               </ScrollArea>
             </section>
           </div>

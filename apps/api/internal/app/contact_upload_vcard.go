@@ -13,6 +13,7 @@ var contactCardUnescape = strings.NewReplacer(`\\`, `\`, `\n`, "\n", `\N`, "\n",
 type contactCard struct {
 	start             int
 	namePref          int
+	noteSeen          bool
 	entry             contactImportEntry
 	fallback, problem string
 	emails            []string
@@ -60,6 +61,9 @@ func (p *contactCardProperty) readHeader(line string) {
 		} else if name, value, ok := strings.Cut(part, "="); ok {
 			switch {
 			case strings.EqualFold(name, "ENCODING"):
+				if len(value) >= 2 && value[0] == '"' && value[len(value)-1] == '"' {
+					value = value[1 : len(value)-1]
+				}
 				if strings.EqualFold(value, "QUOTED-PRINTABLE") {
 					p.qp = true
 				} else if !strings.EqualFold(value, "8BIT") && !strings.EqualFold(value, "7BIT") {
@@ -118,6 +122,11 @@ func (c *contactCard) property(line string, prop *contactCardProperty) error {
 		}
 		c.fallback = strings.Join(name, " ")
 	case "NOTE":
+		if c.noteSeen {
+			c.problem = "multiple NOTE properties"
+			return nil
+		}
+		c.noteSeen = true
 		c.entry.note = contactCardUnescape.Replace(value)
 	case "EMAIL":
 		if len(c.emails) >= maxContactImportRows {

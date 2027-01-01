@@ -46,7 +46,7 @@ import {
 import { Separator } from "@/components/ui/separator"
 import { ConfirmDialog } from "@/components/confirm-dialog"
 import { toast } from "@/hooks/use-toast"
-import { Field } from "@/components/profile-fields"
+import { Field, profileActionIconClassName } from "@/components/profile-fields"
 
 const LINUXDO_OAUTH_HOSTS: readonly string[] = ["connect.linux.do"]
 
@@ -218,7 +218,7 @@ export default function ProfileOverview({
                   type="button"
                   variant="outline"
                   size="sm"
-                  className="min-w-0 max-w-full"
+                  className={cn("min-w-0 max-w-full", profileActionIconClassName)}
                   aria-busy={uploadAvatar.isPending}
                   onClick={() => avatarInputRef.current?.click()}
                   disabled={avatarPending}

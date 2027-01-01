@@ -4,6 +4,7 @@ import { CalendarDays, X } from "lucide-react"
 import { cn } from "@/lib/utils"
 import { ActionLabel } from "@/components/action-label"
 import { ComposerDialogHeading } from "@/components/mail-composer-parts"
+import { mailReaderActionClassName } from "@/lib/mail-reader-styles"
 import {
   type ScheduleDraft,
   durationLabel,
@@ -251,7 +252,7 @@ export default function ScheduleDialog({
             <Button
               type="button"
               variant="outline"
-              className="min-w-0"
+              className={cn("min-w-0", mailReaderActionClassName)}
               onClick={() => onOpenChange(false)}
             >
               <ActionLabel icon={X}>{uiText("取消")}</ActionLabel>

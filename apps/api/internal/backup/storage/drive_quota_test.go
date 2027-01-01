@@ -30,7 +30,14 @@ func (s *driveQuotaStats) String() string {
 // Run the real upload loop against a provider that rejects a selected stage
 // before applying it. The finalize case also exercises a fully received upload
 // whose completion metadata is not yet available.
-func quotaDriveUpload(t *testing.T, ctx context.Context, opts Options, phase string, reject func() string) (Report, error, *driveQuotaStats) {
+func quotaDriveUpload(t *testing.T, ctx context.Context, opts Options, phase string, reject func(*http.Request) io.Reader) (Report, error, *driveQuotaStats) {
+	t.Helper()
+	return retryDriveResponseUpload(t, ctx, opts, phase, func(req *http.Request) (int, http.Header, io.Reader) {
+		return http.StatusForbidden, nil, reject(req)
+	})
+}
+
+func retryDriveResponseUpload(t *testing.T, ctx context.Context, opts Options, phase string, reject func(*http.Request) (int, http.Header, io.Reader)) (Report, error, *driveQuotaStats) {
 	t.Helper()
 	file, receipt, data := fixture(t)
 	d := driveDestination("quota")
@@ -85,10 +92,10 @@ func quotaDriveUpload(t *testing.T, ctx context.Context, opts Options, phase str
 		}
 		stats.calls[stage]++
 		if stage == phase {
-			if body := reject(); body != "" {
+			if status, header, body := reject(req); body != nil {
 				stats.failures++
-				return &http.Response{StatusCode: http.StatusForbidden, Header: make(http.Header), Request: req,
-					Body: &driveJSONRetryBody{Reader: strings.NewReader(body), closes: &stats.closes}}, nil
+				return &http.Response{StatusCode: status, Header: header, Request: req,
+					Body: &driveJSONRetryBody{Reader: body, closes: &stats.closes}}, nil
 			}
 		}
 		status := http.StatusOK
@@ -145,6 +152,19 @@ func quotaDriveUpload(t *testing.T, ctx context.Context, opts Options, phase str
 	return report, err, stats
 }
 
+func driveQuotaFailureBody(req *http.Request, mode string) io.Reader {
+	if mode == "unexpected EOF" || mode == "attempt timeout" {
+		return driveJSONReadError{Reader: strings.NewReader(`{"error":{"errors":[`), fail: func() error {
+			if mode == "attempt timeout" {
+				<-req.Context().Done()
+				return req.Context().Err()
+			}
+			return io.ErrUnexpectedEOF
+		}}
+	}
+	return strings.NewReader(fmt.Sprintf(`{"error":{"errors":[{"reason":%q}]}}`, mode))
+}
+
 func TestDriveQuotaRetryRecovery(t *testing.T) {
 	for _, resumable := range []bool{false, true} {
 		phases := []string{"session", "chunk"}
@@ -152,22 +172,23 @@ func TestDriveQuotaRetryRecovery(t *testing.T) {
 			phases = []string{"generate", "session", "status", "chunk", "finalize", "metadata", "media"}
 		}
 		for _, phase := range phases {
-			for _, reason := range []string{"rateLimitExceeded", "userRateLimitExceeded"} {
+			for _, reason := range []string{"rateLimitExceeded", "userRateLimitExceeded", "unexpected EOF", "attempt timeout"} {
 				t.Run(fmt.Sprintf("resumable=%v/%s/%s", resumable, phase, reason), func(t *testing.T) {
 					synctest.Test(t, func(t *testing.T) {
 						start := time.Now()
 						opts := DefaultOptions()
+						opts.AttemptTimeout = 5 * time.Second
 						store := &retryCheckpointStore{}
 						if resumable {
 							opts.Checkpoints = store
 						}
 						failed := false
-						report, err, stats := quotaDriveUpload(t, t.Context(), opts, phase, func() string {
+						report, err, stats := quotaDriveUpload(t, t.Context(), opts, phase, func(req *http.Request) io.Reader {
 							if failed {
-								return ""
+								return nil
 							}
 							failed = true
-							return fmt.Sprintf(`{"error":{"errors":[{"reason":%q}]}}`, reason)
+							return driveQuotaFailureBody(req, reason)
 						})
 						if err != nil || len(report.Destinations) != 1 {
 							t.Fatalf("upload did not recover: report=%+v err=%v stats=%s", report, err, stats)
@@ -176,6 +197,9 @@ func TestDriveQuotaRetryRecovery(t *testing.T) {
 						wait := time.Second
 						if phase == "finalize" {
 							wantAttempts, wait = 3, 3*time.Second
+						}
+						if reason == "attempt timeout" {
+							wait += opts.AttemptTimeout
 						}
 						result := report.Destinations[0]
 						if result.State != "succeeded" || result.Attempts != wantAttempts || result.ErrorCode != "" || result.CompletedAt == nil || stats.failures != 1 || stats.closes != 1 || stats.uploads != 1 || len(stats.objects) != 1 {
@@ -228,7 +252,7 @@ func TestDriveQuotaPermanentFailure(t *testing.T) {
 						opts.Checkpoints = &retryCheckpointStore{}
 						phase = "generate"
 					}
-					report, err, stats := quotaDriveUpload(t, t.Context(), opts, phase, func() string { return response })
+					report, err, stats := quotaDriveUpload(t, t.Context(), opts, phase, func(*http.Request) io.Reader { return strings.NewReader(response) })
 					if !errors.Is(err, ErrPartialFailure) || len(report.Destinations) != 1 {
 						t.Fatalf("unexpected result: %+v %v", report, err)
 					}
@@ -244,45 +268,54 @@ func TestDriveQuotaPermanentFailure(t *testing.T) {
 
 func TestDriveQuotaRetryAttemptsAndCancellation(t *testing.T) {
 	for _, resumable := range []bool{false, true} {
-		for _, mode := range []string{"one attempt", "three attempts", "cancel", "deadline"} {
-			t.Run(fmt.Sprintf("resumable=%v/%s", resumable, mode), func(t *testing.T) {
-				synctest.Test(t, func(t *testing.T) {
-					opts := DefaultOptions()
-					phase := "session"
-					if resumable {
-						opts.Checkpoints = &retryCheckpointStore{}
-						phase = "generate"
-					}
-					ctx := t.Context()
-					wantAttempts, wantState, wantCode := 3, "failed", "remote_temporary_error"
-					switch mode {
-					case "one attempt":
-						opts.Attempts, wantAttempts = 1, 1
-					case "cancel":
-						var cancel context.CancelFunc
-						ctx, cancel = context.WithCancel(ctx)
-						defer cancel()
-						timer := time.AfterFunc(500*time.Millisecond, cancel)
-						defer timer.Stop()
-						wantAttempts, wantState, wantCode = 1, "cancelled", "cancelled"
-					case "deadline":
-						var cancel context.CancelFunc
-						ctx, cancel = context.WithTimeout(ctx, 500*time.Millisecond)
-						defer cancel()
-						wantAttempts, wantState, wantCode = 1, "cancelled", "cancelled"
-					}
-					report, err, stats := quotaDriveUpload(t, ctx, opts, phase, func() string {
-						return `{"error":{"errors":[{"reason":"rateLimitExceeded"}]}}`
+		for _, failureMode := range []string{"rateLimitExceeded", "unexpected EOF", "attempt timeout"} {
+			for _, mode := range []string{"one attempt", "three attempts", "cancel", "deadline"} {
+				t.Run(fmt.Sprintf("resumable=%v/%s/%s", resumable, failureMode, mode), func(t *testing.T) {
+					synctest.Test(t, func(t *testing.T) {
+						opts := DefaultOptions()
+						opts.AttemptTimeout = 5 * time.Second
+						phase := "session"
+						if resumable {
+							opts.Checkpoints = &retryCheckpointStore{}
+							phase = "generate"
+						}
+						ctx := t.Context()
+						wantAttempts, wantState, wantCode := 3, "failed", "remote_temporary_error"
+						switch failureMode {
+						case "unexpected EOF":
+							wantCode = "network_error"
+						case "attempt timeout":
+							wantCode = "timeout"
+						}
+						switch mode {
+						case "one attempt":
+							opts.Attempts, wantAttempts = 1, 1
+						case "cancel":
+							var cancel context.CancelFunc
+							ctx, cancel = context.WithCancel(ctx)
+							defer cancel()
+							timer := time.AfterFunc(500*time.Millisecond, cancel)
+							defer timer.Stop()
+							wantAttempts, wantState, wantCode = 1, "cancelled", "cancelled"
+						case "deadline":
+							var cancel context.CancelFunc
+							ctx, cancel = context.WithTimeout(ctx, 500*time.Millisecond)
+							defer cancel()
+							wantAttempts, wantState, wantCode = 1, "cancelled", "cancelled"
+						}
+						report, err, stats := quotaDriveUpload(t, ctx, opts, phase, func(req *http.Request) io.Reader {
+							return driveQuotaFailureBody(req, failureMode)
+						})
+						if !errors.Is(err, ErrPartialFailure) || len(report.Destinations) != 1 {
+							t.Fatalf("unexpected result: %+v %v", report, err)
+						}
+						result := report.Destinations[0]
+						if result.State != wantState || result.ErrorCode != wantCode || result.Attempts != wantAttempts || result.ObjectKey != "" || result.CompletedAt != nil || stats.failures != wantAttempts || stats.closes != wantAttempts || stats.uploads != 0 || len(stats.objects) != 0 {
+							t.Fatalf("incorrect retry limit or cancellation: result=%+v stats=%s", result, stats)
+						}
 					})
-					if !errors.Is(err, ErrPartialFailure) || len(report.Destinations) != 1 {
-						t.Fatalf("unexpected result: %+v %v", report, err)
-					}
-					result := report.Destinations[0]
-					if result.State != wantState || result.ErrorCode != wantCode || result.Attempts != wantAttempts || result.ObjectKey != "" || result.CompletedAt != nil || stats.failures != wantAttempts || stats.closes != wantAttempts || stats.uploads != 0 || len(stats.objects) != 0 {
-						t.Fatalf("incorrect retry limit or cancellation: result=%+v stats=%s", result, stats)
-					}
 				})
-			})
+			}
 		}
 	}
 }

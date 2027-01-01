@@ -984,6 +984,9 @@ func (a *App) handleTestSMTP(w http.ResponseWriter, r *http.Request) {
 			Time:           now,
 		})
 		subject, bodyText, bodyHTML = rendered.Subject, rendered.Text, rendered.HTML
+	} else if !errors.Is(err, sql.ErrNoRows) {
+		respondError(w, http.StatusInternalServerError, "failed to load template")
+		return
 	}
 	mimeBytes, err := BuildMIME(MIMEMessage{
 		From:      from,

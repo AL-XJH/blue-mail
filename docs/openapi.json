@@ -566,7 +566,7 @@
           {
             "name": "q",
             "in": "query",
-            "description": "Literal search over subject, sender, recipient, snippet, text body, and attachment filename.",
+            "description": "Literal search over subject, sender, recipient, snippet, text body, and attachment filename. Double quotes group a phrase; a backslash escapes a double quote or backslash. Inner quotes and phrase whitespace match literally. Queries containing only grouping quotes and whitespace return 400.",
             "schema": {"type": "string"}
           }
         ],

@@ -14,6 +14,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -37,8 +38,9 @@ const (
 	sendSourceRuleForward         = "rule_forward"
 	sendSourceForwardVerification = "forward_verification"
 
-	sendQueueStaleAfter  = 15 * time.Minute
-	sendQueueConcurrency = 4
+	sendQueueStaleAfter   = 15 * time.Minute
+	sendQueueConcurrency  = 4
+	sendQueueScanInterval = 10 * time.Second
 
 	sendQueueDeliveredMarkerDir = "send_queue_delivered"
 )
@@ -304,7 +306,7 @@ func (a *App) enqueueSendTx(ctx context.Context, tx *sql.Tx, in sendQueueInput, 
 
 func (a *App) sendQueueWorker(ctx context.Context) {
 	a.log.Info("send queue worker started")
-	ticker := time.NewTicker(10 * time.Second)
+	ticker := time.NewTicker(sendQueueScanInterval)
 	defer ticker.Stop()
 	for {
 		select {
@@ -376,38 +378,67 @@ func (a *App) dueSendQueueIDs(ctx context.Context) ([]string, error) {
 }
 
 func (a *App) processDueSendQueue(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	started := time.Now()
 	// 恢复只写回已发生的投递结果。即使重启时停用了中继，也要处理
 	// 已接受、部分成功和结果未知的旧任务，不能让它们一直停在 sending。
 	if err := a.recoverStaleSendQueueItems(ctx); err != nil {
 		return err
 	}
+	attempted := make(map[string]struct{})
+	for {
+		more, err := a.processDueSendQueueBatch(ctx, attempted)
+		if err != nil {
+			return err
+		}
+		// Finish the batch before yielding; continue only after a full batch with a successful claim.
+		if !more || time.Since(started) >= sendQueueScanInterval {
+			return ctx.Err()
+		}
+	}
+}
+
+func (a *App) processDueSendQueueBatch(ctx context.Context, attempted map[string]struct{}) (bool, error) {
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
 	if strings.TrimSpace(a.config().SMTPHost) == "" {
-		return nil
+		return false, nil
 	}
 	ids, err := a.dueSendQueueIDs(ctx)
 	if err != nil || len(ids) == 0 {
-		return err
+		return false, err
 	}
 	sem := make(chan struct{}, sendQueueConcurrency)
+	var claimed atomic.Bool
 	// App.Close 会在 worker 退出后关闭数据库。取消时停止派发，
 	// 已提交 DATA 的连接必须等到最终答复并写回，外层仍有整体停机时限。
 	var active sync.WaitGroup
 dispatch:
 	for _, id := range ids {
+		// A released claim can remain due; leave it for the next scan.
+		if _, seen := attempted[id]; seen {
+			continue
+		}
 		select {
 		case <-ctx.Done():
 			break dispatch
 		case sem <- struct{}{}:
 		}
+		attempted[id] = struct{}{}
 		active.Go(func() {
 			defer func() { <-sem }()
 			if ctx.Err() == nil && strings.TrimSpace(a.config().SMTPHost) != "" {
-				a.processSendQueueItem(ctx, id)
+				if a.processSendQueueItem(ctx, id) {
+					claimed.Store(true)
+				}
 			}
 		})
 	}
 	active.Wait()
-	return ctx.Err()
+	return len(ids) == 20 && claimed.Load(), ctx.Err()
 }
 
 const (
@@ -630,7 +661,8 @@ func (a *App) releaseUnsentClaim(parent context.Context, id, token string) {
 	}
 }
 
-func (a *App) processSendQueueItem(ctx context.Context, id string) {
+// 返回是否成功领取，让扫描在整批无法领取时结束并等待下一次轮询。
+func (a *App) processSendQueueItem(ctx context.Context, id string) (claimed bool) {
 	item, err := a.claimSendQueueItem(ctx, id)
 	if err != nil {
 		if !errors.Is(err, sql.ErrNoRows) {
@@ -638,6 +670,7 @@ func (a *App) processSendQueueItem(ctx context.Context, id string) {
 		}
 		return
 	}
+	claimed = true
 	stopRenewal, leaseLost := a.startSendLeaseRenewal(ctx, item)
 	defer func() { stopRenewal() }()
 	// 已入库的旧信封也必须完整有效。缺失或损坏的 RCPT 不应连接中继。
@@ -710,6 +743,7 @@ func (a *App) processSendQueueItem(ctx context.Context, id string) {
 	if err != nil {
 		a.finishSendQueueAttempt(ctx, item, leaseLost, result, err)
 	}
+	return
 }
 
 func (a *App) finishSendQueueAttempt(ctx context.Context, item sendQueueItem, leaseLost <-chan struct{}, result smtpSendResult, err error) {

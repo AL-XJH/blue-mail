@@ -33,6 +33,7 @@ import json
 import re
 import tempfile
 import urllib3
+import uuid
 from collections import Counter
 from pathlib import Path
 
@@ -108,6 +109,19 @@ def fetch_one(domain: str, min_px: int, vector: bool):
     return domain, None
 
 
+def write_atomic(path: Path, payload: bytes) -> None:
+    staged = path.with_name(f".favicon-{uuid.uuid4().hex}.tmp")
+    stream = staged.open("xb")
+    try:
+        with stream as output:
+            output.write(payload)
+        if path.exists():
+            staged.chmod(path.stat().st_mode)
+        staged.replace(path)
+    finally:
+        staged.unlink(missing_ok=True)
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--domains", required=True)
@@ -139,9 +153,8 @@ def main() -> None:
             # Check the existing file without truncating its previous mapping.
             with output.open("a", encoding="utf-8"):
                 pass
-        else:
-            with tempfile.TemporaryFile(dir=output.parent):
-                pass
+        with tempfile.TemporaryFile(dir=output.parent):
+            pass
     except OSError as error:
         ap.error(f"cannot prepare output manifest: {error}")
 
@@ -178,14 +191,14 @@ def main() -> None:
                 slug = f"{base}-{n}"
                 n += 1
         used.add(slug)
-        (assets / f"{slug}.{kind}").write_bytes(payload)
+        write_atomic(assets / f"{slug}.{kind}", payload)
         for other in ("svg", "png", "ico"):
             if other != kind:
                 (assets / f"{slug}.{other}").unlink(missing_ok=True)
         mapping[domain] = slug
         written[kind] += 1
 
-    output.write_text(json.dumps(mapping, ensure_ascii=False, indent=0), encoding="utf-8")
+    write_atomic(output, json.dumps(mapping, ensure_ascii=False, indent=0).encode("utf-8"))
     print(json.dumps({
         "candidates": len(domains),
         "usable": len(results),
