@@ -86,6 +86,12 @@ export function DirectorySelect<T extends { id: string }>({
     closeIfDisabled()
     const observer = new MutationObserver(closeIfDisabled)
     observer.observe(button, { attributeFilter: ["disabled"] })
+    // 禁用状态也可由任一层 fieldset 继承，首个 legend 的例外仍交给 :disabled 判断。
+    for (let ancestor = button.parentElement; ancestor; ancestor = ancestor.parentElement) {
+      if (ancestor.tagName === "FIELDSET") {
+        observer.observe(ancestor, { attributeFilter: ["disabled"] })
+      }
+    }
     return () => observer.disconnect()
   }, [open, search])
   const selected = React.useMemo(() => items.find((item) => item.id === value), [items, value])

@@ -2,7 +2,10 @@
 # 分容器模式下 Rspamd 已挂载共享数据库并带有 SQLite 客户端。
 # 只在 API 完成建表后运行一次，失败时保持原有投递和认证行为。
 set -eu
-[ "${BLUE_MAIL_DB_DRIVER:-}" = sqlite ] || exit 0
+case "${BLUE_MAIL_DB_DRIVER:-}" in
+sqlite|sqlite3) ;;
+*) exit 0 ;;
+esac
 indexes=${1:?missing index script}
 db=${BLUE_MAIL_DB_PATH:-/data/blue-mail.db}
 failures=0

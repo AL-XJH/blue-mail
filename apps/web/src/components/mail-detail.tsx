@@ -98,7 +98,7 @@ import { mailBodyFindTerms, senderSearchQuery } from "@/lib/mail-search"
 import { stripHtml } from "@/lib/mail-html-text"
 import { requireMailTranslation, translationSnapshot } from "@/lib/mail-translation"
 import { shouldOfferTranslation } from "@/lib/translation-offer"
-import { cn, formatDate, formatDateTime } from "@/lib/utils"
+import { cn, formatDate, formatDateTime, isComposing } from "@/lib/utils"
 
 // 触屏端没有右键菜单；详情页里的⋯菜单必须能完成列表右键里的整理动作。
 // 文件夹只列可移动的目标：外部导入件只能进该账号的镜像文件夹，后端按角色解析，
@@ -205,6 +205,7 @@ export function CompactMessageDetail({
 
   selected,
   threadMessages,
+  threadFailure,
   loading,
   failure,
   labels,
@@ -245,6 +246,7 @@ export function CompactMessageDetail({
   searchQuery?: string
 
   threadMessages: MailMessage[]
+  threadFailure?: React.ReactNode
   loading: boolean
   failure?: React.ReactNode
   labels: MailLabel[]
@@ -620,8 +622,14 @@ export function CompactMessageDetail({
               />
             </div>
             <div className="p-4 @lg/reader:px-6">
+              {threadFailure}
               {threadMessages.length > 1 && (
                 <ThreadMessages
+                  key={JSON.stringify([
+                    selected.mailboxId,
+                    selected.externalAccountId,
+                    selected.threadId || selected.id,
+                  ])}
                   selectedId={selected.id}
                   threadMessages={threadMessages}
                   onSelect={onSelect}
@@ -665,11 +673,36 @@ function ThreadMessages({
   }, [onSelect])
   const [expanded, setExpanded] = React.useState(threadMessages.length <= 4)
   const [limit, setLimit] = React.useState(4)
+  const unread = React.useMemo(
+    () => threadUnread(threadMessages, selectedId),
+    [threadMessages, selectedId]
+  )
   const listId = React.useId()
+  const list = React.useRef<HTMLDivElement>(null)
+  const pendingFocus = React.useRef<{
+    ids: Set<string>
+    trigger: HTMLButtonElement
+    selectedId: string
+  } | null>(null)
+  React.useLayoutEffect(() => {
+    const pending = pendingFocus.current
+    pendingFocus.current = null
+    if (!pending || !expanded || pending.selectedId !== selectedId) return
+    if (
+      document.activeElement !== pending.trigger &&
+      (pending.trigger.isConnected || document.activeElement !== document.body)
+    )
+      return
+    const target = Array.from(
+      list.current?.querySelectorAll<HTMLButtonElement>("[data-thread-message-id]") ?? []
+    ).find((button) => !pending.ids.has(button.dataset.threadMessageId!))
+    target?.focus({ preventScroll: true })
+    target?.scrollIntoView({ block: "nearest", inline: "nearest" })
+  }, [expanded, limit, selectedId, threadMessages])
   return React.useMemo(() => {
     const { rows, remaining } = readerThreadWindow(threadMessages, selectedId, limit)
     if (!rows.length) return null
-    const { count, next } = threadUnread(threadMessages, selectedId)
+    const { count, next } = unread
     return (
       <div className="mb-5 min-w-0 rounded-xl border border-border/80 bg-muted/30 p-1">
         <div className="flex flex-wrap items-center justify-between gap-1.5 @4xl/reader:gap-2">
@@ -707,37 +740,15 @@ function ThreadMessages({
             </Button>
           )}
         </div>
-        <div id={listId} hidden={!expanded} className="max-h-64 space-y-0.5 overflow-y-auto">
+        <div
+          ref={list}
+          id={listId}
+          hidden={!expanded}
+          className="max-h-64 space-y-0.5 overflow-y-auto"
+        >
           {expanded &&
             rows.map((item) => (
-              <Button
-                type="button"
-                variant="ghost"
-                key={item.id}
-                onClick={() => select.current(item.id, item)}
-                className="flex h-auto min-h-10 w-full min-w-0 justify-between gap-3 px-2 py-1 text-left font-normal"
-              >
-                <span className="min-w-0">
-                  <span className="block truncate text-xs font-medium" title={senderTitle(item)}>
-                    {item.folder === "Drafts" && (
-                      <span className="mr-1 text-brand-strong">{uiText("草稿")}</span>
-                    )}
-                    {item.isRead === false && item.folder !== "Drafts" && (
-                      <span className="mr-1 font-semibold text-brand-strong">{uiText("未读")}</span>
-                    )}
-                    <bdi>{senderDisplayName(item)}</bdi>
-                  </span>
-                  <span className="block truncate text-xs text-muted-foreground">
-                    {item.subject || uiText("(无主题)")}
-                  </span>
-                </span>
-                <span
-                  title={formatDateTime(item.receivedAt, language)}
-                  className="shrink-0 text-xs tabular-nums text-muted-foreground"
-                >
-                  {formatDate(item.receivedAt, language)}
-                </span>
-              </Button>
+              <ThreadMessageRow key={item.id} item={item} language={language} select={select} />
             ))}
           {expanded && remaining > 0 && (
             <Button
@@ -745,7 +756,17 @@ function ThreadMessages({
               variant="outline"
               size="sm"
               className={cn("min-w-0 max-w-full", mailReaderActionClassName)}
-              onClick={() => setLimit(limit + 10)}
+              onClick={(event) => {
+                pendingFocus.current =
+                  event.detail === 0
+                    ? {
+                        ids: new Set(rows.map((item) => item.id)),
+                        trigger: event.currentTarget,
+                        selectedId,
+                      }
+                    : null
+                setLimit(limit + 10)
+              }}
             >
               <ActionLabel icon={ChevronDown}>
                 {uiText("显示更多（剩余 {0} 项）", [remaining])}
@@ -755,13 +776,55 @@ function ThreadMessages({
         </div>
       </div>
     )
-  }, [selectedId, threadMessages, language, expanded, limit, listId])
+  }, [selectedId, threadMessages, language, expanded, limit, listId, unread])
 }
+
+const ThreadMessageRow = React.memo(function ThreadMessageRow({
+  item,
+  language,
+  select,
+}: {
+  item: MailMessage
+  language: Language
+  select: React.RefObject<(id: string | null, message?: MailMessage) => void>
+}) {
+  return (
+    <Button
+      type="button"
+      variant="ghost"
+      data-thread-message-id={item.id}
+      onClick={() => select.current(item.id, item)}
+      className="flex h-auto min-h-10 w-full min-w-0 justify-between gap-3 px-2 py-1 text-left font-normal"
+    >
+      <span className="min-w-0">
+        <span className="block truncate text-xs font-medium" title={senderTitle(item)}>
+          {item.folder === "Drafts" && (
+            <span className="mr-1 text-brand-strong">{uiText("草稿")}</span>
+          )}
+          {item.isRead === false && item.folder !== "Drafts" && (
+            <span className="mr-1 font-semibold text-brand-strong">{uiText("未读")}</span>
+          )}
+          <bdi>{senderDisplayName(item)}</bdi>
+        </span>
+        <span className="block truncate text-xs text-muted-foreground">
+          {item.subject || uiText("(无主题)")}
+        </span>
+      </span>
+      <span
+        title={formatDateTime(item.receivedAt, language)}
+        className="shrink-0 text-xs tabular-nums text-muted-foreground"
+      >
+        {formatDate(item.receivedAt, language)}
+      </span>
+    </Button>
+  )
+})
 
 export function DetailedMessageContent({
   searchQuery = "",
   message,
   threadMessages,
+  threadFailure,
   onSelect,
   language,
   canDownloadAttachments,
@@ -773,6 +836,7 @@ export function DetailedMessageContent({
   message?: MailMessage
   searchQuery?: string
   threadMessages: MailMessage[]
+  threadFailure?: React.ReactNode
   onSelect: (id: string | null, message?: MailMessage) => void
 
   language: Language
@@ -799,9 +863,15 @@ export function DetailedMessageContent({
         </>
       }
     >
-      <div key={messageKey} className="p-4 @lg/reader:px-6">
+      <div className="p-4 @lg/reader:px-6">
+        {threadFailure}
         {threadMessages.length > 1 && (
           <ThreadMessages
+            key={JSON.stringify([
+              message.mailboxId,
+              message.externalAccountId,
+              message.threadId || message.id,
+            ])}
             selectedId={message.id}
             threadMessages={threadMessages}
             onSelect={onSelect}
@@ -809,6 +879,7 @@ export function DetailedMessageContent({
           />
         )}
         <MessageContent
+          key={messageKey}
           onComposeTo={labels.onComposeTo}
           searchQuery={searchQuery}
 
@@ -1270,7 +1341,7 @@ const MessageMetaPanel = React.memo(function MessageMetaPanel({
         </div>
         <div className="mt-0.5 flex min-w-0 items-center gap-1 text-xs text-muted-foreground">
           <ReaderAddress address={fromAddress} to={fromInput} onComposeTo={onComposeTo} truncate />
-          {fromInput && <CopyAddress label={uiText("复制发件人地址")} value={fromInput} />}
+          {fromInput && <CopyAddress label={uiText("复制发件人地址")} getValue={() => fromInput} />}
           {senderQuery && (
             <Button
               type="button"
@@ -1293,7 +1364,7 @@ const MessageMetaPanel = React.memo(function MessageMetaPanel({
               {uiText("回复地址")}
             </span>
             <ReaderAddress address={replyTo} to={replyTo} onComposeTo={onComposeTo} />
-            <CopyAddress label={uiText("复制回复地址")} value={replyTo} />
+            <CopyAddress label={uiText("复制回复地址")} getValue={() => replyTo} />
           </div>
         )}
         <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5 text-xs leading-5">
@@ -1319,6 +1390,9 @@ const MessageMetaPanel = React.memo(function MessageMetaPanel({
               </DialogTrigger>
               <DialogContent
                 aria-describedby={undefined}
+                onEscapeKeyDown={(event) => {
+                  if (isComposing(event)) event.preventDefault()
+                }}
                 className="flex h-[80svh] max-w-3xl flex-col gap-3 overflow-hidden p-4 sm:p-6"
               >
                 <DialogTitle className="truncate pr-6">
@@ -1432,7 +1506,7 @@ function MessageLabelOptions({
   if (!availableLabels.length) {
     return <DropdownMenuItem disabled>{uiText("请先在侧栏新建标签")}</DropdownMenuItem>
   }
-  const hasLabel = mailLabelMembership(labels)
+  const hasLabel = mailLabelMembership(labels, false)
   return availableLabels.map((label) => {
     const active = hasLabel(label)
     return (
@@ -1456,7 +1530,7 @@ function MessageLabelOptions({
   })
 }
 
-function CopyAddress({ label, value }: { label: string; value: string | undefined }) {
+function CopyAddress({ label, getValue }: { label: string; getValue: () => string | undefined }) {
   return (
     <Button
       variant="ghost"
@@ -1466,6 +1540,7 @@ function CopyAddress({ label, value }: { label: string; value: string | undefine
       title={label}
       aria-label={label}
       onClick={async () => {
+        const value = getValue()
         if (!value) {
           toast({ title: uiText("地址格式不完整，请核对后手动复制") })
           return
@@ -1530,7 +1605,7 @@ function AddressList({
       )}
       <CopyAddress
         label={uiText(values.length > 1 ? "复制全部{0}地址" : "复制{0}地址", [label])}
-        value={readerAddressInput(values)}
+        getValue={() => readerAddressInput(values)}
       />
     </div>
   )

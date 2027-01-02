@@ -55,7 +55,8 @@ export function SenderRuleForm({
     [mailboxId, email, reason, rules, oppositeRules, uncertain]
   )
   const stale = !!review && !sameSenderRulePlan(review, plan)
-  const disabled = busy || checking || plan.unchanged
+  const missingMailbox = mailboxId !== "all" && !mailboxes.some((item) => item.id === mailboxId)
+  const disabled = busy || checking || missingMailbox || plan.unchanged
   const noteLabel = uiText(allow ? "备注" : "原因")
   const updatingNote = !!plan.existing && !plan.opposite && !plan.globalOpposite
   const action = uiText(allow ? "加入白名单" : "加入拦截")
@@ -79,6 +80,7 @@ export function SenderRuleForm({
     [
       uiText("发件人：{0}", [review.input.email]),
       uiText("适用邮箱：{0}", [scope]),
+      missingMailbox && uiText("适用邮箱当前不可用，请重新选择或等待列表更新。"),
       review.uncertain &&
         uiText(
           "名单加载失败，无法完整核对。保存可能覆盖已有内容或移除另一份名单中的同范围或全局规则。"
@@ -123,6 +125,11 @@ export function SenderRuleForm({
               onChange={onMailboxChange}
             />
           </Field>
+          {missingMailbox && (
+            <p role="alert" className="text-sm text-destructive">
+              {uiText("适用邮箱当前不可用，请重新选择或等待列表更新。")}
+            </p>
+          )}
           <Field label={uiText("发件人邮箱")}>
             <Input
               name="email"

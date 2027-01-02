@@ -125,8 +125,67 @@ func TestTranslateTelegramPayloadLeavesChineseAlone(t *testing.T) {
 	}
 }
 
+func TestTranslateTelegramPayloadWithoutBody(t *testing.T) {
+	for _, tc := range []struct {
+		name, body, subject  string
+		mail, telegram, want bool
+	}{
+		{"empty body", "", "Your monthly invoice is available", true, true, true},
+		{"whitespace body", " \t\n", "Your monthly invoice is available", true, true, true},
+		{"Chinese subject", "", "您的月度账单已生成", true, true, false},
+		{"short subject", "", "OK", true, true, false},
+		{"mail translation disabled", "", "Your monthly invoice is available", false, true, false},
+		{"Telegram translation disabled", "", "Your monthly invoice is available", true, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			resetTranslateCache(t)
+			defer resetTranslateCache(t)
+			var hits atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				hits.Add(1)
+				if err := r.ParseForm(); err != nil || len(r.Form["q"]) != 1 || r.Form.Get("q") != tc.subject {
+					t.Errorf("translation input=%v err=%v", r.Form["q"], err)
+				}
+				_ = json.NewEncoder(w).Encode([][]string{{"您的月度账单已生成", "en"}})
+			}))
+			defer server.Close()
+			old := googleDictEndpoint
+			googleDictEndpoint = server.URL
+			defer func() { googleDictEndpoint = old }()
+			a := &App{}
+			a.updateConfig(func(cfg *Config) {
+				cfg.MailTranslateEnabled = tc.mail
+				cfg.TelegramTranslateEnabled = tc.telegram
+			})
+			payload := telegramNotificationPayload{Text: "original card", Subject: tc.subject, Body: tc.body, From: "Billing"}
+			got := a.translateTelegramPayload(t.Context(), payload)
+			if got.Body != payload.Body {
+				t.Fatalf("empty body changed: %q", got.Body)
+			}
+			if tc.want {
+				if hits.Load() != 1 || got.Subject != "您的月度账单已生成" || !strings.HasPrefix(got.Text, "<b>您的月度账单已生成</b>\nBilling") || strings.Contains(got.Text, "<blockquote>") {
+					t.Fatalf("requests=%d payload=%+v", hits.Load(), got)
+				}
+			} else if hits.Load() != 0 || got.Text != payload.Text || got.Subject != payload.Subject || got.Parts != nil {
+				t.Fatalf("requests=%d payload=%+v", hits.Load(), got)
+			}
+		})
+	}
+}
+
 // 端到端：worker 取到一封英文邮件，发给 Telegram 之前应该已经翻成中文。
 func TestTelegramWorkerSendsTranslatedText(t *testing.T) {
+	for _, tc := range []struct{ name, body string }{
+		{"subject and body", "Your monthly invoice is now available. We charged your card ending in 4242 for $20.00 on November 1. Thanks for your business."},
+		{"subject only", ""},
+		{"long body", strings.TrimSpace(strings.Repeat("Please review this invoice. ", 30))},
+	} {
+		t.Run(tc.name, func(t *testing.T) { testTelegramWorkerSendsTranslatedText(t, tc.body) })
+	}
+}
+
+func testTelegramWorkerSendsTranslatedText(t *testing.T, body string) {
+	t.Helper()
 	resetTranslateCache(t)
 	a := newTelegramTestApp(t)
 	// 推送翻译默认要开两个开关，测试里显式打开，别依赖 env。
@@ -174,7 +233,7 @@ func TestTelegramWorkerSendsTranslatedText(t *testing.T) {
 	payload := telegramNotificationPayload{
 		Text:    "<b>Your invoice for November is available</b>",
 		Subject: "Your invoice for November is available",
-		Body:    "Your monthly invoice is now available. We charged your card ending in 4242 for $20.00 on November 1. Thanks for your business.",
+		Body:    body,
 		Mailbox: "user@example.test",
 		From:    "Stripe Billing no-reply@stripe.test",
 	}
@@ -195,7 +254,11 @@ func TestTelegramWorkerSendsTranslatedText(t *testing.T) {
 	if strings.Contains(first, "Your monthly invoice is now available") {
 		t.Fatalf("原文没被替换掉: %q", first)
 	}
-	if !strings.HasPrefix(first, "<b>这是译文正文。</b>\nStripe Billing\n\n<blockquote>这是译文正文。") {
+	wantPrefix := "<b>这是译文正文。</b>\nStripe Billing"
+	if body != "" {
+		wantPrefix += "\n\n<blockquote>这是译文正文。"
+	}
+	if !strings.HasPrefix(first, wantPrefix) {
 		t.Fatalf("卡片应为译文主题、发件人、正文引用块: %q", first)
 	}
 	var delivered string
@@ -241,15 +304,15 @@ func BenchmarkTelegramLongBodyTranslationCheck(b *testing.B) {
 	}
 }
 
-func TestTranslateTelegramPayloadKeepsMultibyteTail(t *testing.T) {
+func TestTranslateTelegramPayloadLimitsMultibytePreview(t *testing.T) {
 	resetTranslateCache(t)
 	defer resetTranslateCache(t)
-	prefix := strings.Repeat("a", telegramTranslateMaxRunes-1) + "📩"
+	prefix := strings.Repeat("Please review this 📩\n", 12)
 	tail := "界面原文" + strings.Repeat("正文", 512)
 	var hits atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		hits.Add(1)
-		if err := r.ParseForm(); err != nil || len(r.Form["q"]) != 1 || r.Form.Get("q") != prefix {
+		if err := r.ParseForm(); err != nil || len(r.Form["q"]) != 1 || r.Form.Get("q") != strings.TrimSpace(prefix) {
 			t.Errorf("unexpected translation input length %d, err=%v", len(r.Form.Get("q")), err)
 		}
 		_ = json.NewEncoder(w).Encode([][]string{{"译文", "en"}})
@@ -264,10 +327,7 @@ func TestTranslateTelegramPayloadKeepsMultibyteTail(t *testing.T) {
 		cfg.TelegramTranslateEnabled = true
 	})
 	got := a.translateTelegramPayload(t.Context(), telegramNotificationPayload{Body: prefix + tail})
-	if hits.Load() != 1 || got.Body != "译文"+tail {
+	if hits.Load() != 1 || got.Body != "译文\n…" || strings.Contains(got.Text, tail[:12]) {
 		t.Fatalf("requests=%d translated length=%d", hits.Load(), len(got.Body))
-	}
-	if telegramTruncateRunes(prefix, telegramTranslateMaxRunes) != prefix || telegramTruncateRunes(prefix+tail, telegramTranslateMaxRunes) != prefix+"…" {
-		t.Fatal("wrong truncation at UTF-8 boundary")
 	}
 }

@@ -146,7 +146,17 @@ export default function ContactImport({
   }
   const busy = batch.isPending
   return (
-    <DialogContent aria-describedby={undefined} className="min-w-0">
+    <DialogContent
+      aria-describedby={undefined}
+      className="min-w-0"
+      onEscapeKeyDown={(event) => {
+        if (
+          event.target instanceof HTMLInputElement &&
+          event.target.hasAttribute("data-pagination-jump")
+        )
+          event.preventDefault()
+      }}
+    >
       <DialogHeader>
         <DialogTitle>{uiText("导入联系人")}</DialogTitle>
       </DialogHeader>

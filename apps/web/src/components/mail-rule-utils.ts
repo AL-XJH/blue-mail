@@ -83,7 +83,7 @@ export const ruleActionLabels: Record<MailRuleAction["type"], string> = {
 
 export function normalizeDraftAction(action: MailRuleAction, labels: MailLabel[]): MailRuleAction {
   if (action.type === "label") {
-    const value = action.value || labels[0]?.name || ""
+    const value = action.value ?? labels[0]?.name ?? ""
     return {
       type: "label",
       value,

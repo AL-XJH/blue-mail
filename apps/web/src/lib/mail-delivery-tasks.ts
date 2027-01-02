@@ -4,7 +4,7 @@ import { isMailRouteId } from "./mail-selection"
 import { ApiError } from "./ui-errors"
 
 type Task =
-  | Pick<SendQueueItem, "id" | "mailboxId" | "status" | "retryable">
+  | Pick<SendQueueItem, "id" | "mailboxId" | "status" | "retryable" | "payloadAvailable">
   | Pick<ScheduledSend, "id" | "mailboxId" | "status">
 export type DeliveryAction = "retry" | "cancel" | "cancelSchedule"
 
@@ -20,7 +20,11 @@ const batchSessions = new WeakMap<Task[], number>()
 
 export function canRunDeliveryTask(item: Task, action: DeliveryAction) {
   if (action === "retry")
-    return item.status === "failed" && (!("retryable" in item) || item.retryable !== false)
+    return (
+      item.status === "failed" &&
+      (!("retryable" in item) || item.retryable !== false) &&
+      (!("payloadAvailable" in item) || item.payloadAvailable !== false)
+    )
   return item.status === "failed" || item.status === (action === "cancel" ? "queued" : "pending")
 }
 

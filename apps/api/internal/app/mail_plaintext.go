@@ -63,14 +63,25 @@ func mailTextHidden(n *html.Node) bool {
 
 func renderMailText(doc *html.Node, includeLinks, numberLists bool) string {
 	var b strings.Builder
+	var preserved []mailTextRange
+	preserveRange := func(start int) {
+		if start == b.Len() {
+			return
+		}
+		if n := len(preserved); n > 0 && preserved[n-1].end == start {
+			preserved[n-1].end = b.Len()
+		} else {
+			preserved = append(preserved, mailTextRange{start, b.Len()})
+		}
+	}
 	lineBreak := func() {
 		if b.Len() > 0 && b.String()[b.Len()-1] != '\n' {
 			b.WriteByte('\n')
 		}
 	}
 	markerEnd := -1
-	var walk func(*html.Node, *mailOrderedList)
-	walk = func(n *html.Node, parentList *mailOrderedList) {
+	var walk func(*html.Node, *mailOrderedList, bool)
+	walk = func(n *html.Node, parentList *mailOrderedList, preserve bool) {
 		var anchorHref string
 		var anchorStart int
 		var childList *mailOrderedList
@@ -81,6 +92,7 @@ func renderMailText(doc *html.Node, includeLinks, numberLists bool) string {
 			if strings.EqualFold(display, "none") {
 				return
 			}
+			preserve = mailTextPreservesWhitespace(n, preserve)
 			block = strings.EqualFold(display, "block")
 			tag := strings.ToLower(n.Data)
 			switch tag {
@@ -100,7 +112,14 @@ func renderMailText(doc *html.Node, includeLinks, numberLists bool) string {
 				}
 				return
 			case "br":
+				start := b.Len()
 				b.WriteByte('\n')
+				if preserve {
+					preserveRange(start)
+				}
+				return
+			case "hr":
+				lineBreak()
 				return
 			case "li":
 				orderedItem = parentList != nil
@@ -127,7 +146,7 @@ func renderMailText(doc *html.Node, includeLinks, numberLists bool) string {
 				// 压缩过的表格邮件里 <td> 之间没有空白，直接拼接会把
 				// 单元格糊成 "Price$10"，这里补一个分隔空格。
 				b.WriteByte(' ')
-			case "p", "div", "center", "tr", "blockquote", "section", "article", "table", "ul",
+			case "p", "div", "pre", "center", "tr", "blockquote", "section", "article", "table", "ul",
 				"dl", "dt", "dd", "h1", "h2", "h3", "h4", "h5", "h6":
 				if markerEnd != b.Len() {
 					b.WriteByte('\n')
@@ -153,17 +172,21 @@ func renderMailText(doc *html.Node, includeLinks, numberLists bool) string {
 		if n.Type == html.TextNode {
 			// html.Parse 建树时已经解过实体；再解一次会把正文里的
 			// "&lt;script&gt;" 还原成字面 <script>，改写转义示例。
-			if markerEnd == b.Len() {
+			start := b.Len()
+			if markerEnd == b.Len() && !preserve {
 				b.WriteString(strings.TrimLeftFunc(n.Data, unicode.IsSpace))
 			} else {
 				b.WriteString(n.Data)
+			}
+			if preserve {
+				preserveRange(start)
 			}
 		}
 		for c := n.FirstChild; c != nil; c = c.NextSibling {
 			if childList != nil && c.Type == html.TextNode && strings.TrimSpace(c.Data) == "" {
 				continue
 			}
-			walk(c, childList)
+			walk(c, childList, preserve)
 		}
 		if n.Type == html.ElementNode {
 			tag := strings.ToLower(n.Data)
@@ -187,7 +210,7 @@ func renderMailText(doc *html.Node, includeLinks, numberLists bool) string {
 				} else {
 					b.WriteByte('\n')
 				}
-			case "p", "div", "center", "tr", "blockquote", "section", "article", "table",
+			case "p", "div", "pre", "center", "tr", "blockquote", "section", "article", "table",
 				"dl", "dt", "dd", "h1", "h2", "h3", "h4", "h5", "h6":
 				b.WriteByte('\n')
 			}
@@ -196,8 +219,8 @@ func renderMailText(doc *html.Node, includeLinks, numberLists bool) string {
 			}
 		}
 	}
-	walk(doc, nil)
-	return normalizePlainBody(b.String())
+	walk(doc, nil, false)
+	return normalizeMailTextRanges(b.String(), preserved)
 }
 
 // URL 可能只是另一个地址的路径前缀或参数。仅在独立显示完整地址时去重。
@@ -261,6 +284,22 @@ func looksLikeStyleSheet(value string) bool {
 	return len(matches) >= 2 || strings.Contains(strings.ToLower(value), "@media")
 }
 
+var plainBodySpaceMax = func() rune {
+	var highest rune
+	if table := unicode.White_Space; table != nil {
+		if n := len(table.R16); n > 0 {
+			highest = rune(table.R16[n-1].Hi)
+		}
+		if n := len(table.R32); n > 0 {
+			highest = max(highest, rune(table.R32[n-1].Hi))
+		}
+	}
+	if highest <= 0 || highest > unicode.MaxRune {
+		return unicode.MaxRune
+	}
+	return highest
+}()
+
 // 入库和通知可能重复整理同一份正文。已符合空白规则时直接复用原字符串。
 func isNormalizedPlainBody(value string) bool {
 	prev := '\n'
@@ -278,7 +317,7 @@ func isNormalizedPlainBody(value string) bool {
 				return false
 			}
 		default:
-			if (r <= '\r' || r >= 0x80) && unicode.IsSpace(r) {
+			if r <= plainBodySpaceMax && (r <= '\r' || r >= 0x80) && unicode.IsSpace(r) {
 				return false
 			}
 		}
@@ -347,19 +386,29 @@ var mailAnchorPattern = regexp.MustCompile(`<[aA][ \t\r\n\f]`)
 
 // emailPlainBody 优先保留原始纯文本。旧版剥标签产生的单行正文仍从 HTML 恢复段落。
 func emailPlainBody(bodyText, bodyHTML, snippet string) string {
+	return emailPlainBodyWithLayout(bodyText, bodyHTML, snippet, false)
+}
+
+// Full notification pages retain the selected text part's indentation and
+// spacing. Compact cards apply their own whitespace folding when rendered.
+func emailPlainBodyWithLayout(bodyText, bodyHTML, snippet string, preserveLayout bool) string {
 	text := normalizePlainBody(bodyText)
+	plain := text
+	if preserveLayout {
+		plain = strings.ReplaceAll(strings.Trim(bodyText, "\r\n"), "\r\n", "\n")
+	}
 	css := looksLikeStyleSheet(text)
 	multiline := !css && strings.Contains(text, "\n")
 	hasLinks := mailAnchorPattern.MatchString(bodyHTML)
-	if multiline && !hasLinks {
-		return text
+	if multiline && (!hasLinks || preserveLayout && plain != text) {
+		return plain
 	}
 	var rich string
 	if !css && text != "" && hasLinks {
 		// 复用节点树。只在可见文字相同时给新生成的正文补回链接，避免覆盖独立的多行纯文本。
 		doc, err := html.Parse(strings.NewReader(bodyHTML))
 		if err != nil {
-			return text
+			return plain
 		}
 		if renderMailText(doc, false, true) == text {
 			return renderMailText(doc, true, true)
@@ -369,7 +418,7 @@ func emailPlainBody(bodyText, bodyHTML, snippet string) string {
 			return renderMailText(doc, true, false)
 		}
 		if multiline {
-			return text
+			return plain
 		}
 		rich = renderMailText(doc, true, true)
 	} else {
@@ -384,16 +433,30 @@ func emailPlainBody(bodyText, bodyHTML, snippet string) string {
 	case strings.Count(rich, "\n") >= 2 && plainTextLooksDerivedFromRich(text, rich):
 		return rich
 	default:
-		return text
+		return plain
 	}
 }
 
+var telegramTextEscaper = strings.NewReplacer("&", "&amp;", "<", "&lt;", ">", "&gt;")
+
 // telegramEscapeText 转义 Telegram HTML 模式里有含义的字符。
 func telegramEscapeText(value string) string {
-	value = strings.ReplaceAll(value, "&", "&amp;")
-	value = strings.ReplaceAll(value, "<", "&lt;")
-	value = strings.ReplaceAll(value, ">", "&gt;")
-	return value
+	amp := strings.IndexByte(value, '&')
+	lt := strings.IndexByte(value, '<')
+	gt := strings.IndexByte(value, '>')
+	// ReplaceAll needs only one allocation when a single kind is present.
+	// Keep that path, and avoid intermediate strings for mixed content.
+	switch {
+	case amp < 0 && lt < 0 && gt < 0:
+		return value
+	case lt < 0 && gt < 0:
+		return strings.ReplaceAll(value, "&", "&amp;")
+	case amp < 0 && gt < 0:
+		return strings.ReplaceAll(value, "<", "&lt;")
+	case amp < 0 && lt < 0:
+		return strings.ReplaceAll(value, ">", "&gt;")
+	}
+	return telegramTextEscaper.Replace(value)
 }
 
 // telegramChunkHTML 把一段正文转成 Telegram HTML。

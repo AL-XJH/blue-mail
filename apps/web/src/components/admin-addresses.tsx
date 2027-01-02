@@ -1,5 +1,6 @@
 import { uiText, useLanguage as useUiLanguage } from "@/lib/language"
 import { useDebouncedValue } from "@/lib/use-debounced-value"
+import { searchCaseFold } from "@/lib/text-matcher"
 import * as React from "react"
 import { RotateCcw, Search } from "lucide-react"
 import type { Domain } from "@/lib/api"
@@ -32,7 +33,7 @@ export function AddressListFilters({
 }) {
   // 输入过程留在工具栏内，避免每个按键都重绘整页行操作菜单。
   const [query, setQuery] = React.useState("")
-  const keyword = useDebouncedValue(query.trim().toLowerCase(), 200)
+  const keyword = useDebouncedValue(searchCaseFold(query.trim()), 200)
   React.useEffect(() => onSearch(keyword), [keyword, onSearch])
   return (
     <div className="@container space-y-2">

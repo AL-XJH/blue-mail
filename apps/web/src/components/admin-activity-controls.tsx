@@ -31,7 +31,9 @@ type ActivityQuery = Pick<
   | "isError"
   | "refetch"
   | "fetchNextPage"
->
+> & {
+  data?: { pages: { nextCursor?: string }[]; pageParams: unknown[] }
+}
 
 export function RefreshActivity({ query, pending }: { query: ActivityQuery; pending: boolean }) {
   const refreshing = query.isFetching && !query.isFetchingNextPage
@@ -90,6 +92,13 @@ export function ActivityFooter({
       </div>
     )
   }
+  const next = query.data?.pages[query.data.pages.length - 1]?.nextCursor
+  if (next && query.data?.pageParams.includes(next))
+    return (
+      <p role="status" className="text-center text-sm text-muted-foreground">
+        {uiText("后续分页无法继续，请刷新列表后重试。")}
+      </p>
+    )
   if (!query.hasNextPage) return hasRows ? null : <Empty text={uiText("暂无{0}", [name])} />
   return (
     <div className="flex min-w-0 max-w-full justify-center">

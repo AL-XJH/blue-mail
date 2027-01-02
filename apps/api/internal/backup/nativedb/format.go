@@ -120,7 +120,12 @@ func EncodeCell(value any, textual bool, limit int) (Cell, error) {
 		if !utf8.ValidString(value) || len(value) > limit {
 			return cell, ErrInvalid
 		}
-		cell.Kind, cell.Data = "utf8", base64.StdEncoding.EncodeToString([]byte(value))
+		cell.Kind = "utf8"
+		if len(value) < base64StreamThreshold {
+			cell.Data = base64.StdEncoding.EncodeToString([]byte(value))
+		} else {
+			cell.Data = encodeCellBase64String(value)
+		}
 	case []byte:
 		if len(value) > limit {
 			return cell, ErrInvalid
@@ -129,9 +134,14 @@ func EncodeCell(value any, textual bool, limit int) (Cell, error) {
 			if !utf8.Valid(value) {
 				return cell, ErrInvalid
 			}
-			cell.Kind, cell.Data = "utf8", base64.StdEncoding.EncodeToString(value)
+			cell.Kind = "utf8"
 		} else {
-			cell.Kind, cell.Data = "binary", base64.StdEncoding.EncodeToString(value)
+			cell.Kind = "binary"
+		}
+		if len(value) < base64StreamThreshold {
+			cell.Data = base64.StdEncoding.EncodeToString(value)
+		} else {
+			cell.Data = encodeCellBase64Bytes(value)
 		}
 	case int64:
 		cell.Kind, cell.Data = "int", strconv.FormatInt(value, 10)
@@ -165,7 +175,8 @@ func (c Cell) Value(limit int) (any, error) {
 // Validation still decodes and checks every byte, but need not allocate a
 // second copy of a potentially large UTF-8 body for a discarded SQL value.
 func (c Cell) decode(limit int, materialize bool) (any, error) {
-	if !utf8.ValidString(c.Data) {
+	// Successful strict Base64 decoding already implies ASCII input (plus CR/LF).
+	if c.Kind != "binary" && c.Kind != "utf8" && !utf8.ValidString(c.Data) {
 		return nil, ErrInvalid
 	}
 	switch c.Kind {
@@ -234,8 +245,11 @@ func (c Cell) decode(limit int, materialize bool) (any, error) {
 	}
 }
 
+const maxRetainedWriterRecordBytes = 1 << 20
+
 type Writer struct {
-	dst         io.Writer
+	dst         *bufio.Writer
+	record      bytes.Buffer
 	digest      hash.Hash
 	header      Header
 	tables      map[string][]Column
@@ -244,12 +258,26 @@ type Writer struct {
 	closed      bool
 }
 
+type snapshotOutputWriter struct{ io.Writer }
+
+func (w snapshotOutputWriter) Write(data []byte) (int, error) {
+	n, err := w.Writer.Write(data)
+	if err == nil && n != len(data) {
+		err = io.ErrShortWrite
+	}
+	return n, err
+}
+
 func NewWriter(dst io.Writer, header Header, limits Limits) (*Writer, error) {
 	if dst == nil || !limits.valid() || header.Validate() != nil {
 		return nil, ErrInvalid
 	}
-	writer := &Writer{dst: dst, digest: sha256.New(), header: header, tables: baseColumns(header), limits: limits}
+	writer := &Writer{dst: bufio.NewWriterSize(snapshotOutputWriter{dst}, 64<<10), digest: sha256.New(), header: header, tables: baseColumns(header), limits: limits}
 	if err := writer.write(Record{Kind: "header", Header: &header}, true); err != nil {
+		return nil, err
+	}
+	// 保留构造时确认输出可写的行为，后续小记录合并写出。
+	if err := writer.dst.Flush(); err != nil {
 		return nil, err
 	}
 	return writer, nil
@@ -272,6 +300,12 @@ func validateRow(columns []Column, values []Cell, limit int) error {
 		return ErrInvalid
 	}
 	for i, cell := range values {
+		if (cell.Kind == "binary" || cell.Kind == "utf8") && len(cell.Data) >= streamedCellValidationThreshold {
+			if validateLargeEncodedCell(cell, limit) != nil {
+				return ErrInvalid
+			}
+			continue
+		}
 		value, err := cell.decode(limit, false)
 		if err != nil || value == nil && !columns[i].Nullable {
 			return ErrInvalid
@@ -296,15 +330,26 @@ func (w *Writer) Close() error {
 		return ErrInvalid
 	}
 	w.closed = true
-	return w.write(Record{Kind: "complete", Rows: w.rows, SHA256: hex.EncodeToString(w.digest.Sum(nil))}, false)
+	if err := w.write(Record{Kind: "complete", Rows: w.rows, SHA256: hex.EncodeToString(w.digest.Sum(nil))}, false); err != nil {
+		return err
+	}
+	return w.dst.Flush()
 }
 
 func (w *Writer) write(record Record, hashed bool) error {
-	data, err := json.Marshal(record)
-	if err != nil || len(data)+1 > w.limits.MaxRecordBytes || int64(len(data)+1) > w.limits.MaxBytes-w.bytes {
+	w.record.Reset()
+	defer func() {
+		if w.record.Cap() > maxRetainedWriterRecordBytes {
+			w.record = bytes.Buffer{}
+		}
+	}()
+	if err := json.NewEncoder(&w.record).Encode(record); err != nil {
 		return ErrInvalid
 	}
-	data = append(data, '\n')
+	data := w.record.Bytes()
+	if len(data) > w.limits.MaxRecordBytes || int64(len(data)) > w.limits.MaxBytes-w.bytes {
+		return ErrInvalid
+	}
 	if n, err := w.dst.Write(data); err != nil || n != len(data) {
 		w.closed = true
 		if err != nil {
@@ -332,6 +377,8 @@ func Read(ctx context.Context, source io.Reader, limits Limits, onHeader func(He
 	var tables map[string][]Column
 	var total, rows int64
 	var scratch []byte
+	var reusableCells []Cell
+	var recordJSON recordJSONReader
 	for index := int64(0); ; index++ {
 		if ctx.Err() != nil {
 			return header, rows, ctx.Err()
@@ -344,11 +391,17 @@ func Read(ctx context.Context, source io.Reader, limits Limits, onHeader func(He
 		if total > limits.MaxBytes {
 			return header, rows, ErrInvalid
 		}
-		var record Record
-		decoder := json.NewDecoder(bytes.NewReader(line))
-		decoder.DisallowUnknownFields()
-		if decoder.Decode(&record) != nil || decoder.Decode(new(any)) != io.EOF {
-			return header, rows, ErrInvalid
+		record := Record{Values: reusableCells}
+		if onRow == nil {
+			if recordJSON.decode(line, &record) != nil {
+				return header, rows, ErrInvalid
+			}
+		} else {
+			decoder := json.NewDecoder(bytes.NewReader(line))
+			decoder.DisallowUnknownFields()
+			if decoder.Decode(&record) != nil || decoder.Decode(new(any)) != io.EOF {
+				return header, rows, ErrInvalid
+			}
 		}
 		if index == 0 {
 			if record.Kind != "header" || record.Header == nil || record.Header.Validate() != nil || record.Table != "" || len(record.Values) > 0 || record.Rows != 0 || record.SHA256 != "" {
@@ -383,6 +436,17 @@ func Read(ctx context.Context, source io.Reader, limits Limits, onHeader func(He
 			return header, rows, ErrInvalid
 		}
 		digest.Write(line)
+		if onRow == nil {
+			// Format-only reads discard each row. Bound the retained array and
+			// clear every slot, including cells hidden by a later duplicate key.
+			// Callbacks keep receiving independent arrays they may retain.
+			reusableCells = record.Values
+			if cap(reusableCells) > 512 {
+				reusableCells = nil
+			}
+			clear(reusableCells[:cap(reusableCells)])
+			reusableCells = reusableCells[:0]
+		}
 	}
 }
 

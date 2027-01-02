@@ -11,8 +11,13 @@ export function composeAttachmentProblem(
   if (size > remainingBytes) return "total-size"
 }
 
-export function planComposeAttachments(current: File[], incoming: File[], maxFileBytes: number) {
-  let remaining = MAX_TOTAL_ATTACHMENT_BYTES - current.reduce((sum, file) => sum + file.size, 0)
+export function planComposeAttachments(
+  current: File[],
+  incoming: File[],
+  maxFileBytes: number,
+  totalLimitBytes = MAX_TOTAL_ATTACHMENT_BYTES
+) {
+  let remaining = totalLimitBytes - current.reduce((sum, file) => sum + file.size, 0)
   const files = current.slice()
   const rejected: File[] = []
   const problems = new Set<NonNullable<ReturnType<typeof composeAttachmentProblem>>>()

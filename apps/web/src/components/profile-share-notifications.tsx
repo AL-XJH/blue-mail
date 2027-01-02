@@ -1,4 +1,4 @@
-import { useState } from "react"
+import { useEffect, useState } from "react"
 import { useIsMutating, useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
 import { Bell, ChevronLeft, ChevronRight, MailCheck } from "lucide-react"
 import { ActionLabel } from "@/components/action-label"
@@ -40,6 +40,7 @@ function ShareNotificationList({ generation }: { generation: number }) {
     queryFn: ({ signal }) => api.notifications({ unread: true, limit: pageSize, cursor, signal }),
     staleTime: 0,
     gcTime: 0,
+    refetchOnWindowFocus: true,
   })
   const writing = useIsMutating({ mutationKey }) > 0
   const read = useMutation({
@@ -63,15 +64,20 @@ function ShareNotificationList({ generation }: { generation: number }) {
   })
   const data = notices.data
   const unread = data?.items.filter((item) => !item.readAt) ?? []
-  const legacy = data?.unreadCount === undefined
+  const next = data?.nextCursor
+  const legacy = data?.unreadCount === undefined && !cursor && !next
   // 旧服务端忽略 limit 和 unread，按过滤后的结果在本地分页。
   const page = legacy
     ? Math.min(legacyPage, Math.max(0, Math.ceil(unread.length / pageSize) - 1))
     : cursors.length
   const visible = legacy ? unread.slice(page * pageSize, (page + 1) * pageSize) : unread
-  const next = data?.nextCursor
   const hasNext = legacy ? (page + 1) * pageSize < unread.length : !!next && !cursors.includes(next)
   const busy = writing || notices.fetchStatus !== "idle"
+  useEffect(() => {
+    if (legacy && notices.isSuccess && notices.fetchStatus === "idle" && legacyPage !== page) {
+      setLegacyPage((current) => Math.min(current, page))
+    }
+  }, [legacy, notices.isSuccess, notices.fetchStatus, legacyPage, page])
   function markRead(ids: string[]) {
     const current = client.getQueryState(queryKey)
     if (
@@ -98,7 +104,9 @@ function ShareNotificationList({ generation }: { generation: number }) {
         {uiText("共享通知")}
         {notices.isSuccess && (
           <Badge role="status" variant="secondary">
-            {uiText("{0} 条未读", [data?.unreadCount ?? unread.length])}
+            {data?.unreadCount === undefined && !legacy
+              ? uiText("本页 {0} 条未读", [unread.length])
+              : uiText("{0} 条未读", [data?.unreadCount ?? unread.length])}
           </Badge>
         )}
         {!legacy && notices.isSuccess && visible.length > 1 && (

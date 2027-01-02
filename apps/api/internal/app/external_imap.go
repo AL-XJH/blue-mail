@@ -4587,12 +4587,22 @@ func externalIMAPAttachmentPartsFromBodyStructure(body imap.BodyStructure) []ext
 		if contentType == "/" || contentType == "" {
 			contentType = "application/octet-stream"
 		}
-		// 正文部件不是附件：没有文件名、不是显式附件、也没有 Content-ID 的
-		// text/* 或空部件直接跳过。以前只认 filename/disposition=attachment，
-		// 带 Content-ID 的无名内嵌图被整条丢掉，阅读器永远建不出 cid 映射。
+		// Exported text data has no body slot. Preserve the same downloadable
+		// types as the MIME reader, including calendars declared by the server.
+		fallbackName := ""
+		if single.Size > 0 {
+			fallbackName = unnamedTextAttachment(strings.ToLower(contentType))
+			if strings.EqualFold(contentType, "text/calendar") {
+				fallbackName = "invite.ics"
+			}
+		}
+		// Ordinary body text and empty unnamed parts remain outside the list.
 		if filename == "" && disposition != "attachment" && contentID == "" &&
-			(strings.HasPrefix(strings.ToLower(contentType), "text/") || single.Size == 0) {
+			((strings.HasPrefix(strings.ToLower(contentType), "text/") && fallbackName == "") || single.Size == 0) {
 			return true
+		}
+		if filename == "" {
+			filename = fallbackName
 		}
 		if filename == "" {
 			// 与本地 Maildir 解析保持同一兜底：无名内嵌资源按附件列表展示，
@@ -5843,6 +5853,10 @@ func imapAddresses(addrs []imap.Address) []string {
 	out := []string{}
 	for _, addr := range addrs {
 		if email := addr.Addr(); email != "" {
+			if len(out) == 0 {
+				// Group-only envelopes keep their non-nil, allocation-free result.
+				out = make([]string, 0, min(len(addrs), 256))
+			}
 			out = append(out, normalizeAddressHeader(email))
 		}
 	}

@@ -8,17 +8,24 @@ export type SidebarTooltipProps = {
   hidden: boolean
 }
 
-function SidebarTooltip({ children, tooltip, hidden }: SidebarTooltipProps) {
+function SidebarTooltip({
+  children,
+  tooltip,
+  hidden,
+  deferUnused = false,
+}: SidebarTooltipProps & { deferUnused?: boolean }) {
   const content = typeof tooltip === "string" ? { children: tooltip } : tooltip
   const disabled = content.hidden ?? hidden
-  const [open, setOpen] = React.useState(false)
+  const [open, setOpen] = React.useState<boolean>()
   // 仅隐藏内容仍会挂载定位层、测量菜单并关联不可见的说明。保留触发器，
   // 以免快捷键折叠侧栏时重建链接，丢失键盘焦点。
   if (disabled && open) setOpen(false)
   return (
-    <Tooltip open={!disabled && open} onOpenChange={disabled ? undefined : setOpen}>
+    <Tooltip open={!disabled && open === true} onOpenChange={disabled ? undefined : setOpen}>
       <TooltipTrigger asChild>{children}</TooltipTrigger>
-      {!disabled && <TooltipContent side="right" align="center" {...content} />}
+      {!disabled && (!deferUnused || open !== undefined || content.forceMount) && (
+        <TooltipContent side="right" align="center" {...content} />
+      )}
     </Tooltip>
   )
 }
@@ -35,7 +42,7 @@ export function SidebarTooltips({ children }: React.PropsWithChildren) {
 export default function StandaloneSidebarTooltip(props: SidebarTooltipProps) {
   return (
     <TooltipProvider delayDuration={0}>
-      <SidebarTooltip {...props} />
+      <SidebarTooltip {...props} deferUnused />
     </TooltipProvider>
   )
 }

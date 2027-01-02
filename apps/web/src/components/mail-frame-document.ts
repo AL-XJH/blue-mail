@@ -9,6 +9,7 @@ import {
 import { constrainMobilePadding } from "@/lib/mobile-padding"
 import { translateUiText, type Language } from "@/lib/language"
 import { defaultThemeColor } from "@/lib/theme"
+import { readBodyText } from "@/lib/mail-html-text"
 
 const fixedMailLength = /^\d+(?:\.\d+)?(?:px|pt|pc|in|cm|mm|em|rem)$/i
 
@@ -42,13 +43,26 @@ export function revealMailTarget(target: Range | Element) {
   let rect = target.getBoundingClientRect()
   for (let box = node.parentElement; box && box !== root; box = box.parentElement) {
     const height = box.clientHeight
-    if (!height || box.scrollHeight <= height) continue
-    const overflow = view?.getComputedStyle(box).overflowY
-    if (overflow !== "auto" && overflow !== "scroll" && overflow !== "overlay") continue
-    const top = rect.top - box.getBoundingClientRect().top - box.clientTop
-    if (top >= 0 && top < height && top + rect.height <= height) continue
+    const width = box.clientWidth
+    const overflowingY = height > 0 && box.scrollHeight > height
+    const overflowingX = width > 0 && box.scrollWidth > width
+    if (!overflowingY && !overflowingX) continue
+    const style = view?.getComputedStyle(box)
+    const scrollY = overflowingY && /^(auto|scroll|overlay)$/.test(style?.overflowY || "")
+    const scrollX = overflowingX && /^(auto|scroll|overlay)$/.test(style?.overflowX || "")
+    if (!scrollY && !scrollX) continue
+    const bounds = box.getBoundingClientRect()
+    const top = rect.top - bounds.top - box.clientTop
+    const left = rect.left - bounds.left - box.clientLeft
+    const moveY = scrollY && (top < 0 || top >= height || top + rect.height > height)
+    const moveX = scrollX && (left < 0 || left >= width || left + rect.width > width)
+    if (!moveY && !moveX) continue
     // 邮件可能设置平滑滚动。立即定位并重新测量，计入边界处实际能滚动的距离。
-    box.scrollBy({ top: top - Math.max(0, (height - rect.height) / 2), behavior: "instant" })
+    box.scrollBy({
+      top: moveY ? top - Math.max(0, (height - rect.height) / 2) : 0,
+      left: moveX ? left - Math.max(0, (width - rect.width) / 2) : 0,
+      behavior: "instant",
+    })
     rect = target.getBoundingClientRect()
   }
   return rect.top
@@ -136,7 +150,7 @@ function normalizeMailFrameLayout(doc: Document) {
         image.style.setProperty("height", "auto", "important")
     }
   }
-  for (const el of Array.from(doc.querySelectorAll<HTMLElement>("[style]"))) {
+  for (const el of doc.querySelectorAll<HTMLElement>("[style]")) {
     if (el.style?.minWidth) constrainMailMinWidth(el.style)
     const original = el.getAttribute("style") || ""
     const constrained = constrainMobilePadding(original, true)
@@ -284,6 +298,7 @@ export function searchableMailHtml(html: string) {
     .querySelectorAll("[hidden], style, script, template, noscript")
     .forEach((node) => node.remove())
   // 复制表格内容时保留列边界，避免相邻的金额和账号拼成一串数字。
+  if (body.querySelector("table")) return readBodyText(body)
   body.querySelectorAll("td + td, th + td, td + th, th + th").forEach((cell) => cell.before("\t"))
   return elementPlainText(body)
 }
@@ -346,13 +361,22 @@ function foldMailQuotes(doc: Document, language: Language) {
     // Only recognize the old plain-text format, never discard rich HTML.
     const siblings: Element[] = []
     const siblingTexts: string[] = []
-    let next = element.nextElementSibling
-    while (next && next.tagName === "P") {
+    let next = element.nextSibling
+    while (next) {
+      if (
+        next.nodeType === Node.COMMENT_NODE ||
+        (next.nodeType === Node.TEXT_NODE && !next.textContent?.trim())
+      ) {
+        next = next.nextSibling
+        continue
+      }
+      // 非空文本也是答复，不能跨过去合并后面的引用段落。
+      if (!(next instanceof Element) || next.tagName !== "P") break
       const nextText = elementPlainText(next)
       if (!/^(?:>[^\n]*(?:\n|$))+$/.test(nextText)) break
       siblings.push(next)
       siblingTexts.push(nextText)
-      next = next.nextElementSibling
+      next = next.nextSibling
     }
     if ([element, ...siblings].some((node) => node.querySelector(":not(br)"))) continue
     const history = [tail, ...siblingTexts].join("\n\n")

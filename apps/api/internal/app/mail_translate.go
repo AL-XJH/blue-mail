@@ -286,6 +286,12 @@ func (a *App) handleTranslateExternalIMAPMessage(w http.ResponseWriter, r *http.
 // 引擎由后台设置决定：ai 走 OpenAI 兼容接口，配不全或调用失败时自动退回
 // 内置免费接口，翻译按钮不能因为模型配额用完就整站不可用。
 func (a *App) translateTexts(ctx context.Context, texts []string, target string) ([]string, string, string, error) {
+	return a.translateTextsWithCompletion(ctx, texts, target, false)
+}
+
+// Notifications require every requested item to complete before replacing a
+// card. Mail bodies retain the existing partial-success behavior.
+func (a *App) translateTextsWithCompletion(ctx context.Context, texts []string, target string, requireComplete bool) ([]string, string, string, error) {
 	ctx, cancel := context.WithTimeout(ctx, translateTotalBudget)
 	defer cancel()
 
@@ -383,6 +389,18 @@ func (a *App) translateTexts(ctx context.Context, texts []string, target string)
 			translateAIStartCooldown(scope, a.now())
 		}
 		scope = translateProviderBuiltin
+		// The response has one provider for the whole body. Rebuild the work
+		// list from every distinct input so AI cache hits or completed jobs
+		// cannot remain in a response attributed to the builtin engines.
+		// Completed AI results stay in their own cache for a later retry.
+		copy(out, texts)
+		clear(sources)
+		pending = pending[:0]
+		for i, text := range texts {
+			if trimmed := strings.TrimSpace(text); trimmed != "" && first[trimmed] == i {
+				pending = append(pending, i)
+			}
+		}
 		// 上次退回 builtin 时写入的是 builtin 键，这里要重新吃一遍缓存，否则
 		// 同一封邮件每次打开都会再打一次免费接口。
 		loadCached()
@@ -419,8 +437,10 @@ func (a *App) translateTexts(ctx context.Context, texts []string, target string)
 			succeeded++
 		}
 	}
-	if succeeded > 0 {
+	if succeeded == len(first) || succeeded > 0 && !requireComplete {
 		err = nil
+	} else if requireComplete && err == nil {
+		err = errors.New("translation is incomplete")
 	}
 	return out, sourceLanguage(), translateProviderBuiltin, err
 }
@@ -455,12 +475,29 @@ func joinTranslationSegments(parts []translationResult, separators []string) tra
 	if len(parts) == 1 {
 		return parts[0]
 	}
-	var b strings.Builder
-	var source string
+	size := 0
 	for i, part := range parts {
 		if part.text == "" {
 			return translationResult{}
 		}
+		if size >= 0 {
+			n := uint(len(part.text))
+			if i > 0 {
+				n += uint(len(separators[i-1]))
+			}
+			if n > uint(int(^uint(0)>>1)-size) {
+				size = -1
+			} else {
+				size += int(n)
+			}
+		}
+	}
+	var b strings.Builder
+	if size > 0 {
+		b.Grow(size)
+	}
+	var source string
+	for i, part := range parts {
 		if i > 0 {
 			b.WriteString(separators[i-1])
 		}
@@ -568,16 +605,12 @@ func googleDictBatch(ctx context.Context, texts []string, target string) ([]tran
 	reqCtx, cancel := context.WithTimeout(ctx, 12*time.Second)
 	defer cancel()
 
-	form := url.Values{}
-	for _, text := range texts {
-		form.Add("q", text)
-	}
 	endpoint := googleDictEndpoint + "?" + url.Values{
 		"client": {"dict-chrome-ex"},
 		"sl":     {"auto"},
 		"tl":     {target},
 	}.Encode()
-	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, endpoint, strings.NewReader(form.Encode()))
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, endpoint, strings.NewReader(encodeGoogleDictForm(texts)))
 	if err != nil {
 		return nil, err
 	}
@@ -775,7 +808,7 @@ func (a *App) translateHTMLTextNodes(ctx context.Context, policy *HTMLPolicy, bo
 	var snippets []string
 	var walk func(*html.Node)
 	walk = func(n *html.Node) {
-		if n.Type == html.ElementNode && shouldSkipHTMLTranslationElement(n.Data) {
+		if n.Type == html.ElementNode && (shouldSkipHTMLTranslationElement(n.Data) || mailTextHidden(n)) {
 			return
 		}
 		// 图片关闭加载时 alt 是读者能看到的正文。只翻译该属性，

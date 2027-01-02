@@ -846,13 +846,20 @@ func plainMailHTML(text string) string {
 	}
 	// 按实体和换行的实际增量预留容量，正文和标记只写入一次。
 	const start, style, end, closeTag = `<p dir="`, `" style="`, `">`, "</p>"
-	hasEntities := strings.Contains(text, "&") || strings.Contains(text, "<") || strings.Contains(text, ">")
+	firstEntity := len(text)
+	for _, entity := range []byte{'&', '<', '>'} {
+		if i := strings.IndexByte(text[:firstEntity], entity); i >= 0 {
+			firstEntity = i
+		}
+	}
+	hasEntities := firstEntity < len(text)
 	if !hasEntities && !strings.Contains(text, "\n") {
 		return start + dir + style + layout + typography + end + text + closeTag
 	}
 	extra := 3*strings.Count(text, "\n") + len(blocks)*len(`<span dir="ltr`+blockStyle+reportStyle+spanEnd)
 	if hasEntities {
-		extra += 4*strings.Count(text, "&") + 3*(strings.Count(text, "<")+strings.Count(text, ">"))
+		tail := text[firstEntity:]
+		extra += 4*strings.Count(tail, "&") + 3*(strings.Count(tail, "<")+strings.Count(tail, ">"))
 	}
 	var b strings.Builder
 	b.Grow(len(start+style+layout+end+closeTag) + len(dir) + len(typography) + len(text) + extra)
@@ -887,18 +894,27 @@ func plainMailHTML(text string) string {
 			offset = block.end
 		}
 		_, _ = mailTextEscaper.WriteString(&b, text[offset:])
-	} else if !hasEntities {
-		for {
-			line, rest, ok := strings.Cut(text, "\n")
+	} else {
+		plainEnd := len(text)
+		if hasEntities {
+			plainEnd = 0
+			// 大段普通前缀只处理换行，特殊字符及其后缀仍由原替换器写出。
+			if firstEntity >= 4096 {
+				plainEnd = firstEntity
+			}
+		}
+		for plain := text[:plainEnd]; plain != ""; {
+			line, rest, ok := strings.Cut(plain, "\n")
 			b.WriteString(line)
 			if !ok {
 				break
 			}
 			b.WriteString("<br>")
-			text = rest
+			plain = rest
 		}
-	} else {
-		_, _ = mailTextEscaper.WriteString(&b, text)
+		if plainEnd < len(text) {
+			_, _ = mailTextEscaper.WriteString(&b, text[plainEnd:])
+		}
 	}
 	b.WriteString(closeTag)
 	return b.String()
@@ -1002,7 +1018,8 @@ func plainMailHasReplyHeader(text string) bool {
 
 // 相邻数据行都有制表符分列，或第二列的左边缘或右边缘对齐。缩进占列，但不作为分隔符。
 func plainMailColumnBlocks(text string) []plainMailBlock {
-	if !strings.Contains(text, "\t") && !strings.Contains(text, "  ") {
+	hasTabs := strings.Contains(text, "\t")
+	if !hasTabs && !strings.Contains(text, "  ") {
 		return nil
 	}
 	var blocks []plainMailBlock
@@ -1020,12 +1037,14 @@ func plainMailColumnBlocks(text string) []plainMailBlock {
 			continue
 		}
 		start, end := 0, 0
-		if strings.ContainsRune(content, '\t') {
+		if hasTabs && strings.ContainsRune(content, '\t') {
 			start = -1
 		} else if i := strings.Index(content, "  "); i >= 0 {
 			rest := strings.TrimLeft(content[i:], " ")
 			field, _, _ := strings.Cut(rest, " ")
-			start = plainMailCellWidth(line[:len(line)-len(rest)])
+			separatorStart := len(line) - len(content) + i
+			separatorEnd := len(line) - len(rest)
+			start = plainMailCellWidth(line[:separatorStart]) + separatorEnd - separatorStart
 			end = start + plainMailCellWidth(field)
 		}
 		if (start != 0 && start == prevStart) || (end != 0 && end == prevEnd) {

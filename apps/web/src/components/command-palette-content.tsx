@@ -7,7 +7,7 @@ import type { MailCommands } from "./command-palette"
 import { Button } from "@/components/ui/button"
 import { DialogTitle } from "@/components/ui/dialog"
 import { Input } from "@/components/ui/input"
-import { searchCommands } from "@/lib/command-palette"
+import { createCommandSearch } from "@/lib/command-palette"
 import { cn, isComposing } from "@/lib/utils"
 
 type PaletteCommand = {
@@ -74,56 +74,59 @@ function CommandSearch({
   onHelp: () => void
 }) {
   const navigate = useNavigate()
-  const profile = useMatch("/profile")
+  const profile = useMatch("/profile") !== null
   const listId = React.useId()
   const [query, setQuery] = React.useState("")
   const [selection, setSelection] = React.useState<string>()
-  const commands: PaletteCommand[] = []
-  if (mail?.onCompose) {
+  const commands = React.useMemo(() => {
+    const commands: PaletteCommand[] = []
+    if (mail?.onCompose) {
+      commands.push({
+        id: "compose",
+        label: "写邮件",
+        aliases: ["写信", "新建邮件", "compose", "new mail"],
+        icon: <PencilLine />,
+        run: mail.onCompose,
+      })
+    }
+    if (!mail) {
+      commands.push({
+        id: "mail",
+        label: "返回邮箱",
+        aliases: ["mail", "inbox", "邮件"],
+        icon: <Mail />,
+        run: () => navigate("/"),
+      })
+    }
+    if (!profile) {
+      commands.push({
+        id: "settings",
+        label: "个人设置",
+        aliases: ["个人中心", "settings", "profile"],
+        icon: <Settings />,
+        run: () => navigate("/profile"),
+      })
+    }
     commands.push({
-      id: "compose",
-      label: "写邮件",
-      aliases: ["写信", "新建邮件", "compose", "new mail"],
-      icon: <PencilLine />,
-      run: mail.onCompose,
+      id: "help",
+      label: "快捷键帮助",
+      aliases: ["keyboard", "shortcuts", "help", "?", "键盘"],
+      icon: <Keyboard />,
+      run: onHelp,
     })
-  }
-  if (!mail) {
-    commands.push({
-      id: "mail",
-      label: "返回邮箱",
-      aliases: ["mail", "inbox", "邮件"],
-      icon: <Mail />,
-      run: () => navigate("/"),
-    })
-  }
-  if (!profile) {
-    commands.push({
-      id: "settings",
-      label: "个人设置",
-      aliases: ["个人中心", "settings", "profile"],
-      icon: <Settings />,
-      run: () => navigate("/profile"),
-    })
-  }
-  commands.push({
-    id: "help",
-    label: "快捷键帮助",
-    aliases: ["keyboard", "shortcuts", "help", "?", "键盘"],
-    icon: <Keyboard />,
-    run: onHelp,
-  })
-  for (const item of mail?.items ?? []) {
-    commands.push({
-      id: item.type + ":" + (item.type === "folder" ? item.folderName : item.key),
-      label: item.label,
-      aliases: [item.type === "folder" ? item.folderName : item.type, "文件夹", "folder"],
-      icon: item.icon,
-      run: () => mail?.onOpen(item),
-    })
-  }
-
-  const results = searchCommands(commands, query)
+    for (const item of mail?.items ?? []) {
+      commands.push({
+        id: item.type + ":" + (item.type === "folder" ? item.folderName : item.key),
+        label: item.label,
+        aliases: [item.type === "folder" ? item.folderName : item.type, "文件夹", "folder"],
+        icon: item.icon,
+        run: () => mail?.onOpen(item),
+      })
+    }
+    return commands
+  }, [mail, navigate, onHelp, profile])
+  const search = React.useMemo(() => createCommandSearch(commands), [commands])
+  const results = React.useMemo(() => search(query), [search, query])
   const selectedIndex = selection ? results.findIndex((entry) => entry.id === selection) : 0
   if (selectedIndex < 0) setSelection(undefined)
   const index = Math.max(0, selectedIndex)
@@ -133,10 +136,13 @@ function CommandSearch({
     if (activeId) document.getElementById(activeId)?.scrollIntoView?.({ block: "nearest" })
   }, [activeId, query])
 
-  function execute(command: PaletteCommand) {
-    if (command.id !== "help") onClose()
-    command.run()
-  }
+  const execute = React.useCallback(
+    (command: PaletteCommand) => {
+      if (command.id !== "help") onClose()
+      command.run()
+    },
+    [onClose]
+  )
   function handleKey(event: React.KeyboardEvent<HTMLInputElement>) {
     if (
       event.defaultPrevented ||
@@ -187,29 +193,14 @@ function CommandSearch({
       </div>
       <div role="listbox" aria-label="命令" id={listId} className="max-h-[45dvh] overflow-y-auto">
         {results.map((entry, i) => (
-          <Button
+          <CommandOption
             key={entry.id}
             id={listId + "-" + i}
-            type="button"
-            variant="ghost"
-            role="option"
-            aria-selected={i === index}
-            tabIndex={-1}
-            className={cn(
-              "w-full justify-start gap-3 px-3 text-sm",
-              i === index && "bg-accent text-accent-foreground"
-            )}
-            onMouseDown={(event) => event.preventDefault()}
-            onClick={() => execute(entry)}
-          >
-            {entry.icon}
-            <span className="truncate">{entry.label}</span>
-            {singleKeys && (entry.id === "compose" || entry.id === "help") && (
-              <kbd className="ml-auto text-xs text-muted-foreground">
-                {entry.id === "compose" ? "C" : "?"}
-              </kbd>
-            )}
-          </Button>
+            command={entry}
+            selected={i === index}
+            singleKeys={singleKeys}
+            onExecute={execute}
+          />
         ))}
       </div>
       {!results.length && (
@@ -228,3 +219,42 @@ function CommandSearch({
     </>
   )
 }
+
+const CommandOption = React.memo(function CommandOption({
+  id,
+  command,
+  selected,
+  singleKeys,
+  onExecute,
+}: {
+  id: string
+  command: PaletteCommand
+  selected: boolean
+  singleKeys: boolean
+  onExecute: (command: PaletteCommand) => void
+}) {
+  return (
+    <Button
+      id={id}
+      type="button"
+      variant="ghost"
+      role="option"
+      aria-selected={selected}
+      tabIndex={-1}
+      className={cn(
+        "w-full justify-start gap-3 px-3 text-sm",
+        selected && "bg-accent text-accent-foreground"
+      )}
+      onMouseDown={(event) => event.preventDefault()}
+      onClick={() => onExecute(command)}
+    >
+      {command.icon}
+      <span className="truncate">{command.label}</span>
+      {singleKeys && (command.id === "compose" || command.id === "help") && (
+        <kbd className="ml-auto text-xs text-muted-foreground">
+          {command.id === "compose" ? "C" : "?"}
+        </kbd>
+      )}
+    </Button>
+  )
+})

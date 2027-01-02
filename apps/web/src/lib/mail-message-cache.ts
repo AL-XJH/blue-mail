@@ -418,12 +418,7 @@ export function rollbackRemovedMailLabel(
 ) {
   const next = [...(labels || [])]
   for (const label of removed) {
-    if (
-      !next.some(
-        (item) =>
-          item.id === label.id || item.name.trim().toLowerCase() === label.name.trim().toLowerCase()
-      )
-    ) {
+    if (!next.some((item) => item.id === label.id)) {
       next.splice(index++, 0, label)
     }
   }
@@ -592,13 +587,12 @@ export function applyOptimisticMailFlag(
 // 列表和详情可能处于不同的刷新阶段。失败时只回滚本次实际改动的查询，
 // 保留原有标签、并发修改和登出后重建的同名查询。
 export function addCachedMailLabel(client: QueryClient, id: string, label: MailLabel) {
-  const name = label.name.trim().toLowerCase()
   const touched = new WeakSet<Query>()
   patchMailCache(
     client,
     (message, query) => {
       const labels = message.labels || []
-      if (labels.some((item) => item.id === label.id || item.name.trim().toLowerCase() === name)) {
+      if (labels.some((item) => item.id === label.id)) {
         return message
       }
       touched.add(query)
@@ -805,7 +799,10 @@ export function refreshSavedDraft(
     }
     if (key[0] === MESSAGE_DETAIL_QUERY_KEY) return key[1] === draftId
     if (key[0] === "folders-all") return true
-    return (key[0] === "folders" || key[0] === "mail-stats") && key[1] === mailboxId
+    return (
+      (key[0] === "folders" || key[0] === "mail-stats" || key[0] === "mail-stats-full") &&
+      key[1] === mailboxId
+    )
   })
 }
 
@@ -816,6 +813,7 @@ const deliveryQueries = new Set([
   "folders",
   "folders-all",
   "mail-stats",
+  "mail-stats-full",
   "labels",
   "labels-all",
   "send-queue",
@@ -824,6 +822,16 @@ const deliveryQueries = new Set([
 
 export function refreshMailDelivery(client: QueryClient) {
   return invalidateMailQueries(client, (key) => deliveryQueries.has(String(key[0])))
+}
+
+export function refreshSendQueueTasks(client: QueryClient) {
+  return invalidateMailQueries(
+    client,
+    (key) =>
+      key[0] === "send-queue" ||
+      key[0] === "send-queue-audit" ||
+      (key[0] === "admin" && (key[1] === "delivery-queue" || key[1] === "send-audit"))
+  )
 }
 
 const mailListQueries = new Set([
@@ -840,7 +848,7 @@ const mailListQueries = new Set([
 function isMailSyncQuery(key: readonly unknown[]) {
   return (
     mailListQueries.has(String(key[0])) ||
-    key[0] === "mail-stats" ||
+    matchesMailStats(key) ||
     key[0] === MESSAGE_DETAIL_QUERY_KEY ||
     key[0] === "mail-notifications"
   )
@@ -880,10 +888,21 @@ function matchesMailStats(key: readonly unknown[], mailboxId?: string) {
 }
 
 // 单封移除写本地邮件或导入副本，无需重载直连 IMAP 列表或其它邮件的详情。
-export function refreshRemovedMail(client: QueryClient, { id, mailboxId }: MailIdentity) {
+export function refreshRemovedMail(
+  client: QueryClient,
+  { id, mailboxId }: MailIdentity,
+  permanent = false
+) {
   return invalidateMailQueries(client, (key) => {
     if (!matchesMailAccount(key)) return false
     if (key[0] === MESSAGE_DETAIL_QUERY_KEY) return key[1] === id
+    if (permanent && key[0] === "admin" && key[1] === "overview") return true
+    if (!matchesFlagRefreshMailbox(key, mailboxId)) return false
+    if (mailboxId) {
+      if (key[0] === "labels" && key[1] !== mailboxId) return false
+      if (key[0] === MESSAGE_THREAD_QUERY_KEY && key[1] === "owned" && key[2] !== mailboxId)
+        return false
+    }
     return (
       matchesMailStats(key, mailboxId) ||
       mailListQueries.has(String(key[0])) ||
@@ -904,6 +923,7 @@ export function refreshMailBatch(
     if (!matchesMailAccount(key)) return false
     if (key[0] === MESSAGE_DETAIL_QUERY_KEY) return !ids || ids.has(String(key[1]))
     if (matchesMailStats(key, mailboxId)) return true
+    if (key[0] === "admin" && key[1] === "overview") return action !== "star"
     // 标志不改变标签成员和投递任务。只有已读会影响文件夹未读数。
     if (action === "read" || action === "star") {
       if (!matchesFlagRefreshMailbox(key, mailboxId)) return false
@@ -990,7 +1010,12 @@ export async function confirmMailRead(
     if (!matchesMailAccount(key, accountId)) return false
     if (!matchesFlagRefreshMailbox(key, mailboxId)) return false
     if (mailListUsesFlag(key, "read")) return true
-    return key[0] === "folders" || key[0] === "folders-all" || matchesMailStats(key, mailboxId)
+    return (
+      key[0] === "folders" ||
+      key[0] === "folders-all" ||
+      matchesMailStats(key, mailboxId) ||
+      (key[0] === "admin" && key[1] === "overview")
+    )
   })
   await Promise.all([reconciliation, refresh])
 }

@@ -79,6 +79,29 @@ type MessageAttachmentProps = Pick<MailMessage, "id" | "externalAccountId"> & {
   allowed: boolean
 }
 
+type AttachmentRowsProps = {
+  rows: { attachment: Attachment; href: string; content: React.ReactNode }[]
+  matches?: Attachment[]
+}
+
+const AttachmentRows = React.memo(
+  function AttachmentRows({ rows, matches }: AttachmentRowsProps) {
+    const visible = matches && new Set(matches)
+    return rows.map(({ attachment, href, content }) => (
+      <div key={href} hidden={visible && !visible.has(attachment)}>
+        {content}
+      </div>
+    ))
+  },
+  (previous, next) =>
+    previous.rows === next.rows &&
+    (previous.matches === next.matches ||
+      (previous.matches !== undefined &&
+        next.matches !== undefined &&
+        previous.matches.length === next.matches.length &&
+        previous.matches.every((item, index) => item === next.matches![index])))
+)
+
 export const MessageAttachments = React.memo(function MessageAttachments(
   props: MessageAttachmentProps
 ) {
@@ -133,9 +156,9 @@ function MessageAttachmentList({
   // 账号切换早于阅读器卸载时，立即卸载旧预览、释放对象 URL 并中断下载。
   if (session.expired || owner !== session.generation) return null
   if (!allowed && query) setQuery("")
-  const visible = canFilter && query ? new Set(match(query)) : undefined
+  const matches = canFilter && query ? match(query) : undefined
   const total = files.length
-  const count = visible?.size ?? total
+  const count = matches?.length ?? total
   function clearQuery() {
     setQuery("")
     inputRef.current?.focus()
@@ -194,11 +217,7 @@ function MessageAttachmentList({
           {uiText("{0} 个附件信息异常，无法加载。", [invalidCount])}
         </p>
       )}
-      {rows.map(({ attachment, href, content }) => (
-        <div key={href} hidden={visible && !visible.has(attachment)}>
-          {content}
-        </div>
-      ))}
+      <AttachmentRows rows={rows} matches={matches} />
     </div>
   )
 }
@@ -425,6 +444,7 @@ function AttachmentPreview({
             <viewer.TextAttachmentPreview
               bytes={result.bytes}
               contentType={contentType}
+              fallbackContentType={result.contentType}
               searchRef={searchRef}
             />
           )

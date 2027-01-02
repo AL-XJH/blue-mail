@@ -831,13 +831,18 @@ func (a *App) ruleForwardMIME(ctx context.Context, messageID string, msg storedM
 		}
 	}
 	if len(raw) == 0 {
-		attachments, err := a.attachmentInputsForMessage(ctx, messageID)
+		replyTo, inReplyTo, references, err := a.messageThreadingHeaders(ctx, messageID)
+		if err != nil {
+			return nil, false, err
+		}
+		attachments, err := a.attachmentInputsForMessageRaw(ctx, messageID)
 		if err != nil {
 			return nil, false, err
 		}
 		raw, err = BuildMIME(MIMEMessage{
 			From: msg.From, FromName: msg.FromName, To: msg.To, CC: msg.CC, BCC: msg.BCC,
 			Subject: msg.Subject, Text: msg.BodyText, HTML: msg.BodyHTML, MessageID: msg.MessageID,
+			ReplyTo: replyTo, InReplyTo: inReplyTo, References: references,
 			Date: messageDate(msg), Attachments: attachments,
 		})
 		if err != nil {

@@ -33,6 +33,8 @@ services:
       retries: 6
       start_period: 30s
     restart: unless-stopped
+    # Supervisor stops priority groups in order; include the API's 30s budget.
+    stop_grace_period: 2m
     # 日志默认无限增长，长期跑会把 / 撑满（mail、rspamd、postfix 都在往 stdout 写）。
     # 每份 10MB 留 3 份，排障够用，最多占 30MB。
     logging:

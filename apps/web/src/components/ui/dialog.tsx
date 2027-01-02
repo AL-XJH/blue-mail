@@ -4,7 +4,7 @@ import * as DialogPrimitive from "@radix-ui/react-dialog"
 import { X } from "lucide-react"
 
 import { Button } from "@/components/ui/button"
-import { cn } from "@/lib/utils"
+import { cn, isComposing } from "@/lib/utils"
 
 const Dialog = DialogPrimitive.Root
 
@@ -35,7 +35,15 @@ const DialogContent = React.forwardRef<
   }
 >(
   (
-    { className, children, closeLabel = "关闭", closeDisabled = false, onScroll, ...props },
+    {
+      className,
+      children,
+      closeLabel = "关闭",
+      closeDisabled = false,
+      onScroll,
+      onEscapeKeyDown,
+      ...props
+    },
     ref
   ) => {
     const closeAnchorRef = React.useRef<HTMLDivElement>(null)
@@ -59,6 +67,13 @@ const DialogContent = React.forwardRef<
           )}
           {...props}
           onScroll={handleScroll}
+          onEscapeKeyDown={(event) => {
+            if (isComposing(event)) {
+              event.preventDefault()
+              return
+            }
+            onEscapeKeyDown?.(event)
+          }}
         >
           {children}
           <div ref={closeAnchorRef} className="absolute right-3 top-4 z-10 sm:right-4">

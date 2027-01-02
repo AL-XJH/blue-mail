@@ -427,7 +427,7 @@ func messageFTSTerms(query string) []string {
 func messageLabelSearchFilter(access *mailboxReadAccess, name string, unlabeled bool) (string, []any, error) {
 	filter, args := sharedLabelFilter(access, nil)
 	if name != "" {
-		filter += " AND LOWER(l.name)=LOWER(?)"
+		filter += " AND LOWER(TRIM(l.name))=LOWER(?)"
 		args = append(args, strings.Join(strings.Fields(name), " "))
 	}
 	// 单邮箱的 label: 和 has:label 从 (label_id,message_id) 索引取候选集合，避免逐封查标签。

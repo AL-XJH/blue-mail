@@ -321,12 +321,20 @@ function QueueView({ canUpdate, enabled, generation }: QueueProps & { generation
   })
   const limit = 50
   // 每次只刷新当前页。筛选条件和页码共同区分缓存，翻回已访问页时可以复用结果。
-  const filter = queueId
-    ? sendLookup
-      ? { queueId, queueType: "send" }
-      : { queueId }
-    : { queueType: type, ...queueFilter(view) }
-  const queryKey = ["admin", "delivery-queue", filter, page] as const
+  const filter = React.useMemo(
+    () =>
+      queueId
+        ? sendLookup
+          ? { queueId, queueType: "send" }
+          : { queueId }
+        : { queueType: type, ...queueFilter(view) },
+    [queueId, sendLookup, type, view]
+  )
+  const filterKey = JSON.stringify(filter)
+  const queryKey = React.useMemo(
+    () => ["admin", "delivery-queue", filter, page] as const,
+    [filter, page]
+  )
   const queue = useQuery({
     queryKey,
     queryFn: ({ signal }) => adminApi.adminDeliveryQueue({ ...filter, page, limit }, signal),
@@ -334,14 +342,33 @@ function QueueView({ canUpdate, enabled, generation }: QueueProps & { generation
     refetchInterval: enabled && isVisible && autoRefresh && !detail ? 15000 : false,
   })
   const items = queue.data?.items ?? []
-  const total = queue.data?.totalCount
+  const [paginationSnapshot, setPaginationSnapshot] = React.useState<{
+    filterKey: string
+    total?: number
+  }>()
+  const paginationSettled = queue.isSuccess && queue.fetchStatus === "idle"
+  const responseTotal = queue.data?.totalCount
+  if (
+    paginationSettled &&
+    (paginationSnapshot?.filterKey !== filterKey || paginationSnapshot.total !== responseTotal)
+  ) {
+    setPaginationSnapshot({ filterKey, total: responseTotal })
+  }
+  // 新页还在读取时保留同一筛选的分页控件，避免卸载正在使用的跳转输入框。
+  const total =
+    !paginationSettled && paginationSnapshot?.filterKey === filterKey
+      ? paginationSnapshot.total
+      : responseTotal
   const lastPage = total === undefined ? undefined : Math.max(1, Math.ceil(total / limit))
   const hasNextPage = queue.data?.hasMore ?? (lastPage === undefined && items.length === limit)
 
   // 取消、重试或后台投递可能让当前末页消失。
   React.useEffect(() => {
-    if (lastPage !== undefined && page > lastPage) setPage(lastPage)
-  }, [lastPage, page])
+    if (!paginationSettled || lastPage === undefined || page <= lastPage) return
+    // 回退后的越界页不能继续命中新鲜旧计数，再次进入时先补读该页。
+    void qc.invalidateQueries({ queryKey, exact: true, refetchType: "none" })
+    setPage(lastPage)
+  }, [paginationSettled, lastPage, page, qc, queryKey])
   const [confirmCancel, setConfirmCancel] = React.useState<AdminDeliveryQueueItem | null>(null)
   // 浏览器前进或后退可能改变精确查询，此时关闭上一个查询的详情与确认。
   React.useLayoutEffect(() => {
@@ -685,13 +712,18 @@ function QueueView({ canUpdate, enabled, generation }: QueueProps & { generation
           </div>
         )}
         {lastPage !== undefined && total !== undefined && lastPage > 1 ? (
-          <PaginationBar
-            key={type + ":" + view}
-            page={page}
-            totalPages={lastPage}
-            totalItems={total}
-            onPageChange={setPage}
-          />
+          <div
+            key={filterKey}
+            aria-busy={queue.fetchStatus !== "idle"}
+            className="transition-opacity aria-busy:opacity-60"
+          >
+            <PaginationBar
+              page={page}
+              totalPages={lastPage}
+              totalItems={total}
+              onPageChange={setPage}
+            />
+          </div>
         ) : (
           <div className="@container/queue-pagination mt-4 flex min-w-0 max-w-full flex-wrap items-center justify-center gap-2">
             <Button

@@ -13,17 +13,37 @@ export function setSiteIcon(custom: boolean, source = "/api/favicon.ico?v=" + Da
 }
 
 export function watchSiteIcon() {
-  const current = revision
-  const image = new Image()
-  const source = "/api/favicon.ico"
-  image.onload = () => {
-    if (revision === current) setSiteIcon(true, source)
+  let current = revision
+  let image: HTMLImageElement | undefined
+  let retryable = false
+  function clearProbe() {
+    if (image) image.onload = image.onerror = null
   }
-  image.onerror = () => {
-    if (revision === current) setSiteIcon(false)
+  function probe(source: string) {
+    clearProbe()
+    retryable = false
+    image = new Image()
+    image.onload = () => {
+      if (revision !== current) return
+      setSiteIcon(true, source)
+      current = revision
+    }
+    image.onerror = () => {
+      if (revision !== current) return
+      setSiteIcon(false)
+      current = revision
+      retryable = true
+    }
+    image.src = source
   }
-  image.src = source
+  function retry() {
+    // 自己切换回退图标可以重试；管理员的后续修改始终优先。
+    if (retryable && revision === current) probe("/api/favicon.ico?v=" + Date.now())
+  }
+  probe("/api/favicon.ico")
+  window.addEventListener("online", retry)
   return () => {
-    image.onload = image.onerror = null
+    clearProbe()
+    window.removeEventListener("online", retry)
   }
 }

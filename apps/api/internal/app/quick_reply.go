@@ -142,9 +142,6 @@ func (a *App) handleSaveQuickReply(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		item = items[index]
-		if !checkQuickReplyRevision(w, item, patch.Revision) {
-			return
-		}
 	}
 	if err := patch.apply(&item); err != nil {
 		badRequest(w, err)
@@ -165,6 +162,9 @@ func (a *App) handleSaveQuickReply(w http.ResponseWriter, r *http.Request) {
 			respondError(w, http.StatusConflict, "quick reply name already exists")
 			return
 		}
+	}
+	if !checkQuickReplyRevision(w, item, patch.Revision) {
+		return
 	}
 	status := http.StatusOK
 	item.UpdatedAt = a.now().UTC()

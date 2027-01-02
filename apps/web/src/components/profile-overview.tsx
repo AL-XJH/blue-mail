@@ -47,6 +47,11 @@ import { Separator } from "@/components/ui/separator"
 import { ConfirmDialog } from "@/components/confirm-dialog"
 import { toast } from "@/hooks/use-toast"
 import { Field, profileActionIconClassName } from "@/components/profile-fields"
+import { isMailOffline } from "@/lib/use-online"
+
+function requireAvatarOnline() {
+  if (isMailOffline()) throw new ApiError(0, "当前已离线，请联网后重试")
+}
 
 const LINUXDO_OAUTH_HOSTS: readonly string[] = ["connect.linux.do"]
 
@@ -79,7 +84,10 @@ export default function ProfileOverview({
   onCopy,
 }: {
   user: User
-  profile: { mutate: (form: FormData) => void; isPending: boolean }
+  profile: {
+    mutate: (form: FormData, onSuccess: (displayName: string) => void) => void
+    isPending: boolean
+  }
   password: { mutate: (form: FormData) => void; isPending: boolean }
   passwordFormRef: React.RefObject<HTMLFormElement | null>
   twoFactorAvailable: boolean
@@ -96,12 +104,17 @@ export default function ProfileOverview({
   const credentialPending = useIsMutating({ mutationKey: CREDENTIAL_WRITE_KEY }) > 0
   const [displayMode, onDisplayModeChange] = useDisplayMode()
   const avatarInputRef = React.useRef<HTMLInputElement>(null)
+  const displayNameRef = React.useRef<HTMLInputElement>(null)
   // 切换标签再返回时也要等上一笔头像写入结束，避免上传和移除乱序覆盖。
   const avatarKey = ["profile-avatar", user.id]
   const avatarPending = useIsMutating({ mutationKey: avatarKey }) > 0
   const uploadAvatar = useMutation({
     mutationKey: avatarKey,
-    mutationFn: api.updateAvatar,
+    networkMode: "always",
+    mutationFn: (file: File) => {
+      requireAvatarOnline()
+      return api.updateAvatar(file)
+    },
     onSuccess: ({ avatarUrl }) => {
       patchMe(qc, user.id, { user: { avatarUrl } })
       toast({ title: uiText("头像已更新") })
@@ -113,10 +126,18 @@ export default function ProfileOverview({
         variant: "destructive",
       }),
   })
-  const [confirmRemoveAvatar, setConfirmRemoveAvatar] = React.useState(false)
+  const [confirmRemoveAvatar, setConfirmRemoveAvatar] = React.useState<string | null>(null)
+  React.useEffect(() => setConfirmRemoveAvatar(null), [user.avatarUrl])
   const removeAvatar = useMutation({
     mutationKey: avatarKey,
-    mutationFn: api.deleteAvatar,
+    networkMode: "always",
+    mutationFn: (avatarUrl: string) => {
+      requireAvatarOnline()
+      const current = qc.getQueryData<{ user: User }>(["me"])?.user
+      if (current?.id !== user.id || current.avatarUrl !== avatarUrl)
+        throw new ApiError(0, "头像已变化，请重新确认")
+      return api.deleteAvatar()
+    },
     onSuccess: () => {
       patchMe(qc, user.id, { user: { avatarUrl: undefined } })
       toast({ title: uiText("头像已移除") })
@@ -238,7 +259,7 @@ export default function ProfileOverview({
                       size="sm"
                       className="min-w-0 max-w-full"
                       aria-busy={removeAvatar.isPending}
-                      onClick={() => setConfirmRemoveAvatar(true)}
+                      onClick={() => setConfirmRemoveAvatar(user.avatarUrl || null)}
                       disabled={avatarPending}
                     >
                       <ActionLabel
@@ -249,18 +270,22 @@ export default function ProfileOverview({
                       </ActionLabel>
                     </Button>
                     <ConfirmDialog
-                      open={confirmRemoveAvatar}
+                      open={!!confirmRemoveAvatar && confirmRemoveAvatar === user.avatarUrl}
                       title="移除头像？"
                       description="移除后将显示默认头像，需要重新上传才能恢复。"
                       confirmText="移除"
                       destructive
                       pending={avatarPending}
-                      onOpenChange={setConfirmRemoveAvatar}
-                      onConfirm={() =>
-                        removeAvatar.mutate(undefined, {
-                          onSettled: () => setConfirmRemoveAvatar(false),
+                      onOpenChange={(open) => {
+                        if (!open) setConfirmRemoveAvatar(null)
+                      }}
+                      onConfirm={() => {
+                        if (!confirmRemoveAvatar || qc.isMutating({ mutationKey: avatarKey }))
+                          return
+                        removeAvatar.mutate(confirmRemoveAvatar, {
+                          onSettled: () => setConfirmRemoveAvatar(null),
                         })
-                      }
+                      }}
                     />
                   </>
                 )}
@@ -286,7 +311,12 @@ export default function ProfileOverview({
             onSubmit={(e) => {
               e.preventDefault()
               if (profile.isPending) return
-              profile.mutate(new FormData(e.currentTarget))
+              const input = displayNameRef.current
+              const submitted = input?.value
+              profile.mutate(new FormData(e.currentTarget), (displayName) => {
+                if (input && displayNameRef.current === input && input.value === submitted)
+                  input.value = displayName
+              })
             }}
           >
             <div className="grid gap-4 @lg:grid-cols-2">
@@ -298,7 +328,13 @@ export default function ProfileOverview({
                 />
               </Field>
               <Field label={uiText("显示名称")}>
-                <Input name="displayName" defaultValue={user.displayName} maxLength={80} required />
+                <Input
+                  ref={displayNameRef}
+                  name="displayName"
+                  defaultValue={user.displayName}
+                  maxLength={80}
+                  required
+                />
               </Field>
             </div>
             <div className="flex justify-end">

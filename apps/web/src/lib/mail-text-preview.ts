@@ -13,31 +13,37 @@ export type TextPreviewEncoding = (typeof textPreviewEncodings)[number]
 
 // 有 BOM 时优先采用实际字节序。未声明编码的文件仍严格按 UTF-8 读取，
 // 不自动用单字节字符集把损坏文件或二进制数据猜成可读文本。
-export function textPreviewEncoding(bytes: ArrayBuffer, contentType = ""): TextPreviewEncoding {
+export function textPreviewEncoding(
+  bytes: ArrayBuffer,
+  contentType = "",
+  fallbackContentType = ""
+): TextPreviewEncoding {
   const [first, second, third] = new Uint8Array(bytes)
   if (first === 0xff && second === 0xfe) return "UTF-16LE"
   if (first === 0xfe && second === 0xff) return "UTF-16BE"
   if (first === 0xef && second === 0xbb && third === 0xbf) return "UTF-8"
-  // 分号可出现在带引号的文件名中，只检查独立的 charset 参数。
-  let quoted = false
-  let start = 0
-  for (let i = 0; i <= contentType.length; i++) {
-    const ch = contentType[i]
-    if (quoted && ch === "\\") {
-      i++
-      continue
+  // 沿用详情已有的字符集，下载响应仅补齐缺失值。分号可位于带引号的文件名内。
+  for (const type of [contentType, fallbackContentType]) {
+    let quoted = false
+    let start = 0
+    for (let i = 0; i <= type.length; i++) {
+      const ch = type[i]
+      if (quoted && ch === "\\") {
+        i++
+        continue
+      }
+      if (ch === '"') quoted = !quoted
+      if (quoted || (ch !== ";" && i < type.length)) continue
+      const part = type.slice(start, i)
+      start = i + 1
+      const match = /^charset\s*=\s*(?:"([^"]+)"|([^"\s]+))$/i.exec(part.trim())
+      if (!match) continue
+      const label = (match[1] || match[2]).trim().toLowerCase()
+      if (["gbk", "gb2312", "cp936", "x-gbk"].includes(label)) return "GB18030"
+      if (label === "shift-jis" || label === "sjis" || label === "windows-31j") return "Shift_JIS"
+      if (["iso-8859-1", "latin1", "cp1252"].includes(label)) return "Windows-1252"
+      return textPreviewEncodings.find((name) => name.toLowerCase() === label) ?? "UTF-8"
     }
-    if (ch === '"') quoted = !quoted
-    if (quoted || (ch !== ";" && i < contentType.length)) continue
-    const part = contentType.slice(start, i)
-    start = i + 1
-    const match = /^charset\s*=\s*(?:"([^"]+)"|([^"\s]+))$/i.exec(part.trim())
-    if (!match) continue
-    const label = (match[1] || match[2]).trim().toLowerCase()
-    if (["gbk", "gb2312", "cp936", "x-gbk"].includes(label)) return "GB18030"
-    if (label === "shift-jis" || label === "sjis" || label === "windows-31j") return "Shift_JIS"
-    if (label === "iso-8859-1") return "Windows-1252"
-    return textPreviewEncodings.find((name) => name.toLowerCase() === label) ?? "UTF-8"
   }
   return "UTF-8"
 }

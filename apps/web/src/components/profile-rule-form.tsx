@@ -41,7 +41,12 @@ import {
   type RuleConditionOperator,
   type RuleCreatePayload,
 } from "@/components/mail-rule-utils"
-import { Field, MailboxSelect, profileActionIconClassName } from "@/components/profile-fields"
+import {
+  Field,
+  MailboxSelect,
+  ProfileRetryAlert,
+  profileActionIconClassName,
+} from "@/components/profile-fields"
 
 const emptyLabels: MailLabel[] = []
 
@@ -77,19 +82,35 @@ export default function RuleForm({
   const [conditions, setConditions] = React.useState<MailRuleCondition[]>([
     { field: "from", operator: "contains", value: "" },
   ])
-  const [actions, setActions] = React.useState<MailRuleAction[]>([{ type: "label", value: "" }])
+  const [actions, setActions] = React.useState<MailRuleAction[]>([{ type: "label" }])
   const [enabled, setEnabled] = React.useState(true)
   const [applyToExisting, setApplyToExisting] = React.useState(false)
   const [stopProcessing, setStopProcessing] = React.useState(false)
   const selectedMailboxId = mailboxId === "all" ? "" : mailboxId
+  const missingMailbox = mailboxId !== "all" && !mailboxes.some((item) => item.id === mailboxId)
   // 全部邮箱按名称应用标签，默认邮箱只提供候选项。切到具体邮箱时只订阅该邮箱。
-  const labelMailboxId = selectedMailboxId || defaultMailboxId
+  const labelMailboxId = missingMailbox ? "" : selectedMailboxId || defaultMailboxId
+  const needsLabels =
+    canListLabels && !!labelMailboxId && actions.some((item) => item.type === "label")
   const labelQuery = useQuery({
     queryKey: ["labels", labelMailboxId],
     queryFn: () => api.labels(labelMailboxId),
-    enabled: canListLabels && !!labelMailboxId && actions.some((item) => item.type === "label"),
+    enabled: needsLabels,
   })
   const availableLabels = canListLabels ? labelQuery.data?.items || emptyLabels : emptyLabels
+  // 首次展示的默认标签属于表单草稿，目录刷新或排序不能替用户更换动作目标。
+  if (
+    availableLabels.length > 0 &&
+    actions.some((item) => item.type === "label" && item.value === undefined)
+  ) {
+    setActions(
+      actions.map((item) =>
+        item.type === "label" && item.value === undefined
+          ? normalizeDraftAction(item, availableLabels)
+          : item
+      )
+    )
+  }
 
   function updateCondition(index: number, patch: Partial<MailRuleCondition>) {
     setConditions((items) =>
@@ -110,9 +131,14 @@ export default function RuleForm({
   }
   function updateAction(index: number, patch: Partial<MailRuleAction>) {
     setActions((items) =>
-      items.map((item, i) =>
-        i === index ? normalizeDraftAction({ ...item, ...patch }, availableLabels) : item
-      )
+      items.map((item, i) => {
+        if (i !== index) return item
+        const next = { ...item, ...patch }
+        // 手填名称保留空 ID，提交时才解析，避免命中已有名称时卸载输入框。
+        return item.type === "label" && !patch.type
+          ? next
+          : normalizeDraftAction(next, availableLabels)
+      })
     )
   }
   function addCondition() {
@@ -169,6 +195,7 @@ export default function RuleForm({
   const incompleteConditions = validConditions.length !== conditions.length
   const incompleteActions = validActions.length !== actions.length
   const canCreate =
+    !missingMailbox &&
     validConditions.length > 0 &&
     validActions.length > 0 &&
     invalidSize < 0 &&
@@ -211,6 +238,11 @@ export default function RuleForm({
             <MailboxSelect value={mailboxId} mailboxes={mailboxes} onChange={setMailboxId} />
           </Field>
         </div>
+        {missingMailbox && (
+          <p role="alert" className="text-sm text-destructive">
+            {uiText("适用邮箱当前不可用，请重新选择或等待列表更新。")}
+          </p>
+        )}
 
         <div className="space-y-3">
           <div className="flex flex-wrap items-center gap-2 text-sm font-medium">
@@ -232,6 +264,7 @@ export default function RuleForm({
             {conditions.map((condition, index) => (
               <div
                 key={index}
+                data-rule-row=""
                 className="grid grid-cols-1 items-start gap-2 rounded-lg border bg-muted/30 p-2 min-[360px]:grid-cols-2 md:grid-cols-[11rem_8rem_minmax(0,1fr)_auto] md:p-3"
               >
                 <Select
@@ -322,10 +355,21 @@ export default function RuleForm({
 
         <div className="space-y-4">
           <div className="text-sm font-medium">{uiText("执行以下动作")}</div>
+          {needsLabels && labelQuery.isError && (
+            <ProfileRetryAlert
+              className="text-destructive"
+              aria-busy={labelQuery.fetchStatus !== "idle"}
+              disabled={labelQuery.fetchStatus !== "idle"}
+              onRetry={() => void labelQuery.refetch()}
+            >
+              {uiText("无法加载标签")}
+            </ProfileRetryAlert>
+          )}
           <div className="space-y-3">
             {actions.map((action, index) => (
               <div
                 key={index}
+                data-rule-row=""
                 className="grid grid-cols-1 items-start gap-2 rounded-lg border bg-muted/30 p-2 md:grid-cols-[11rem_minmax(0,1fr)_auto] md:p-3"
               >
                 <Select
@@ -333,7 +377,7 @@ export default function RuleForm({
                   onValueChange={(value) =>
                     updateAction(index, {
                       type: value as MailRuleAction["type"],
-                      value: value === "move" ? "Archive" : "",
+                      value: value === "move" ? "Archive" : value === "label" ? undefined : "",
                       labelId: "",
                     })
                   }
@@ -455,7 +499,19 @@ function RuleRowControls({
         size="icon"
         aria-label={removeLabel}
         title={removeLabel}
-        onClick={onRemove}
+        onClick={(event) => {
+          const trigger = event.currentTarget
+          const row = trigger.closest("[data-rule-row]")
+          // 末行即将卸载，先把其焦点交给仍会保留的上一行主控件。
+          if (document.activeElement === trigger && row && !row.nextElementSibling) {
+            row.previousElementSibling
+              ?.querySelector<HTMLElement>(
+                'button[role="combobox"]:not(:disabled), input:not(:disabled):not([readonly]), select:not(:disabled), textarea:not(:disabled)'
+              )
+              ?.focus()
+          }
+          onRemove()
+        }}
         disabled={removeDisabled}
       >
         <Trash2 aria-hidden="true" />
@@ -490,8 +546,10 @@ function RuleActionValue({
 
   // 规则按标签名称、转发地址匹配。仅将当前目录里的值映射为选择器 ID。
   const selected = React.useMemo(() => {
-    if (action.type === "label")
+    if (action.type === "label") {
+      if (action.labelId === "") return undefined
       return action.value ? labels.find((label) => label.name === action.value) : labels[0]
+    }
     if (action.type === "forward")
       return forwardAddresses.find((address) => address.email === action.value)
   }, [action, labels, forwardAddresses])

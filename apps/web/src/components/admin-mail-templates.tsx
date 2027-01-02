@@ -27,6 +27,7 @@ import { cn } from "@/lib/utils"
 const templateKey = ["admin", "mail-templates"]
 type TemplateList = Awaited<ReturnType<typeof adminApi.mailTemplates>>
 type TemplateWrite = { kind: "save" | "reset"; template: MailTemplate }
+type TemplateDraft = MailTemplate & { original: MailTemplate }
 
 const MailTemplatesPanel = React.memo(function MailTemplatesPanel({
   templates,
@@ -44,6 +45,7 @@ const MailTemplatesPanel = React.memo(function MailTemplatesPanel({
   useUiLanguage()
 
   const qc = useQueryClient()
+  const editorId = React.useId()
   const [selectedKey, setSelectedKey] = React.useState("")
   const [confirmReset, setConfirmReset] = React.useState<MailTemplate | null>(null)
   const [pendingTemplateKey, setPendingTemplateKey] = React.useState<string | null>(null)
@@ -52,7 +54,7 @@ const MailTemplatesPanel = React.memo(function MailTemplatesPanel({
     if (selected) setSelectedKey(selected.key)
   }, [selected])
   // 只为实际编辑保留草稿。未编辑时直接展示查询中的服务端规范化结果。
-  const [draft, setDraft] = React.useState<MailTemplate | null>(null)
+  const [draft, setDraft] = React.useState<TemplateDraft | null>(null)
   const busy = useIsMutating({ mutationKey: templateKey }) > 0
   const currentList = () => qc.getQueryState<TemplateList>(templateKey)
   const reload = () => void refreshAfterWrite(qc, templateKey)
@@ -82,33 +84,50 @@ const MailTemplatesPanel = React.memo(function MailTemplatesPanel({
         })
         return
       }
-      // 只在原列表未被其他刷新替换时合并，保留其他模板的缓存时间。
       const state = currentList()
-      if (
-        state?.data &&
+      const unchanged =
         state === context.before &&
-        state.status === "success" &&
+        state?.status === "success" &&
         state.fetchStatus === "idle" &&
-        !state.isInvalidated &&
-        state.data.items.some(
+        !state.isInvalidated
+      // 先停止写入前的读取，避免它在成功回执之后重新放回旧版正文。
+      if (!unchanged) void qc.cancelQueries({ queryKey: templateKey })
+      const latest = currentList()
+      if (
+        latest?.data?.items.some(
           (item) => item.key === template.key && item.revision === template.revision
         )
       ) {
         qc.setQueryData(
           templateKey,
           {
-            ...state.data,
-            items: state.data.items.map((item) => (item.key === saved.key ? saved : item)),
+            ...latest.data,
+            items: latest.data.items.map((item) => (item.key === saved.key ? saved : item)),
           },
-          { updatedAt: state.dataUpdatedAt }
+          { updatedAt: latest.dataUpdatedAt }
         )
-      } else reload()
+      }
+      // 仅替换仍对应提交版本的单项；列表其余数据继续按原来的新鲜度回查。
+      if (!unchanged) void qc.invalidateQueries({ queryKey: templateKey })
       setDraft((current) =>
         current?.key === template.key && current.revision === template.revision ? null : current
       )
       toast({ title: uiText(kind === "reset" ? "模板已恢复" : "模板已保存") })
     },
   })
+  function changeDraft(fields: Partial<Pick<MailTemplate, "subject" | "bodyText" | "bodyHtml">>) {
+    if (!selected) return
+    setDraft((current) => {
+      const editor = current?.key === selected.key ? current : { ...selected, original: selected }
+      const next = { ...editor, ...fields }
+      const { original } = next
+      return next.subject === original.subject &&
+        next.bodyText === original.bodyText &&
+        next.bodyHtml === original.bodyHtml
+        ? null
+        : next
+    })
+  }
   function submit(kind: TemplateWrite["kind"], template: MailTemplate) {
     if (qc.isMutating({ mutationKey: templateKey }) || (kind === "reset" ? !canReset : !canUpdate))
       return
@@ -233,11 +252,12 @@ const MailTemplatesPanel = React.memo(function MailTemplatesPanel({
           }}
         />
         <div className="space-y-2">
-          <Label>{uiText("主题")}</Label>
+          <Label htmlFor={`${editorId}-subject`}>{uiText("主题")}</Label>
           <Input
+            id={`${editorId}-subject`}
             disabled={busy}
             value={subject}
-            onChange={(event) => setDraft({ ...editor, subject: event.target.value })}
+            onChange={(event) => changeDraft({ subject: event.target.value })}
             onKeyDown={(event) => {
               if (event.key === "Enter") event.preventDefault()
             }}
@@ -245,20 +265,22 @@ const MailTemplatesPanel = React.memo(function MailTemplatesPanel({
         </div>
         <div className="grid gap-4 lg:grid-cols-2">
           <div className="space-y-2">
-            <Label>{uiText("纯文本")}</Label>
+            <Label htmlFor={`${editorId}-text`}>{uiText("纯文本")}</Label>
             <Textarea
+              id={`${editorId}-text`}
               disabled={busy}
               value={bodyText}
-              onChange={(event) => setDraft({ ...editor, bodyText: event.target.value })}
+              onChange={(event) => changeDraft({ bodyText: event.target.value })}
               className="min-h-64 font-mono text-sm"
             />
           </div>
           <div className="space-y-2">
-            <Label>HTML</Label>
+            <Label htmlFor={`${editorId}-html`}>HTML</Label>
             <Textarea
+              id={`${editorId}-html`}
               disabled={busy}
               value={bodyHtml}
-              onChange={(event) => setDraft({ ...editor, bodyHtml: event.target.value })}
+              onChange={(event) => changeDraft({ bodyHtml: event.target.value })}
               className="min-h-64 font-mono text-sm"
             />
           </div>

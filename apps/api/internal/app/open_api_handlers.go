@@ -90,7 +90,7 @@ func (a *App) handleOpenAPIListMailboxes(w http.ResponseWriter, r *http.Request)
 		badRequest(w, err)
 		return
 	}
-	query, args, err := mailboxesListQuery(page.filters)
+	query, args, err := mailboxesListQuery(page.filters, a.config().DBDriver)
 	if err != nil {
 		badRequest(w, err)
 		return

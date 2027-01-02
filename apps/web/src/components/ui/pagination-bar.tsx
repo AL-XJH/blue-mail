@@ -116,6 +116,7 @@ export const PaginationBar = React.memo(function PaginationBar({
           <div className="grid w-44 min-w-0 max-w-full gap-2">
             <div className="flex min-w-0 items-center gap-1">
               <Input
+                data-pagination-jump
                 className="h-8 min-w-0 flex-1 px-2 text-center tabular-nums text-foreground"
                 inputMode="numeric"
                 enterKeyHint="go"

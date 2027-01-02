@@ -5,6 +5,26 @@ import { htmlTextSource, readBodyText } from "./mail-html-text"
 
 export const editableQuoteClass = "blue-mail-compose-quote"
 
+// 只移除已确认的完整文末引用和保存时添加的两个换行，答复沿用原始纯文本。
+function draftTextWithoutQuote(text: string | undefined, quotedText: string) {
+  if (text === undefined || !quotedText) return
+  if (text === quotedText) return ""
+  const suffix = `\n\n${quotedText}`
+  if (text.endsWith(suffix)) return text.slice(0, -suffix.length)
+  // 引用识别会规范化 CRLF。映射回原串边界，保留答复原本的换行形式。
+  const plain = text.replace(/\r\n/g, "\n")
+  const quote = quotedText.replace(/\r\n/g, "\n")
+  if (plain === quote) return ""
+  const normalizedSuffix = `\n\n${quote}`
+  if (!plain.endsWith(normalizedSuffix)) return
+  const length = plain.length - normalizedSuffix.length
+  let end = 0
+  for (let offset = 0; offset < length; offset++) {
+    end += text[end] === "\r" && text[end + 1] === "\n" ? 2 : 1
+  }
+  return text.slice(0, end)
+}
+
 // 编辑器生成的引用属于正文。原邮件始终拼在正文之后，只拆分最后一个
 // 自写引用之后的部分。原邮件内部也可能含有相同标记，不能把它移进编辑器。
 export function splitDraftQuotes(html: string, source?: Pick<ComposeDraft, "text" | "quotedText">) {
@@ -48,9 +68,14 @@ export function prepareDraftBody(
   const original = !split?.quotedHtml && text?.trim() ? text : undefined
   // 导入的草稿可能仅有空 HTML 外壳。仅有图片或分隔线的富文本也应保留。
   if (original && !/<(?:img|hr)[\s>]/i.test(clean) && !source?.textContent?.trim()) return plain()
+  const originalBody =
+    isDraft && split?.quotedHtml ? draftTextWithoutQuote(text, split.quotedText) : original
   return {
     // 重开草稿时保留原始换行、缩进和列分隔，实际编辑正文后由编辑器重新导出。
-    body: { html: clean, text: isDraft && original ? original : readBodyText(source) },
+    body: {
+      html: clean,
+      text: isDraft && originalBody !== undefined ? originalBody : readBodyText(source),
+    },
     usePlainText: false,
     quotedHtml: split?.quotedHtml ?? "",
     quotedText: split?.quotedText ?? "",

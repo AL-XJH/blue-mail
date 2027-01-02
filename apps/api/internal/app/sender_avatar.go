@@ -2,9 +2,7 @@ package app
 
 import (
 	"bytes"
-	"crypto/sha256"
 	_ "embed"
-	"encoding/hex"
 	"encoding/json"
 	"encoding/xml"
 	"errors"
@@ -896,11 +894,8 @@ func (a *App) readSenderLogo(dir, slug string) (senderLogoCacheEntry, error) {
 			return senderLogoCacheEntry{}, err
 		}
 		entry, ok := loadSenderLogoCache(path, info)
-		if ok && entry.rejected {
-			continue
-		}
 		if !ok {
-			body, err := readImageFile(path, info, maxAvatarBytes)
+			entry, err = loadSenderLogoFile(path, info, candidate)
 			if err != nil {
 				if errors.Is(err, fs.ErrNotExist) {
 					removeSenderLogoCache(path)
@@ -911,16 +906,9 @@ func (a *App) readSenderLogo(dir, slug string) (senderLogoCacheEntry, error) {
 				}
 				return senderLogoCacheEntry{}, err
 			}
-			body, kind := senderLogoImage(candidate, body)
-			if body == nil {
-				// 只缓存拒绝结果，替换图标后重新检查。
-				storeSenderLogoCache(path, senderLogoCacheEntry{info: info, rejected: true})
-				continue
-			}
-			entry = senderLogoCacheEntry{info: info, data: body, contentType: kind}
-			sum := sha256.Sum256(body)
-			entry.etag = `"` + hex.EncodeToString(sum[:]) + `"`
-			storeSenderLogoCache(path, entry)
+		}
+		if entry.rejected {
+			continue
 		}
 		return entry, nil
 	}

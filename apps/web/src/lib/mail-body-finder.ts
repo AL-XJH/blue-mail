@@ -58,9 +58,12 @@ export function createMailBodyFinder(doc: Document) {
       run = undefined
       return
     }
+    // 行内块仍能延续词语；图片占据独立位置，不能拼接其两侧的文字。
     const boundary =
       element.localName === "br" ||
-      (style?.display && !["inline", "contents"].includes(style.display))
+      element.localName === "img" ||
+      (style?.display &&
+        !["inline", "contents", "inline-block", "inline flow-root"].includes(style.display))
     if (boundary) run = undefined
     for (const child of element.childNodes) {
       if (child.nodeType === Node.ELEMENT_NODE) visit(child as Element, whiteSpace)

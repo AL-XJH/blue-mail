@@ -905,12 +905,17 @@ func (a *App) handleMailThreads(w http.ResponseWriter, r *http.Request) {
 	threadArgs = append(threadArgs, shareArgs...)
 	threadArgs = append(threadArgs, anchorShareArgs...)
 	// 游标只能限制已经选出的会话代表。若同时限制 m2，上一页会话的旧邮件会再次当选。
-	at, id, offset, err := parseMessageListCursor(r.URL.Query().Get("cursor"))
+	cursor, offset, err := parseMessageListCursorPage(r.URL.Query().Get("cursor"))
 	if err != nil {
 		badRequest(w, err)
 		return
 	}
-	filters, filterArgs, _, err := a.mailListFilters(r.URL.Query(), access)
+	at, id := cursor.ReceivedAt, cursor.ID
+	reference := a.now()
+	if cursor.ReferenceAt != "" {
+		reference = parseTime(cursor.ReferenceAt)
+	}
+	filters, filterArgs, _, err := a.mailListFiltersAt(r.URL.Query(), access, reference)
 	if err != nil {
 		badRequest(w, err)
 		return
@@ -967,7 +972,7 @@ func (a *App) handleMailThreads(w http.ResponseWriter, r *http.Request) {
 	if len(items) > limit {
 		items = items[:limit]
 		last := items[len(items)-1]
-		next = encodeMessageListCursor(last.ReceivedAt, last.ID)
+		next = encodeMessageListCursorAt(last.ReceivedAt, last.ID, reference)
 	}
 	if err := attachLabelsToMessages(r.Context(), tx, items, access); err != nil {
 		respondError(w, http.StatusInternalServerError, "failed to load thread labels")
@@ -1165,10 +1170,15 @@ func (a *App) respondMailMessageListInternal(w http.ResponseWriter, r *http.Requ
 		}
 	}
 	values := r.URL.Query()
-	cursorReceivedAt, cursorID, offset, err := parseMessageListCursor(values.Get("cursor"))
+	cursor, offset, err := parseMessageListCursorPage(values.Get("cursor"))
 	if err != nil {
 		badRequest(w, err)
 		return
+	}
+	cursorReceivedAt, cursorID := cursor.ReceivedAt, cursor.ID
+	reference := a.now()
+	if cursor.ReferenceAt != "" {
+		reference = parseTime(cursor.ReferenceAt)
 	}
 	limit, err := mailMessagePageLimit(r)
 	if err != nil {
@@ -1176,7 +1186,7 @@ func (a *App) respondMailMessageListInternal(w http.ResponseWriter, r *http.Requ
 		return
 	}
 
-	filters, filterArgs, reuseMatches, err := a.mailListFilters(values, access)
+	filters, filterArgs, reuseMatches, err := a.mailListFiltersAt(values, access, reference)
 	if err != nil {
 		badRequest(w, err)
 		return
@@ -1312,7 +1322,7 @@ func (a *App) respondMailMessageListInternal(w http.ResponseWriter, r *http.Requ
 	if len(items) > limit {
 		items = items[:limit]
 		last := items[len(items)-1]
-		next = encodeMessageListCursor(last.ReceivedAt, last.ID)
+		next = encodeMessageListCursorAt(last.ReceivedAt, last.ID, reference)
 	}
 	if err := attachLabelsToMessages(r.Context(), tx, items, access); err != nil {
 		respondError(w, http.StatusInternalServerError, "failed to load labels")
@@ -1469,7 +1479,7 @@ func (a *App) handleUpdateMailLabel(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var duplicate string
-	err = a.db.QueryRowContext(r.Context(), `SELECT id FROM mail_labels WHERE mailbox_id=? AND lower(name)=lower(?) AND id<>?`, mb.ID, name, labelID).Scan(&duplicate)
+	err = a.db.QueryRowContext(r.Context(), `SELECT id FROM mail_labels WHERE mailbox_id=? AND lower(trim(name))=lower(?) AND id<>?`, mb.ID, name, labelID).Scan(&duplicate)
 	if err == nil {
 		respondError(w, http.StatusConflict, "label name already exists")
 		return
@@ -1926,7 +1936,7 @@ func (a *App) sendMailWithSource(ctx context.Context, user *User, mb *Mailbox, r
 		return nil, err
 	}
 	req.To, req.CC, req.BCC = to, cc, bcc
-	allRecipients := append(append([]string{}, req.To...), append(req.CC, req.BCC...)...)
+	allRecipients := combineRecipientAddresses(req.To, req.CC, req.BCC)
 	if len(allRecipients) == 0 {
 		return nil, errNoRecipients
 	}
@@ -3654,7 +3664,7 @@ func (a *App) handleScheduleSend(w http.ResponseWriter, r *http.Request) {
 	compose.To, compose.CC, compose.BCC = to, cc, bcc
 	compose.InReplyTo = formatMessageIDHeader(compose.InReplyTo)
 	compose.References = normalizeReferencesHeader(compose.References)
-	recipientCount := len(append(append([]string{}, compose.To...), append(compose.CC, compose.BCC...)...))
+	recipientCount := len(combineRecipientAddresses(compose.To, compose.CC, compose.BCC))
 	if recipientCount == 0 {
 		badRequest(w, errNoRecipients)
 		return
@@ -4248,9 +4258,9 @@ func (a *App) processScheduledSendByID(ctx context.Context, id, cutoff string) {
 			return
 		}
 	}
-	// 创建排期和保存草稿都已分别去重 To、CC、BCC，与发送扣费口径一致。
+	// 与发送扣费口径一致，跨 To、CC、BCC 的相同信封地址只计一次。
 	// 单封已超过当前每日总额时，等窗口清空也无法发送，写入已发送副本前就结束任务。
-	recipients := len(payload.To) + len(payload.CC) + len(payload.BCC)
+	recipients := len(combineRecipientAddresses(payload.To, payload.CC, payload.BCC))
 	if limit := user.Limits.SMTPDailyLimit; user.Role != "admin" && limit > 0 && recipients > limit {
 		a.markScheduledSendFailed(ctx, id, fmt.Sprintf("收件人数（%d）超过每日上限（%d），请减少收件人或调整限额后重新定时发送", recipients, limit), claim.claimedAt)
 		return
@@ -4845,11 +4855,16 @@ func (a *App) handleAdminAttachment(w http.ResponseWriter, r *http.Request) {
 // Each stream costs a goroutine and a ticker for as long as it stays open, so without
 // a cap a single account could pin an unbounded number of them.
 const maxSSEConnectionsPerUser = 8
+const eventStreamWriteTimeout = 10 * time.Second
 
 func (a *App) handleEvents(w http.ResponseWriter, r *http.Request) {
 	user := currentUser(r)
 	if user == nil {
 		respondError(w, http.StatusUnauthorized, "authentication required")
+		return
+	}
+	streamCtx := a.eventStreamContext()
+	if streamCtx.Err() != nil {
 		return
 	}
 	if !a.acquireSSESlot(user.ID) {
@@ -4860,15 +4875,40 @@ func (a *App) handleEvents(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("Connection", "keep-alive")
-	// 事件流会持续到客户端关闭，server 级的 WriteTimeout 不能套在它身上；
-	// 只清除当前连接的写截止时间，其他请求仍受超时保护。
-	_ = http.NewResponseController(w).SetWriteDeadline(time.Time{})
-	flusher, _ := w.(http.Flusher)
-	if _, err := fmt.Fprintf(w, "event: sync\ndata: {\"status\":\"connected\"}\n\n"); err != nil {
-		return
+	controller := http.NewResponseController(w)
+	writeCanceled := make(chan struct{})
+	stopWriteCancel := context.AfterFunc(streamCtx, func() {
+		defer close(writeCanceled)
+		_ = controller.SetWriteDeadline(time.Now())
+	})
+	defer func() {
+		if !stopWriteCancel() {
+			<-writeCanceled
+		}
+	}()
+	writeEvent := func(event string) error {
+		if err := controller.SetWriteDeadline(time.Now().Add(eventStreamWriteTimeout)); err != nil && !errors.Is(err, http.ErrNotSupported) {
+			return err
+		}
+		if err := streamCtx.Err(); err != nil {
+			return err
+		}
+		if _, err := io.WriteString(w, event); err != nil {
+			return err
+		}
+		if err := controller.Flush(); err != nil && !errors.Is(err, http.ErrNotSupported) {
+			return err
+		}
+		// Bound each write and flush, while allowing the stream to remain idle
+		// between events without a connection-wide write deadline.
+		err := controller.SetWriteDeadline(time.Time{})
+		if errors.Is(err, http.ErrNotSupported) {
+			return nil
+		}
+		return err
 	}
-	if flusher != nil {
-		flusher.Flush()
+	if err := writeEvent("event: sync\ndata: {\"status\":\"connected\"}\n\n"); err != nil {
+		return
 	}
 	syncEvents, unsubscribe := a.subscribeSyncEvents(user.ID)
 	defer unsubscribe()
@@ -4876,26 +4916,41 @@ func (a *App) handleEvents(w http.ResponseWriter, r *http.Request) {
 	defer ticker.Stop()
 	for {
 		select {
+		case <-streamCtx.Done():
+			return
 		case <-r.Context().Done():
 			return
 		case <-syncEvents:
-			// 写截止时间已清空，写错误是发现客户端失联的唯一信号：写失败必须退出，
-			// 否则心跳会一直往死连接里写，白占一个 SSE 槽位和 goroutine。
-			if _, err := fmt.Fprint(w, "event: sync\ndata: {\"status\":\"updated\"}\n\n"); err != nil {
+			if err := writeEvent("event: sync\ndata: {\"status\":\"updated\"}\n\n"); err != nil {
 				return
-			}
-			if flusher != nil {
-				flusher.Flush()
 			}
 		case t := <-ticker.C:
-			if _, err := fmt.Fprintf(w, "event: heartbeat\ndata: {\"time\":\"%s\"}\n\n", t.UTC().Format(time.RFC3339)); err != nil {
+			if err := writeEvent(fmt.Sprintf("event: heartbeat\ndata: {\"time\":\"%s\"}\n\n", t.UTC().Format(time.RFC3339))); err != nil {
 				return
-			}
-			if flusher != nil {
-				flusher.Flush()
 			}
 		}
 	}
+}
+
+func (a *App) eventStreamContext() context.Context {
+	a.syncEventsMu.Lock()
+	defer a.syncEventsMu.Unlock()
+	if a.eventStreamCtx == nil {
+		a.eventStreamCtx, a.eventStreamCancel = context.WithCancel(context.Background())
+	}
+	return a.eventStreamCtx
+}
+
+// StopEventStreams ends active streams before HTTP shutdown waits for handlers.
+func (a *App) StopEventStreams() {
+	if a == nil {
+		return
+	}
+	a.eventStreamContext()
+	a.syncEventsMu.Lock()
+	cancel := a.eventStreamCancel
+	a.syncEventsMu.Unlock()
+	cancel()
 }
 
 func (a *App) acquireSSESlot(userID string) bool {
@@ -5563,7 +5618,7 @@ func (a *App) ensureLabel(ctx context.Context, mailboxID, name, color string) (M
 	color = normalizeLabelColor(color)
 	now := a.now().UTC().Format(time.RFC3339Nano)
 	var existing MailLabel
-	row := a.db.QueryRowContext(ctx, `SELECT id,mailbox_id,name,color,sort_order FROM mail_labels WHERE mailbox_id=? AND lower(name)=lower(?)`, mailboxID, name)
+	row := a.db.QueryRowContext(ctx, `SELECT id,mailbox_id,name,color,sort_order FROM mail_labels WHERE mailbox_id=? AND lower(trim(name))=lower(?)`, mailboxID, name)
 	if err := row.Scan(&existing.ID, &existing.MailboxID, &existing.Name, &existing.Color, &existing.SortOrder); err == nil {
 		// 同名标签直接返回已有行，不拿请求里的颜色覆盖它：给邮件加标签时前端会
 		// 顺手回传缓存里的颜色，缓存稍旧就会把全局标签颜色改掉。改色需要显式
@@ -5593,7 +5648,7 @@ func (a *App) ensureLabel(ctx context.Context, mailboxID, name, color string) (M
 	if _, err := a.db.ExecContext(ctx, query, id, mailboxID, name, color, nextOrder, now, now); err != nil {
 		return MailLabel{}, err
 	}
-	row = a.db.QueryRowContext(ctx, `SELECT id,mailbox_id,name,color,sort_order FROM mail_labels WHERE mailbox_id=? AND lower(name)=lower(?)`, mailboxID, name)
+	row = a.db.QueryRowContext(ctx, `SELECT id,mailbox_id,name,color,sort_order FROM mail_labels WHERE mailbox_id=? AND lower(trim(name))=lower(?)`, mailboxID, name)
 	if err := row.Scan(&existing.ID, &existing.MailboxID, &existing.Name, &existing.Color, &existing.SortOrder); err != nil {
 		return MailLabel{}, err
 	}
@@ -5626,7 +5681,7 @@ func normalizeLabelName(name string) string {
 	if len([]rune(name)) > 32 {
 		name = string([]rune(name)[:32])
 	}
-	return name
+	return strings.TrimSpace(name)
 }
 
 // labelPalette 取日本传统色（NIPPON COLORS）中低饱和、彼此区分度足够的一组，

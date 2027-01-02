@@ -178,7 +178,7 @@ def main() -> None:
     assets = Path(args.assets)
     assets.mkdir(parents=True, exist_ok=True)
     mapping = {}
-    used = set()
+    used = set(existing_slugs.values())
     written = Counter()
     for domain in sorted(results):
         kind, payload = results[domain]
@@ -187,7 +187,7 @@ def main() -> None:
             base = "fav-" + re.sub(r"[^a-z0-9]+", "-", domain.lower()).strip("-")
             slug = base
             n = 2
-            while slug in used or (assets / f"{slug}.svg").exists() or (assets / f"{slug}.png").exists():
+            while slug in used or any((assets / f"{slug}.{ext}").exists() for ext in ("svg", "png", "ico")):
                 slug = f"{base}-{n}"
                 n += 1
         used.add(slug)

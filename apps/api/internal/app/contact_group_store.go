@@ -7,6 +7,7 @@ import (
 	"errors"
 	"net/http"
 	"slices"
+	"strings"
 	"sync"
 )
 
@@ -62,7 +63,7 @@ func (a *App) initContactGroups() func(http.Handler) http.Handler {
 
 // Resolve IDs against the current user's live contacts, including after
 // deletion by the legacy endpoint. Recreating an email gets a fresh ID.
-func (a *App) loadContactGroups(ctx context.Context, db userQueryer, userID string, needIDs bool) ([]contactGroup, map[string]bool, error) {
+func (a *App) loadContactGroups(ctx context.Context, db userQueryer, userID, groupID string, requiredIDs []string) ([]contactGroup, map[string]bool, error) {
 	table, column, key := contactGroupStorage(a.config().DBDriver, userID)
 	var raw string
 	err := db.QueryRowContext(ctx, "SELECT value FROM "+table+" WHERE "+column+"=?", key).Scan(&raw)
@@ -74,24 +75,59 @@ func (a *App) loadContactGroups(ctx context.Context, db userQueryer, userID stri
 	} else if !errors.Is(err, sql.ErrNoRows) {
 		return nil, nil, err
 	}
-	if !needIDs && len(groups) == 0 {
-		return groups, nil, nil
+	if groupID != "" {
+		index := contactGroupIndex(groups, groupID)
+		if index < 0 {
+			return []contactGroup{}, nil, nil
+		}
+		groups = groups[index : index+1]
 	}
-	rows, err := db.QueryContext(ctx, "SELECT id FROM contacts WHERE user_id=?", userID)
-	if err != nil {
-		return nil, nil, err
+	// Query only IDs referenced by these groups or by the pending edit.
+	// The address book can grow independently of the membership limit.
+	var requested []string
+	seen := make(map[string]bool)
+	add := func(values []string) {
+		for _, id := range values {
+			if !seen[id] {
+				seen[id] = true
+				requested = append(requested, id)
+			}
+		}
 	}
-	defer rows.Close()
-	ids := make(map[string]bool)
-	for rows.Next() {
-		var id string
-		if err := rows.Scan(&id); err != nil {
+	for _, group := range groups {
+		add(group.ContactIDs)
+	}
+	add(requiredIDs)
+	ids := make(map[string]bool, len(requested))
+	for len(requested) > 0 {
+		batch := requested[:min(len(requested), 500)]
+		args := make([]any, 1, len(batch)+1)
+		args[0] = userID
+		for _, id := range batch {
+			args = append(args, id)
+		}
+		query := "SELECT id FROM contacts WHERE user_id=? AND id IN (" + strings.Repeat("?,", len(batch)-1) + "?)"
+		rows, err := db.QueryContext(ctx, query, args...)
+		if err != nil {
 			return nil, nil, err
 		}
-		ids[id] = true
-	}
-	if err := rows.Err(); err != nil {
-		return nil, nil, err
+		for rows.Next() {
+			var id string
+			if err := rows.Scan(&id); err != nil {
+				rows.Close()
+				return nil, nil, err
+			}
+			ids[id] = true
+		}
+		err = rows.Err()
+		closeErr := rows.Close()
+		if err != nil {
+			return nil, nil, err
+		}
+		if closeErr != nil {
+			return nil, nil, closeErr
+		}
+		requested = requested[len(batch):]
 	}
 	for i, g := range groups {
 		groups[i].ContactIDs = slices.DeleteFunc(g.ContactIDs, func(id string) bool { return !ids[id] })

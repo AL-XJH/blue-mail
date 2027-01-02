@@ -572,6 +572,16 @@ func dedupeRecipientAddresses(items []string) []string {
 	return out
 }
 
+// combineRecipientAddresses keeps header groups intact while counting each
+// envelope address once, using the same normalization as the delivery paths.
+func combineRecipientAddresses(groups ...[]string) []string {
+	var items []string
+	for _, group := range groups {
+		items = append(items, group...)
+	}
+	return dedupeRecipientAddresses(items)
+}
+
 // dedupeRecipientAddressesWithDropped is the strict form for callers that must
 // not silently lose recipients: the second return value lists the entries that
 // failed validation.
@@ -640,10 +650,35 @@ func jsonEncode(v any) string {
 }
 
 func jsonDecodeSlice(s string) []string {
-	if s == "" {
+	switch s {
+	case "", "null":
 		return nil
+	case "[]":
+		return []string{}
+	}
+	// Decode short, unescaped single-recipient rows without copying the address.
+	// Limit the scan and the input retained by the returned substring.
+	if n := len(s); n >= 5 && n <= 324 && s[:2] == `["` && s[n-2:] == `"]` {
+		plain := true
+		for i := 2; i < n-2; i++ {
+			if c := s[i]; c < ' ' || c >= 0x7f || c == '"' || c == '\\' {
+				plain = false
+				break
+			}
+		}
+		if plain {
+			return []string{s[2 : n-2]}
+		}
 	}
 	var out []string
+	// Compact recipient lists can reserve their slice without interpreting JSON.
+	// Escapes may skew the hint; the full decoder still determines every value.
+	if len(s) >= 256 && s[:2] == "[\"" {
+		count := strings.Count(s[:min(len(s), 16<<10)], "\",\"") + 1
+		if count >= 16 && count <= 256 {
+			out = make([]string, 0, count)
+		}
+	}
 	if err := json.Unmarshal([]byte(s), &out); err != nil {
 		return nil
 	}

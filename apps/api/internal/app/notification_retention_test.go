@@ -132,14 +132,14 @@ func TestNotificationRetentionWorkerBatches(t *testing.T) {
 			a.notificationRetentionWorker(ctx)
 		}()
 		defer func() { cancel(); <-done }()
-		for pass, want := range []int{250, 50, 0, 0} {
+		for pass, want := range []int{0, 0} {
 			if pass > 0 {
 				calls.Store(0)
 				time.Sleep(notificationRetentionInterval)
 			}
 			synctest.Wait()
-			wantSQL := int64(4)
-			if pass == 3 {
+			wantSQL := int64(12)
+			if pass > 0 {
 				wantSQL = 2
 			}
 			if got := calls.Load(); got != wantSQL {

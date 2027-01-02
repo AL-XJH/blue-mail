@@ -161,6 +161,16 @@ export function normalizeRecipientPaste(text: string, before = "", after = ""): 
   const left = leftSegment.trim()
   const rightSegment = after.slice(0, scanRecipientSegments(after)[0].end)
   const right = rightSegment.trim()
+  if (multiline && pasted.length === 1 && !/[\r\n\t]/.test(text.trim())) {
+    // 单个邮箱外围的表格换行不应拆开选区外的显示名和尖括号。
+    const joined = leftSegment + pasted[0] + rightSegment
+    if (
+      isPlausibleRecipient(pasted[0]) &&
+      isPlausibleRecipient(joined) &&
+      recipientKey(joined) === recipientKey(pasted[0])
+    )
+      return pasted[0]
+  }
   if (!multiline) {
     if (
       !pasted.every(isPlausibleRecipient) ||
@@ -398,7 +408,7 @@ type RankedContact = { contact: Contact; email: string; score: number; position:
 type ContactIndex = {
   groups: ContactGroup[]
   recent: Map<string, RankedContact[]>
-  previous?: { query: string; matches: ContactGroup[] }
+  previous?: { query: string; matches: ContactGroup[]; emailMatched: boolean }
   completed?: { prefix: string; suffix: string; keys: Set<string> }
 }
 const contactIndexes = new WeakMap<Contact[], ContactIndex>()
@@ -478,9 +488,19 @@ export function contactSuggestions(
   // 已填地址和未进入前六名的候选。切换收件框或变更别名时重新排分。
   const groups = narrowed ?? index.groups
   const matches: ContactGroup[] = []
+  const emailCannotMatch =
+    !!narrowed && previous?.emailMatched === false && query.length > previous.query.length
+  let emailMatched = false
   for (const group of groups) {
     const email = group.email
-    const emailScore = email.startsWith(query) ? 0 : email.includes(query) ? 2 : Infinity
+    const emailScore = emailCannotMatch
+      ? Infinity
+      : email.startsWith(query)
+        ? 0
+        : email.includes(query)
+          ? 2
+          : Infinity
+    if (emailScore !== Infinity) emailMatched = true
     let score = nameScore(group.name, query, emailScore)
     let contact = group.contact
     // 同一地址取最佳显示名。同分同名时按该地址第一次命中的位置稳定排序，
@@ -515,7 +535,9 @@ export function contactSuggestions(
   }
   // 只有上一轮查询保留完整匹配组，不保留无筛选效果的全表副本。
   index.previous =
-    matches.length < index.groups.length && query.length <= 320 ? { query, matches } : undefined
+    matches.length < index.groups.length && query.length <= 320
+      ? { query, matches, emailMatched }
+      : undefined
   if (!cacheable) return scored.map((item) => item.contact)
   if (scored.length) {
     // 每个不可变通讯录快照最多保留 16 个命中词，每词至多 12 项。

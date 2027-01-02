@@ -1624,12 +1624,18 @@ func (a *App) handleDeleteDomain(w http.ResponseWriter, r *http.Request) {
 	respondJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
-func mailboxesListQuery(p adminListParams) (string, []any, error) {
+func mailboxesListQuery(p adminListParams, dbDriver string) (string, []any, error) {
 	query := `SELECT mb.id,mb.user_id,u.email,mb.domain_id,mb.local_part,mb.address,mb.display_name,mb.quota_mb,mb.status,mb.created_at
 		FROM mailboxes mb JOIN users u ON u.id=mb.user_id WHERE 1=1`
 	var args []any
 	if p.like != "" {
-		query += " AND (LOWER(mb.address) LIKE ? ESCAPE '!' OR LOWER(mb.display_name) LIKE ? ESCAPE '!' OR LOWER(u.email) LIKE ? ESCAPE '!')"
+		nameExpr := "LOWER(mb.display_name)"
+		if dbDriver == databaseDriverSQLite {
+			// Reuse the registered Unicode fold used by contact search so both
+			// sides match strings.ToLower, including replacement connections.
+			nameExpr = "blue_mail_contact_lower(mb.display_name)"
+		}
+		query += " AND (LOWER(mb.address) LIKE ? ESCAPE '!' OR " + nameExpr + " LIKE ? ESCAPE '!' OR LOWER(u.email) LIKE ? ESCAPE '!')"
 		args = append(args, p.like, p.like, p.like)
 	}
 	if value := p.values.Get("status"); value != "" {
@@ -1657,7 +1663,7 @@ func (a *App) handleListMailboxes(w http.ResponseWriter, r *http.Request) {
 		badRequest(w, err)
 		return
 	}
-	query, args, err := mailboxesListQuery(p)
+	query, args, err := mailboxesListQuery(p, a.config().DBDriver)
 	if err != nil {
 		badRequest(w, err)
 		return

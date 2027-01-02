@@ -21,6 +21,37 @@ export function externalFolderChanges(original: ExternalImapFolder[], items: Ext
   }
 }
 
+// 回读可能只确认了两步保存中的一步，只把用户实际修改的顺序/开关带到新基线。
+export function rebaseExternalFolderDraft(
+  original: ExternalImapFolder[],
+  draft: ExternalImapFolder[],
+  latest: ExternalImapFolder[]
+) {
+  const changes = externalFolderChanges(original, draft)
+  if (!changes.order && !changes.hidden) return null
+  const previous = new Map(original.map((item) => [item.name, item]))
+  const edited = new Map(draft.map((item) => [item.name, item]))
+  const available = new Map(latest.map((item) => [item.name, item]))
+  const ordered = changes.order
+    ? [
+        ...draft.flatMap((item) => {
+          const current = available.get(item.name)
+          return current ? [current] : []
+        }),
+        ...latest.filter((item) => !edited.has(item.name)),
+      ]
+    : latest
+  const next = ordered.map((item) => {
+    const before = previous.get(item.name)
+    const change = edited.get(item.name)
+    return before && change && !!before.hidden !== !!change.hidden
+      ? { ...item, hidden: change.hidden }
+      : item
+  })
+  const remaining = externalFolderChanges(latest, next)
+  return remaining.order || remaining.hidden ? next : null
+}
+
 export function sameFolderNames(actual: unknown, expected: string[]) {
   return (
     Array.isArray(actual) &&

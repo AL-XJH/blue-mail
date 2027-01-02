@@ -19,7 +19,7 @@ import { templateText } from "@/lib/compose-template-text"
 import { matchesDraft } from "@/lib/draft-identity"
 import { checkedMailPage, matchesMailDetail, usableComposeBody } from "@/lib/mail-message-cache"
 import { hasPermission } from "@/lib/permissions"
-import { cn } from "@/lib/utils"
+import { cn, isComposing } from "@/lib/utils"
 import { ActionLabel } from "@/components/action-label"
 import { ComposerDialogHeading } from "@/components/mail-composer-parts"
 import { Skeleton } from "@/components/ui/skeleton"
@@ -91,6 +91,7 @@ function Templates({
   const [preview, setPreview] = React.useState<Preview>()
   const [failed, setFailed] = React.useState(false)
   const editor = React.useRef<HTMLTextAreaElement>(null)
+  const composing = React.useRef(false)
   const draftEntry = React.useRef<HTMLButtonElement>(null)
   const menuButtons = React.useRef(new Map<string, HTMLButtonElement>())
   const lastSuggestion = React.useRef<string | null>(null)
@@ -122,13 +123,23 @@ function Templates({
       <DialogContent
         className="w-[min(94vw,34rem)] min-w-0 max-w-none rounded-2xl bg-card p-4 text-card-foreground sm:p-5 motion-reduce:animate-none"
         aria-describedby={undefined}
+        onCompositionStartCapture={() => {
+          composing.current = true
+        }}
+        onCompositionEndCapture={() => {
+          composing.current = false
+        }}
         onEscapeKeyDown={(event) => {
           // Radix 在捕获阶段先处理 Escape，给输入法和搜索框留出取消机会。
+          if (composing.current || isComposing(event)) {
+            event.preventDefault()
+            return
+          }
           const input = event.target
           if (
             input instanceof HTMLInputElement &&
             input.type === "search" &&
-            (event.isComposing || event.keyCode === 229 || input.value || input.dataset.filtered)
+            (input.value || input.dataset.filtered)
           )
             event.preventDefault()
         }}
@@ -297,6 +308,11 @@ const DraftTemplates = React.memo(function DraftTemplates({
   }, [reviewing])
   const [page, setPage] = React.useState<DraftPage>({ q: "", cursors: [""] })
   const { rows } = page
+  const listViewport = React.useRef<HTMLDivElement>(null)
+  const cursor = page.cursors.at(-1) ?? ""
+  React.useLayoutEffect(() => {
+    listViewport.current?.scrollTo(0, 0)
+  }, [page.q, cursor])
   // 只缓存同一次搜索最近四页的已验证摘要。正文每次重新核验，显式搜索始终刷新。
   const recent = React.useRef(new Map<string, { rows: DraftRows; expires: number }>())
   const [error, setError] = React.useState("")
@@ -349,7 +365,7 @@ const DraftTemplates = React.memo(function DraftTemplates({
   function navigate(cursors: string[], query?: string) {
     if (generation !== authSessionGeneration()) return
     const q = query ?? page.q
-    if (search.current) search.current.value = q
+    if (query !== undefined && search.current) search.current.value = q
     if (query !== undefined && q === page.q && page.cursors.length === 1 && !rows && !error) return
     list.current?.abort()
     detail.current?.abort()
@@ -475,16 +491,21 @@ const DraftTemplates = React.memo(function DraftTemplates({
           {uiText("本页没有其他草稿。")}
         </p>
       )}
-      <div className="grid max-h-[45dvh] min-w-0 gap-1.5 overflow-y-auto p-1 empty:hidden">
+      <div
+        ref={listViewport}
+        className="grid max-h-[45dvh] min-w-0 gap-1.5 overflow-y-auto p-1 empty:hidden"
+      >
         {available?.map(({ id, subject, snippet }) => (
           <Button
             type="button"
             key={id}
             variant="outline"
-            className="grid h-auto min-w-0 grid-cols-[1fr_auto] justify-stretch gap-x-2 gap-y-1 px-3 py-2 text-left"
+            className="grid h-auto min-w-0 grid-cols-[1fr_auto] justify-stretch gap-x-2 gap-y-1 px-3 py-2 text-left aria-disabled:pointer-events-none aria-disabled:opacity-50"
             aria-label={uiText("预览草稿 {0}", [subject])}
-            disabled={loadingId === id}
+            aria-disabled={loadingId === id}
+            aria-busy={loadingId === id}
             onClick={(event) => {
+              if (loadingId === id) return
               sourceButton.current = event.currentTarget
               void preview(id)
             }}

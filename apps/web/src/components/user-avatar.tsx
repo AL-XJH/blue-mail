@@ -30,6 +30,18 @@ function AvatarContent({
   imageClassName,
 }: UserAvatarProps) {
   const [failed, setFailed] = React.useState(false)
+  const lastRetry = React.useRef<number | null>(null)
+  React.useEffect(() => {
+    if (!src || !failed) return
+    const retry = () => {
+      const now = performance.now()
+      if (lastRetry.current !== null && now - lastRetry.current < 30_000) return
+      lastRetry.current = now
+      setFailed(false)
+    }
+    window.addEventListener("online", retry)
+    return () => window.removeEventListener("online", retry)
+  }, [src, failed])
   const showFallback = !src || failed
   // 有图片时不解析名称。回退时按码点读取首字，避免拆开代理对。
   const first = showFallback ? name.trimStart().codePointAt(0) : undefined

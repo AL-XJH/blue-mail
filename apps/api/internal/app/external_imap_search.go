@@ -29,11 +29,8 @@ func externalIMAPTextSearch(query string) *imap.SearchCriteria {
 		}
 	}
 	if !structured {
-		// 整段加引号允许按字面搜索类似 from: 的内容。
-		if len(query) > 2 && strings.Count(query, `"`) == 2 && query[0] == '"' && query[len(query)-1] == '"' {
-			query = query[1 : len(query)-1]
-		}
-		criteria.Text = []string{query}
+		// 保留整段 TEXT 短语，并使用与字段查询相同的转义还原规则。
+		criteria.Text = []string{unquoteMessageSearchField(query)}
 	}
 	return &criteria
 }

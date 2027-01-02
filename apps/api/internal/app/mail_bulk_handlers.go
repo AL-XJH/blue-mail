@@ -567,7 +567,7 @@ func (a *App) lookupMoveTarget(ctx context.Context, mailboxID, accountID, name s
 	if target.err == nil {
 		if accountID != "" && !sameAccount {
 			target.err = errExternalMirrorFolderRequired
-		} else if accountID == "" && (mirror || maildirFolderIsExternalMirror(target.name)) {
+		} else if accountID == "" && mirror {
 			target.err = errLocalMessageMirrorTarget
 		}
 	}

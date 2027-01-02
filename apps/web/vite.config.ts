@@ -137,14 +137,24 @@ export default defineConfig({
               includeDependenciesRecursively: false,
             },
             {
-              // 正文内嵌图和 mailto 只需这些校验，后台阅读器无需下载收件箱的查找与回复逻辑。
+              // 列表只需地址处理，内嵌图与附件工具留到正文加载。
+              name: "mail-address",
+              test: /[\\/]src[\\/]lib[\\/]compose-address\.ts$/,
+              includeDependenciesRecursively: false,
+            },
+            {
               name: "mail-message-links",
-              test: /[\\/]src[\\/]lib[\\/](?:mail-inline-images|compose-address)\.ts$/,
+              test: /[\\/]src[\\/]lib[\\/]mail-inline-images\.ts$/,
               includeDependenciesRecursively: false,
             },
             {
               name: "mail-reader-tools",
-              test: /[\\/]src[\\/]lib[\\/]mail-(?:format|search)\.ts$/,
+              test: /[\\/]src[\\/]lib[\\/]mail-format\.ts$/,
+              includeDependenciesRecursively: false,
+            },
+            {
+              name: "mail-search",
+              test: /[\\/]src[\\/]lib[\\/]mail-search\.ts$/,
               includeDependenciesRecursively: false,
             },
             {

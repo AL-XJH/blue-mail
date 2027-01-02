@@ -142,7 +142,7 @@ export function AdminPage() {
   if (!user) return null
   return (
     <AdminLayout user={user} section={section} sections={visibleSections}>
-      <ScrollArea className="min-h-0 flex-1">
+      <ScrollArea key={section} className="min-h-0 flex-1">
         <main className="mx-auto w-full max-w-6xl p-4 pt-6 sm:p-6 md:pt-8">
           {failed.length > 0 && (
             <div

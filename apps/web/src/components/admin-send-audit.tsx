@@ -1,15 +1,17 @@
 import { adminApi } from "@/lib/admin-api"
 import { StartupReady } from "@/components/route-startup"
 import * as React from "react"
-import { useInfiniteQuery } from "@tanstack/react-query"
-import { Link } from "react-router-dom"
+import { useInfiniteQuery, useQueryClient, type QueryClient } from "@tanstack/react-query"
+import { Link, useLocation } from "react-router-dom"
 import { Copy, Eye, ListOrdered, Search } from "lucide-react"
 import type { ListResponse, SendQueueAuditEvent } from "@/lib/api-types"
 import { copyToClipboard } from "@/lib/clipboard"
 import { uiText, useLanguage as useUiLanguage } from "@/lib/language"
-import { errorMessage } from "@/lib/ui-errors"
+import { deliveryErrorMessage } from "@/lib/ui-errors"
 import { cn, formatDate, formatDateTime } from "@/lib/utils"
+import { authSessionGeneration } from "@/lib/auth-session"
 import { useIsMobile } from "@/hooks/use-mobile"
+import { useLocalDateContext } from "@/hooks/use-local-date-context"
 import { toast } from "@/hooks/use-toast"
 import { ActionLabel } from "@/components/action-label"
 import { adminActionIconClassName } from "@/components/admin-fields"
@@ -41,8 +43,33 @@ import {
   RefreshActivity,
 } from "@/components/admin-activity-controls"
 
+type AuditDraft = { messageId: string; from: string; to: string }
+type AuditFilterSnapshot = {
+  input: AuditDraft
+  filters: AuditDraft
+  mailboxId: string
+  category: string
+}
+const auditFilterHistory = new WeakMap<
+  QueryClient,
+  { generation: number; entries: Map<string, AuditFilterSnapshot> }
+>()
+
+function filterHistory(client: QueryClient) {
+  const generation = authSessionGeneration()
+  const current = auditFilterHistory.get(client)
+  if (current?.generation === generation) return current.entries
+  const entries = new Map<string, AuditFilterSnapshot>()
+  auditFilterHistory.set(client, { generation, entries })
+  return entries
+}
+
 export function AdminSendAuditSection({ canViewQueue = false }: { canViewQueue?: boolean }) {
   useUiLanguage()
+  const dateContext = useLocalDateContext()
+  const client = useQueryClient()
+  const location = useLocation()
+  const [restored] = React.useState(() => filterHistory(client).get(location.key))
 
   const [detail, setDetail] = React.useState<SendQueueAuditEvent | null>(null)
   const detailTrigger = React.useRef<HTMLButtonElement>(null)
@@ -50,12 +77,17 @@ export function AdminSendAuditSection({ canViewQueue = false }: { canViewQueue?:
     detailTrigger.current = trigger
     setDetail(item)
   }, [])
-  const [messageId, setMessageId] = React.useState("")
-  const [from, setFrom] = React.useState("")
-  const [to, setTo] = React.useState("")
+  const [messageId, setMessageId] = React.useState(restored?.input.messageId ?? "")
+  const [from, setFrom] = React.useState(restored?.input.from ?? "")
+  const [to, setTo] = React.useState(restored?.input.to ?? "")
   // ID 与日期共用一个防抖窗口，避免先请求缺少起止日期的审计记录。
   const trimmedId = messageId.trim()
-  const draft = React.useMemo(() => ({ messageId: trimmedId, from, to }), [trimmedId, from, to])
+  const draft = React.useMemo(() => {
+    const previous = restored?.filters
+    if (previous?.messageId === trimmedId && previous.from === from && previous.to === to)
+      return previous
+    return { messageId: trimmedId, from, to }
+  }, [trimmedId, from, to, restored])
   const {
     filters,
     pending,
@@ -63,7 +95,18 @@ export function AdminSendAuditSection({ canViewQueue = false }: { canViewQueue?:
     selectMailbox,
     category: event,
     selectCategory,
-  } = useAdminActivityFilters(draft)
+  } = useAdminActivityFilters(draft, restored)
+  React.useEffect(() => {
+    const entries = filterHistory(client)
+    entries.set(location.key, {
+      input: { messageId, from, to },
+      filters,
+      mailboxId,
+      category: event,
+    })
+    // 只保留最近的历史项，离开路由后不会无限累积筛选快照。
+    if (entries.size > 32) entries.delete(entries.keys().next().value!)
+  }, [client, location.key, messageId, from, to, filters, mailboxId, event])
   const invalidRange = Date.parse(filters.from) > Date.parse(filters.to)
   const audit = useInfiniteQuery({
     queryKey: [
@@ -87,7 +130,10 @@ export function AdminSendAuditSection({ canViewQueue = false }: { canViewQueue?:
         signal
       ),
     initialPageParam: "",
-    getNextPageParam: (lastPage) => lastPage.nextCursor || undefined,
+    getNextPageParam: (lastPage, _pages, _pageParam, pageParams) => {
+      const next = lastPage.nextCursor
+      return next && !pageParams.includes(next) ? next : undefined
+    },
   })
   const pages = audit.data?.pages
   return (
@@ -159,7 +205,7 @@ export function AdminSendAuditSection({ canViewQueue = false }: { canViewQueue?:
           </p>
         ) : (
           <>
-            <AdminSendAuditList pages={pages} onView={showDetail} />
+            <AdminSendAuditList pages={pages} dateContext={dateContext} onView={showDetail} />
             <ActivityFooter
               pending={pending}
               query={audit}
@@ -215,7 +261,7 @@ function SendAuditDetail({
       {item.error && (
         <>
           <dt>{uiText("错误")}</dt>
-          <dd className="text-destructive">{uiText(errorMessage(item.error))}</dd>
+          <dd className="text-destructive">{uiText(deliveryErrorMessage(item.error))}</dd>
         </>
       )}
       <dt>{uiText("来源")}</dt>
@@ -295,14 +341,22 @@ function SendAuditDetail({
 
 const AdminSendAuditList = React.memo(function AdminSendAuditList({
   pages,
+  dateContext,
   onView,
 }: {
   pages?: ListResponse<SendQueueAuditEvent>[]
+  dateContext: string
   onView: (item: SendQueueAuditEvent, trigger: HTMLButtonElement) => void
 }) {
   const isMobile = useIsMobile()
   const rows = pages?.map((page, index) => (
-    <AdminSendAuditPage key={index} items={page.items} isMobile={isMobile} onView={onView} />
+    <AdminSendAuditPage
+      key={index}
+      items={page.items}
+      dateContext={dateContext}
+      isMobile={isMobile}
+      onView={onView}
+    />
   ))
   return isMobile ? (
     <div className="space-y-3">{rows}</div>
@@ -324,12 +378,14 @@ const AdminSendAuditList = React.memo(function AdminSendAuditList({
   )
 })
 
+// 日期上下文参与 memo 比较，让旧游标页也按当前时区重新格式化。
 const AdminSendAuditPage = React.memo(function AdminSendAuditPage({
   items,
   isMobile,
   onView,
 }: {
   items: SendQueueAuditEvent[]
+  dateContext: string
   isMobile: boolean
   onView: (item: SendQueueAuditEvent, trigger: HTMLButtonElement) => void
 }) {
@@ -371,7 +427,7 @@ const AdminSendAuditPage = React.memo(function AdminSendAuditPage({
           </div>
           {item.error && (
             <div className="line-clamp-2 text-destructive">
-              {uiText("错误：{0}", [uiText(errorMessage(item.error))])}
+              {uiText("错误：{0}", [uiText(deliveryErrorMessage(item.error))])}
             </div>
           )}
         </div>
@@ -407,9 +463,9 @@ const AdminSendAuditPage = React.memo(function AdminSendAuditPage({
         </TableCell>
         <TableCell
           className="truncate text-destructive"
-          title={item.error ? uiText(errorMessage(item.error)) : ""}
+          title={item.error ? uiText(deliveryErrorMessage(item.error)) : ""}
         >
-          {item.error ? uiText(errorMessage(item.error)) : "-"}
+          {item.error ? uiText(deliveryErrorMessage(item.error)) : "-"}
         </TableCell>
         <TableCell className="tabular-nums text-muted-foreground">
           {formatDate(item.createdAt)}

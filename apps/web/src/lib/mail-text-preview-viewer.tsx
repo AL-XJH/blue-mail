@@ -27,14 +27,18 @@ import {
 export function TextAttachmentPreview({
   bytes,
   contentType,
+  fallbackContentType = "",
   searchRef,
 }: {
   bytes: ArrayBuffer
   contentType: string
+  fallbackContentType?: string
   searchRef: React.RefObject<HTMLInputElement | null>
 }) {
   // 同一下载快照上切换解码方式，搜索和复制只使用当前预览文本。
-  const [encoding, setEncoding] = React.useState(() => textPreviewEncoding(bytes, contentType))
+  const [encoding, setEncoding] = React.useState(() =>
+    textPreviewEncoding(bytes, contentType, fallbackContentType)
+  )
   const text = React.useMemo(() => decodeTextAttachment(bytes, encoding), [bytes, encoding])
   const [wrap, setWrap] = React.useState(true)
   const [caseSensitive, setCaseSensitive] = React.useState(false)
@@ -64,9 +68,11 @@ export function TextAttachmentPreview({
       </SelectContent>
     </Select>
   )
+  // 无大小写且不含孤立代理码元的查询，在两种设置下均按相同字面量匹配。
+  const matchingCaseSensitive = caseSensitive && /[\p{Cased}\p{Cs}]/u.test(query)
   const matches = React.useMemo(
-    () => textPreviewMatches(text ?? "", query, caseSensitive),
-    [text, query, caseSensitive]
+    () => textPreviewMatches(text ?? "", query, matchingCaseSensitive),
+    [text, query, matchingCaseSensitive]
   )
   const offset = matches[index]
   function scrollToMatch() {

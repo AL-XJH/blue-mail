@@ -87,7 +87,7 @@ export function taskPageIndex(page: number, pageSize: number, total: number | un
 }
 
 type MessagePage = {
-  items?: { id: string; receivedAt: string }[]
+  items?: ({ id: string; receivedAt: string } & ProbeFlags)[]
   totalCount?: number
   nextCursor?: string
 }
@@ -203,17 +203,28 @@ export function confirmMailProbeFlag(
   }
 }
 
-function applyProbeFlags(pages: MessagePage[], flags: Map<string, ProbeFlags>) {
-  if (!flags.size) return pages
+type PendingProbeFlag = (id: string, field: keyof ProbeFlags) => boolean | undefined
+
+function applyProbeFlags(
+  pages: MessagePage[],
+  flags: Map<string, ProbeFlags>,
+  pendingFlags?: () => PendingProbeFlag | undefined
+) {
+  const pendingFlag = pendingFlags?.()
+  if (!flags.size && !pendingFlag) return pages
   return pages.map((page) => {
-    if (!page.items?.some((row) => flags.has(row.id))) return page
-    return {
-      ...page,
-      items: page.items.map((row) => {
-        const patch = flags.get(row.id)
-        return patch ? { ...row, ...patch } : row
-      }),
-    }
+    const original = page.items
+    if (!original) return page
+    let items: MessagePage["items"]
+    original.forEach((row, index) => {
+      const confirmed = flags.get(row.id)
+      const isRead = pendingFlag?.(row.id, "isRead") ?? confirmed?.isRead ?? row.isRead
+      const isStarred = pendingFlag?.(row.id, "isStarred") ?? confirmed?.isStarred ?? row.isStarred
+      if (isRead === row.isRead && isStarred === row.isStarred) return
+      items ??= original.slice()
+      items[index] = { ...row, isRead, isStarred }
+    })
+    return items ? { ...page, items } : page
   })
 }
 
@@ -227,6 +238,7 @@ export async function probeMailPages(
     pageIndex,
     parallel = false,
     onStart,
+    pendingFlags,
   }: {
     queryKey: QueryKey
     loadPage: (cursor: string, signal: AbortSignal) => Promise<MessagePage>
@@ -234,6 +246,7 @@ export async function probeMailPages(
     pageIndex: number
     parallel?: boolean
     onStart: () => void
+    pendingFlags?: () => PendingProbeFlag | undefined
   }
 ) {
   const before = client.getQueryState<InfiniteData<MessagePage>>(queryKey)
@@ -314,14 +327,20 @@ export async function probeMailPages(
         pages.push(page)
         pageParams.push(param)
       }
-      client.setQueryData(queryKey, { pages: applyProbeFlags(pages, probe.flags), pageParams })
+      client.setQueryData(queryKey, {
+        pages: applyProbeFlags(pages, probe.flags, pendingFlags),
+        pageParams,
+      })
       return
     }
     if (first === current.pages[0] && visible === previous) return
     const pages = current.pages.slice()
     pages[0] = first
     if (visible !== previous) pages[pageIndex] = visible
-    client.setQueryData(queryKey, { ...current, pages: applyProbeFlags(pages, probe.flags) })
+    client.setQueryData(queryKey, {
+      ...current,
+      pages: applyProbeFlags(pages, probe.flags, pendingFlags),
+    })
   } catch (error) {
     // Failed probes from a superseded cache snapshot must not trigger a retry
     // against newer data or interrupt an in-progress page load.

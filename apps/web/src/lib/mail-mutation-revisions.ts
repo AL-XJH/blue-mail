@@ -87,11 +87,27 @@ export class MailMutationRevisions {
     return state.optimistic
   }
 
+  pendingFlag(key: string) {
+    return this.active ? this.flags.get(key)?.optimistic : undefined
+  }
+
+  get hasPendingFlags() {
+    return this.active && this.flags.size > 0
+  }
+
   // 每一串连续点击只取一次初值。后续缓存可能只是乐观值，只有串行写入成功
   // 才能推进回滚基准。旧请求即使成功也不能直接改写较新的界面状态。
-  beginFlag(key: string, initial: boolean | undefined, target?: boolean) {
+  beginFlag(
+    key: string,
+    initial: boolean | undefined | (() => boolean | undefined),
+    target?: boolean
+  ) {
+    let state = this.flags.get(key)
+    if (!state) {
+      const value = typeof initial === "function" ? initial() : initial
+      state = { initial: value, confirmed: undefined, optimistic: value }
+    }
     const revision = this.begin(key)
-    const state = this.flags.get(key) ?? { initial, confirmed: undefined, optimistic: initial }
     // 自动已读直接提交目标值，也必须成为下一次手动切换的起点。
     if (target !== undefined) state.optimistic = target
     this.flags.set(key, state)
@@ -141,6 +157,7 @@ export class MailMutationRevisions {
 export class MailAutoRead {
   private reader = ""
   private suppressed = false
+  private readonly paused = new Map<string, number>()
 
   select(key: string) {
     if (key === this.reader) return
@@ -152,8 +169,25 @@ export class MailAutoRead {
     if (key === this.reader) this.suppressed = true
   }
 
+  // 暂停跟随邮件身份，覆盖批量请求期间新打开的阅读器；失败不消耗阅读机会。
+  pause(keys: readonly string[]) {
+    const pending = new Set(keys)
+    for (const key of pending) this.paused.set(key, (this.paused.get(key) || 0) + 1)
+    let settled = false
+    return (completed?: ReadonlySet<string>) => {
+      if (settled) return
+      settled = true
+      for (const key of pending) {
+        const count = this.paused.get(key) || 0
+        if (count > 1) this.paused.set(key, count - 1)
+        else this.paused.delete(key)
+        if (completed?.has(key)) this.suppress(key)
+      }
+    }
+  }
+
   claim(key: string) {
-    if (!key || key !== this.reader || this.suppressed) return false
+    if (!key || key !== this.reader || this.suppressed || this.paused.has(key)) return false
     this.suppressed = true
     return true
   }

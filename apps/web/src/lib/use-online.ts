@@ -2,14 +2,18 @@ import { onlineManager } from "@tanstack/react-query"
 import { useSyncExternalStore } from "react"
 
 function subscribe(notify: () => void) {
+  function onPageShow() {
+    onlineManager.setOnline(readOnline())
+    notify()
+  }
   window.addEventListener("online", notify)
   window.addEventListener("offline", notify)
   // 从历史缓存恢复可能错过网络切换事件。
-  window.addEventListener("pageshow", notify)
+  window.addEventListener("pageshow", onPageShow)
   return () => {
     window.removeEventListener("online", notify)
     window.removeEventListener("offline", notify)
-    window.removeEventListener("pageshow", notify)
+    window.removeEventListener("pageshow", onPageShow)
   }
 }
 

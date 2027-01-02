@@ -222,6 +222,14 @@ func contactVCardProperty(line string) (string, string, int, error) {
 // N stores family, given, additional, prefix, and suffix components. Each
 // component can contain a list. Split before decoding escaped punctuation.
 func contactVCardStructuredName(raw string) string {
+	name := strings.Join(contactVCardNameParts(raw), " ")
+	if validateDisplayText(name, 120, false) != nil {
+		return ""
+	}
+	return name
+}
+
+func contactVCardNameParts(raw string) []string {
 	var components [5][]string
 	component, start := 0, 0
 	for i := 0; i <= len(raw); i++ {
@@ -229,7 +237,7 @@ func contactVCardStructuredName(raw string) string {
 			switch raw[i] {
 			case '\\':
 				if i+1 == len(raw) {
-					return ""
+					return nil
 				}
 				i++
 				continue
@@ -240,7 +248,7 @@ func contactVCardStructuredName(raw string) string {
 		}
 		part, err := unescapeContactVCard(raw[start:i])
 		if err != nil {
-			return ""
+			return nil
 		}
 		if part = strings.TrimSpace(part); part != "" {
 			components[component] = append(components[component], part)
@@ -248,7 +256,7 @@ func contactVCardStructuredName(raw string) string {
 		if i < len(raw) && raw[i] == ';' {
 			component++
 			if component == len(components) {
-				return ""
+				return nil
 			}
 		}
 		start = i + 1
@@ -257,11 +265,7 @@ func contactVCardStructuredName(raw string) string {
 	for _, i := range [...]int{3, 1, 2, 0, 4} {
 		parts = append(parts, components[i]...)
 	}
-	name := strings.Join(parts, " ")
-	if validateDisplayText(name, 120, false) != nil {
-		return ""
-	}
-	return name
+	return parts
 }
 
 func unescapeContactVCard(raw string) (string, error) {

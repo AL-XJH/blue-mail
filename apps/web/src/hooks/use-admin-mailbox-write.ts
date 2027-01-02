@@ -89,6 +89,10 @@ function refreshMailbox(qc: QueryClient, change: MailboxChange) {
     void qc.resetQueries({ queryKey: ["mailbox-shares"] })
     void qc.resetQueries({ queryKey: ["mailboxes"] })
     invalidateExternalImapAccounts(qc)
+  } else if (change.kind === "update" && change.patch.quotaMb !== undefined) {
+    // 容量上限来自统计响应，目录回执不会替换已缓存的统计。
+    void refreshAfterWrite(qc, ["mail-stats", change.mailbox.id])
+    void refreshAfterWrite(qc, ["mail-stats-full", change.mailbox.id])
   }
   void refreshAfterWrite(qc, ["domain-collection-targets"])
   invalidateAdmin(qc)

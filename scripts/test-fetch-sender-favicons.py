@@ -40,6 +40,7 @@ class FaviconOutputTest(unittest.TestCase):
         self.stderr = io.StringIO()
         self.on_fetch = None
         self.fetched_icon = ("svg", SVG)
+        self.fetched_icons = {}
 
     def asset_contents(self):
         return {path.name: path.read_bytes() for path in self.assets.iterdir()}
@@ -48,7 +49,7 @@ class FaviconOutputTest(unittest.TestCase):
         def fetch(domain, min_px, vector):
             if self.on_fetch:
                 self.on_fetch()
-            return domain, self.fetched_icon
+            return domain, self.fetched_icons.get(domain, self.fetched_icon)
 
         args = [
             str(SCRIPT), "--domains", str(self.domains),
@@ -71,6 +72,41 @@ class FaviconOutputTest(unittest.TestCase):
         self.assertIsInstance(error, SystemExit)
         self.assertEqual(error.code, 2)
         self.assertIn("cannot prepare output manifest", self.stderr.getvalue())
+
+    def test_new_domain_does_not_take_existing_slug_before_owner_is_written(self):
+        self.domains.write_text(json.dumps(["a-b.test", "a.b.test"]))
+        self.existing.write_text(json.dumps({"domains": {"a.b.test": "fav-a-b-test"}}))
+        self.fetched_icons = {"a-b.test": ("png", b"new domain bytes"), "a.b.test": ("svg", SVG)}
+        self.assertIsNone(self.invoke())
+        self.assertEqual(json.loads(self.output.read_text()),
+                         {"a-b.test": "fav-a-b-test-2", "a.b.test": "fav-a-b-test"})
+        self.assertEqual((self.assets / "fav-a-b-test-2.png").read_bytes(), b"new domain bytes")
+        self.assertEqual((self.assets / "fav-a-b-test.svg").read_bytes(), SVG)
+
+    def test_existing_slug_is_reserved_even_when_its_owner_is_not_fetched(self):
+        self.domains.write_text(json.dumps(["a-b.test"]))
+        self.existing.write_text(json.dumps({"domains": {"a.b.test": "fav-a-b-test"}}))
+        self.assertIsNone(self.invoke())
+        self.assertEqual(json.loads(self.output.read_text()), {"a-b.test": "fav-a-b-test-2"})
+
+    def test_new_slug_does_not_replace_existing_ico(self):
+        self.domains.write_text(json.dumps(["fresh.test"]))
+        old = self.assets / "fav-fresh-test.ico"
+        old.write_bytes(b"existing ICO bytes")
+        self.assertIsNone(self.invoke())
+        self.assertEqual(json.loads(self.output.read_text()), {"fresh.test": "fav-fresh-test-2"})
+        self.assertEqual(old.read_bytes(), b"existing ICO bytes")
+        self.assertEqual((self.assets / "fav-fresh-test-2.svg").read_bytes(), SVG)
+
+    def test_new_domains_with_same_base_name_get_distinct_slugs(self):
+        self.domains.write_text(json.dumps(["a-b.test", "a.b.test"]))
+        self.existing.write_text('{"domains":{}}')
+        self.fetched_icons = {"a-b.test": ("png", b"new domain bytes"), "a.b.test": ("svg", SVG)}
+        self.assertIsNone(self.invoke())
+        self.assertEqual(json.loads(self.output.read_text()),
+                         {"a-b.test": "fav-a-b-test", "a.b.test": "fav-a-b-test-2"})
+        self.assertEqual((self.assets / "fav-a-b-test.png").read_bytes(), b"new domain bytes")
+        self.assertEqual((self.assets / "fav-a-b-test-2.svg").read_bytes(), SVG)
 
     def test_missing_manifest_directories_are_created_before_fetch(self):
         self.output = self.root / "new" / "nested" / "map.json"

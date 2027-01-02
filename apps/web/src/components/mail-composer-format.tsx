@@ -1,6 +1,6 @@
 import type { Editor } from "@tiptap/core"
 import { useEditorState } from "@tiptap/react"
-import { useMemo } from "react"
+import { useMemo, useRef } from "react"
 import {
   AlignCenter,
   AlignLeft,
@@ -48,6 +48,25 @@ import { cn } from "@/lib/utils"
 
 const defaultTextColor = "#111827"
 const noHighlight = "transparent"
+
+function useFormatMenuFocus(editor: Editor) {
+  const selected = useRef(false)
+  return {
+    onOpenChange(open: boolean) {
+      if (open) selected.current = false
+    },
+    onFormatApplied(applied: boolean) {
+      selected.current = applied
+    },
+    onCloseAutoFocus(event: Event) {
+      if (!selected.current) return
+      selected.current = false
+      if (editor.isDestroyed || !editor.isEditable) return
+      event.preventDefault()
+      editor.commands.focus()
+    },
+  }
+}
 
 function useColorPreset(
   value: string,
@@ -99,14 +118,18 @@ export default function FormatToolbar({ editor }: { editor: Editor }) {
   const { activeFont, activeFontSize, activeColor, activeHighlight } = format
   const textPreset = useColorPreset(activeColor || defaultTextColor, composerTextColors)
   const highlightPreset = useColorPreset(activeHighlight || noHighlight, composerHighlightColors)
+  const fontMenu = useFormatMenuFocus(editor)
+  const fontSizeMenu = useFormatMenuFocus(editor)
+  const colorMenu = useFormatMenuFocus(editor)
+  const highlightMenu = useFormatMenuFocus(editor)
 
   function applyFont(font: string) {
-    editor.chain().focus().setFontFamily(font).run()
+    return editor.chain().focus().setFontFamily(font).run()
   }
 
   function applyFontSize(size: string) {
     const value = composerFontSizeValueByKey[size]
-    if (value) editor.chain().focus().setFontSize(value).run()
+    return value ? editor.chain().focus().setFontSize(value).run() : false
   }
 
   return (
@@ -118,7 +141,7 @@ export default function FormatToolbar({ editor }: { editor: Editor }) {
         >
           <Eraser className="h-4 w-4" />
         </ToolbarButton>
-        <DropdownMenu>
+        <DropdownMenu onOpenChange={fontMenu.onOpenChange}>
           <DropdownMenuTrigger asChild>
             <Button
               type="button"
@@ -135,12 +158,12 @@ export default function FormatToolbar({ editor }: { editor: Editor }) {
               <ChevronDown aria-hidden="true" className="group-data-[state=open]/tool:rotate-180" />
             </Button>
           </DropdownMenuTrigger>
-          <DropdownMenuContent align="start">
+          <DropdownMenuContent align="start" onCloseAutoFocus={fontMenu.onCloseAutoFocus}>
             {composerFontOptions.map((font) => (
               <DropdownMenuItem
                 key={font}
                 className={composerMenuItemClass}
-                onSelect={() => applyFont(font)}
+                onSelect={() => fontMenu.onFormatApplied(applyFont(font))}
               >
                 <Check
                   className={cn("h-4 w-4", activeFont === font ? "opacity-100" : "opacity-0")}
@@ -150,7 +173,7 @@ export default function FormatToolbar({ editor }: { editor: Editor }) {
             ))}
           </DropdownMenuContent>
         </DropdownMenu>
-        <DropdownMenu>
+        <DropdownMenu onOpenChange={fontSizeMenu.onOpenChange}>
           <DropdownMenuTrigger asChild>
             <Button
               type="button"
@@ -167,12 +190,12 @@ export default function FormatToolbar({ editor }: { editor: Editor }) {
               <ChevronDown aria-hidden="true" className="group-data-[state=open]/tool:rotate-180" />
             </Button>
           </DropdownMenuTrigger>
-          <DropdownMenuContent align="start">
+          <DropdownMenuContent align="start" onCloseAutoFocus={fontSizeMenu.onCloseAutoFocus}>
             {composerFontSizeOptions.map(([size, label]) => (
               <DropdownMenuItem
                 key={size}
                 className={composerMenuItemClass}
-                onSelect={() => applyFontSize(size)}
+                onSelect={() => fontSizeMenu.onFormatApplied(applyFontSize(size))}
               >
                 <Check
                   className={cn("h-4 w-4", activeFontSize === size ? "opacity-100" : "opacity-0")}
@@ -212,7 +235,7 @@ export default function FormatToolbar({ editor }: { editor: Editor }) {
         >
           <Strikethrough className="h-4 w-4" />
         </ToolbarButton>
-        <DropdownMenu>
+        <DropdownMenu onOpenChange={colorMenu.onOpenChange}>
           <DropdownMenuTrigger asChild>
             <Button
               type="button"
@@ -233,15 +256,21 @@ export default function FormatToolbar({ editor }: { editor: Editor }) {
               )}
             </Button>
           </DropdownMenuTrigger>
-          <DropdownMenuContent align="start" className="w-36">
+          <DropdownMenuContent
+            align="start"
+            className="w-36"
+            onCloseAutoFocus={colorMenu.onCloseAutoFocus}
+          >
             {composerTextColors.map(([color, label]) => (
               <DropdownMenuItem
                 key={color}
                 className={composerMenuItemClass}
                 onSelect={() =>
-                  color === defaultTextColor
-                    ? editor.chain().focus().unsetColor().run()
-                    : editor.chain().focus().setColor(color).run()
+                  colorMenu.onFormatApplied(
+                    color === defaultTextColor
+                      ? editor.chain().focus().unsetColor().run()
+                      : editor.chain().focus().setColor(color).run()
+                  )
                 }
               >
                 <Check
@@ -256,7 +285,7 @@ export default function FormatToolbar({ editor }: { editor: Editor }) {
             ))}
           </DropdownMenuContent>
         </DropdownMenu>
-        <DropdownMenu>
+        <DropdownMenu onOpenChange={highlightMenu.onOpenChange}>
           <DropdownMenuTrigger asChild>
             <Button
               type="button"
@@ -281,15 +310,17 @@ export default function FormatToolbar({ editor }: { editor: Editor }) {
               )}
             </Button>
           </DropdownMenuTrigger>
-          <DropdownMenuContent align="start">
+          <DropdownMenuContent align="start" onCloseAutoFocus={highlightMenu.onCloseAutoFocus}>
             {composerHighlightColors.map(([color, label]) => (
               <DropdownMenuItem
                 key={color}
                 className={composerMenuItemClass}
                 onSelect={() =>
-                  color === noHighlight
-                    ? editor.chain().focus().unsetBackgroundColor().run()
-                    : editor.chain().focus().setBackgroundColor(color).run()
+                  highlightMenu.onFormatApplied(
+                    color === noHighlight
+                      ? editor.chain().focus().unsetBackgroundColor().run()
+                      : editor.chain().focus().setBackgroundColor(color).run()
+                  )
                 }
               >
                 <Check

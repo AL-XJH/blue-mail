@@ -68,7 +68,10 @@ export function scheduledSubmissionError(sendAt: string, retrying: boolean) {
 
 // 预览和提交都以选中的时间点为准。跨夏令时后，发送时的偏移量可能与现在不同。
 export function scheduledTimeFeedback(value: string, now: number, presetInstant?: number) {
-  const result = validateScheduledLocalTime(value, now, presetInstant)
+  const result =
+    presetInstant === undefined
+      ? validateScheduledLocalTime(value, now)
+      : validateScheduledInstant(new Date(presetInstant), now)
   if (!result.ok) return { ...result, message: scheduledTimeErrors[result.reason] }
 
   const { date } = result

@@ -1,5 +1,6 @@
 import { uiText, useLanguage as useUiLanguage } from "@/lib/language"
 import * as React from "react"
+import { isComposing } from "@/lib/utils"
 import { Check, Copy, PencilLine, Plus, Save, Trash2, X } from "lucide-react"
 import type { Mailbox, MailSignature, SignaturePayload } from "@/lib/api"
 import {
@@ -120,7 +121,25 @@ export default function SignaturesSection({
   const pages = Math.max(1, Math.ceil(matches.length / pageSize))
   const current = Math.min(page, pages)
   React.useEffect(() => setPage((value) => Math.min(value, pages)), [pages])
+  const defaultFocus = React.useRef<{
+    source: HTMLButtonElement
+    target: HTMLButtonElement | null
+  } | null>(null)
+  React.useLayoutEffect(() => {
+    const request = defaultFocus.current
+    if (!request) return
+    const active = document.activeElement
+    if (active && active !== document.body && active !== request.source) {
+      defaultFocus.current = null
+      return
+    }
+    if (request.source.isConnected || pending) return
+    defaultFocus.current = null
+    if (request.target?.isConnected && !request.target.disabled)
+      request.target.focus({ preventScroll: true })
+  }, [items, pending])
   const saving = React.useRef(false)
+  const composing = React.useRef(false)
   const [mailboxId, setMailboxId] = React.useState("all")
   const [isDefault, setIsDefault] = React.useState(false)
   const [editor, setEditor] = React.useState<{
@@ -132,6 +151,9 @@ export default function SignaturesSection({
     setEditor({ original, mailboxId: original.mailboxId, isDefault: original.isDefault })
   }
   const editing = editor?.original
+  React.useEffect(() => {
+    composing.current = false
+  }, [editing])
   const copying = editing?.id === null
   // 设置默认签名会更新同范围所有签名的时间戳，只比较实际字段。副本独立于原记录。
   function hasChanged(original: SignatureEditor | null | undefined) {
@@ -161,6 +183,8 @@ export default function SignaturesSection({
   }
   const editingMailboxId = editor?.mailboxId || "all"
   const editingIsDefault = editor?.isDefault || false
+  const missingMailbox = mailboxId !== "all" && !addresses.has(mailboxId)
+  const missingEditingMailbox = editingMailboxId !== "all" && !addresses.has(editingMailboxId)
   function resetCreateForm(form: HTMLFormElement) {
     form.reset()
     setMailboxId("all")
@@ -168,7 +192,14 @@ export default function SignaturesSection({
   }
   async function save(event: React.FormEvent<HTMLFormElement>, target?: SignatureEditor) {
     event.preventDefault()
-    if (pending || saving.current || (target ? editDisabled : isDefault && unavailable)) return
+    if (
+      pending ||
+      saving.current ||
+      (target
+        ? editDisabled || missingEditingMailbox
+        : missingMailbox || (isDefault && unavailable))
+    )
+      return
     const element = event.currentTarget
     const form = signatureForm(
       element,
@@ -232,6 +263,11 @@ export default function SignaturesSection({
                 />
               </Field>
             </div>
+            {missingMailbox && (
+              <p role="alert" className="text-sm text-destructive">
+                {uiText("绑定邮箱当前不可用，请重新选择或等待列表更新。")}
+              </p>
+            )}
             <Field label={uiText("签名内容")}>
               <Textarea
                 disabled={pending}
@@ -250,7 +286,10 @@ export default function SignaturesSection({
               />
               <span>{uiText("设为当前范围默认签名")}</span>
             </label>
-            <Button className="min-w-0 max-w-full" disabled={pending || (isDefault && unavailable)}>
+            <Button
+              className="min-w-0 max-w-full"
+              disabled={pending || missingMailbox || (isDefault && unavailable)}
+            >
               <ActionLabel
                 icon={Plus}
                 pendingText={creating && !copying ? uiText("保存中...") : undefined}
@@ -324,7 +363,28 @@ export default function SignaturesSection({
                         size="sm"
                         className={"min-w-0 max-w-full " + profileActionIconClassName}
                         disabled={pending || unavailable}
-                        onClick={() => onSetDefault(item.id)}
+                        onClick={(event) => {
+                          const source = event.currentTarget
+                          defaultFocus.current =
+                            event.detail === 0 && document.activeElement === source
+                              ? {
+                                  source,
+                                  target:
+                                    source.parentElement?.querySelector<HTMLButtonElement>(
+                                      "[data-signature-edit]"
+                                    ) ?? null,
+                                }
+                              : null
+                          onSetDefault(item.id)
+                        }}
+                        onBlur={(event) => {
+                          if (
+                            defaultFocus.current?.source === event.currentTarget &&
+                            event.relatedTarget &&
+                            event.relatedTarget !== document.body
+                          )
+                            defaultFocus.current = null
+                        }}
                       >
                         <ActionLabel
                           icon={Check}
@@ -355,6 +415,7 @@ export default function SignaturesSection({
                         className="size-8"
                         disabled={pending}
                         aria-label={uiText("编辑签名 {0}", [item.name])}
+                        data-signature-edit
                         onClick={() => openEditor(item)}
                       >
                         <PencilLine aria-hidden="true" />
@@ -389,6 +450,15 @@ export default function SignaturesSection({
         <DialogContent
           closeDisabled={pending}
           aria-describedby={undefined}
+          onCompositionStartCapture={() => {
+            composing.current = true
+          }}
+          onCompositionEndCapture={() => {
+            composing.current = false
+          }}
+          onEscapeKeyDown={(event) => {
+            if (composing.current || isComposing(event)) event.preventDefault()
+          }}
           className="max-h-[92dvh] grid-cols-[minmax(0,1fr)] overflow-y-auto sm:max-w-2xl"
         >
           <DialogHeader>
@@ -423,6 +493,11 @@ export default function SignaturesSection({
                   />
                 </Field>
               </div>
+              {missingEditingMailbox && (
+                <p role="alert" className="text-sm text-destructive">
+                  {uiText("绑定邮箱当前不可用，请重新选择或等待列表更新。")}
+                </p>
+              )}
               <Field label={uiText("签名内容")}>
                 <Textarea
                   disabled={pending}
@@ -470,7 +545,7 @@ export default function SignaturesSection({
                 >
                   <ActionLabel icon={X}>{uiText("取消")}</ActionLabel>
                 </Button>
-                <Button disabled={pending || editDisabled}>
+                <Button disabled={pending || editDisabled || missingEditingMailbox}>
                   <ActionLabel
                     icon={copying ? Copy : Save}
                     pendingText={pending ? uiText("保存中...") : undefined}

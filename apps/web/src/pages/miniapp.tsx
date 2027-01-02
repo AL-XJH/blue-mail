@@ -13,7 +13,7 @@ import {
   useRef,
   useState,
 } from "react"
-import { useQueryClient } from "@tanstack/react-query"
+import { useQuery, useQueryClient } from "@tanstack/react-query"
 import { authSessionGeneration, startAuthSession, useAuthSession } from "@/lib/auth-session"
 import { createMiniAppSession, readTelegramInitData } from "@/lib/miniapp-session"
 import {
@@ -39,9 +39,11 @@ import {
   validMailRow,
 } from "@/lib/mail-validation"
 import { isPlausibleRecipient, splitEmails } from "@/lib/compose-address"
+import { withPrefix } from "@/lib/compose-subject"
 import {
   MAX_RECIPIENTS_PER_MESSAGE,
   messageRecipientCount,
+  normalizeRecipientPaste,
   visibleBccAddresses,
 } from "@/lib/compose-recipients"
 import { ApiError, errorMessage as safeErrorMessage } from "@/lib/ui-errors"
@@ -226,12 +228,14 @@ function checkRecipients(to: string, cc: string, bcc: string) {
   return { fields, invalid, problem, ready: count > 0 && !problem }
 }
 
-function formatStamp(value?: string) {
+function formatStamp(value?: string, full = false) {
   if (!value) return ""
   const date = new Date(value)
   if (Number.isNaN(date.getTime())) return ""
   const pad = (n: number) => String(n).padStart(2, "0")
-  return `${pad(date.getMonth() + 1)}/${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`
+  const year = date.getFullYear()
+  const prefix = full || year !== new Date().getFullYear() ? `${year}/` : ""
+  return `${prefix}${pad(date.getMonth() + 1)}/${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`
 }
 
 function senderLabel(message: MailMessage) {
@@ -239,7 +243,8 @@ function senderLabel(message: MailMessage) {
 }
 
 function senderInitial(label: string) {
-  return label.trim().charAt(0).toUpperCase() || "?"
+  const first = label.trim().codePointAt(0)
+  return first === undefined ? "?" : String.fromCodePoint(first).toUpperCase()
 }
 
 // 追加分页会保留已有邮件对象。只渲染新行，加载状态和刷新动画无需重新渲染整张列表。
@@ -508,8 +513,17 @@ function MiniAppSession({ onReady }: { onReady: (generation: number) => void }) 
   const [authenticate] = useState(createMiniAppSession)
   const [view, setView] = useState<View>({ kind: "list" })
   const [mailboxes, setMailboxes] = useState<Mailbox[]>([])
+  const publicSettingsQuery = useQuery({
+    queryKey: ["public-settings"],
+    queryFn: authApi.publicSettings,
+    enabled: mailboxes.length > 0,
+    staleTime: 10_000,
+    retry: false,
+    refetchOnReconnect: true,
+  })
   const [mailboxId, setMailboxId] = useState("")
-  const [externalEnabled, setExternalEnabled] = useState(false)
+  const externalEnabled =
+    mailboxes.length > 0 && publicSettingsQuery.data?.externalImapEnabled === true
   const [selection, setSelection] = useState<{ id: string; scope: string }>()
   const accountId = selection?.id ?? ""
   const [folderName, setFolderName] = useState("")
@@ -539,6 +553,7 @@ function MiniAppSession({ onReady }: { onReady: (generation: number) => void }) 
   // 刷新列表时仍可写信。迟到的列表响应只能更新列表提示，不能覆盖发送结果。
   const [listError, setListError] = useState("")
   const [listStarError, setListStarError] = useState("")
+  const [listReadError, setListReadError] = useState("")
   const [error, setError] = useState("")
   const [booting, setBooting] = useState(true)
   const [bootAttempt, setBootAttempt] = useState(0)
@@ -629,7 +644,6 @@ function MiniAppSession({ onReady }: { onReady: (generation: number) => void }) 
         // 没有 initData 时，邮箱接口验证了当前 Cookie。重试可能已经换了账号。
         if (!initData) startAuthSession(client)
         onReady(authSessionGeneration())
-        setExternalEnabled(publicSettings?.externalImapEnabled === true)
         setMailboxes(list.items)
         const stored = readStoredMailboxId()
         const preferred = list.items.find((item) => item.id === stored) || list.items[0]
@@ -665,7 +679,10 @@ function MiniAppSession({ onReady }: { onReady: (generation: number) => void }) 
       setListActivity(action)
       setMoreError("")
       setListError("")
-      if (!cursor) setListStarError("")
+      if (!cursor) {
+        setListStarError("")
+        setListReadError("")
+      }
       if (action === "initial") {
         setRows([])
         setNextCursor("")
@@ -781,7 +798,10 @@ function MiniAppSession({ onReady }: { onReady: (generation: number) => void }) 
       ),
     [mailboxes, accountId, external.canSend, externalAccount?.mailboxId]
   )
-  const activeMailbox = mailboxes.find((item) => item.id === mailboxId)
+  const activeMailbox = useMemo(
+    () => mailboxes.find((item) => item.id === mailboxId),
+    [mailboxes, mailboxId]
+  )
   const canOrganize =
     activeMailbox?.access !== "read" && (!accountId || (!!externalAccount && external.canOrganize))
   const canDownload = !accountId || external.canDownload
@@ -798,6 +818,7 @@ function MiniAppSession({ onReady }: { onReady: (generation: number) => void }) 
     const reads = pendingReads.current
     const stars = pendingStars.current
     setListStarError("")
+    setListReadError("")
     setStarring((previous) => (previous.size ? new Set() : previous))
     return () => {
       detailRequest.current?.abort()
@@ -835,6 +856,7 @@ function MiniAppSession({ onReady }: { onReady: (generation: number) => void }) 
       setOpen(null)
       setListError("")
       setListStarError("")
+      setListReadError("")
       setError("")
       setView({ kind: "read", id })
       try {
@@ -878,8 +900,12 @@ function MiniAppSession({ onReady }: { onReady: (generation: number) => void }) 
             // 同一封镜像邮件可能出现在多个目录，只刷新目录计数，保留当前分页和滚动位置。
             void refreshFolders()
           } catch {
-            if (!request.signal.aborted && detailRequest.current === request)
-              setError("未能同步已读状态")
+            if (!request.signal.aborted) {
+              const active = currentView.current
+              if (detailRequest.current === request && active.kind === "read" && active.id === id)
+                setError("未能同步已读状态")
+              else setListReadError("未能同步已读状态")
+            }
           }
         }
       } catch (err) {
@@ -943,7 +969,7 @@ function MiniAppSession({ onReady }: { onReady: (generation: number) => void }) 
       update(isStarred)
       const active = currentView.current
       if (active.kind === "read" && active.id === id) setError(failure)
-      else if (active.kind === "list") setListStarError(failure)
+      else setListStarError(failure)
     } finally {
       if (pendingStars.current.get(id) === star) {
         pendingStars.current.delete(id)
@@ -971,11 +997,7 @@ function MiniAppSession({ onReady }: { onReady: (generation: number) => void }) 
       to: to ?? "",
       cc: "",
       bcc: "",
-      subject: message
-        ? message.subject.toLowerCase().startsWith("re:")
-          ? message.subject
-          : `Re: ${message.subject}`
-        : "",
+      subject: message ? withPrefix(message.subject, "Re:") : "",
       text: "",
       inReplyTo: message?.messageId,
       references:
@@ -1092,7 +1114,7 @@ function MiniAppSession({ onReady }: { onReady: (generation: number) => void }) 
     )
   }
 
-  const visibleError = view.kind === "list" ? listError || listStarError : error
+  const visibleError = view.kind === "list" ? listError || listStarError || listReadError : error
   return (
     <div
       className="mx-auto flex max-w-3xl flex-col overflow-hidden bg-background text-foreground sm:border-x sm:border-border/70"
@@ -1174,7 +1196,11 @@ function MiniAppSession({ onReady }: { onReady: (generation: number) => void }) 
                 size="icon"
                 className="size-10"
                 disabled={listActivity === "initial" || refreshing}
-                onClick={() => void loadMessages(mailboxId, folder, "refresh")}
+                onClick={() => {
+                  if (publicSettingsQuery.isError) void publicSettingsQuery.refetch()
+                  if (externalAccount) void refreshFolders()
+                  void loadMessages(mailboxId, folder, "refresh")
+                }}
                 aria-label={uiText("刷新")}
               >
                 <RefreshIcon active={refreshing} />
@@ -1421,7 +1447,7 @@ function MiniAppSession({ onReady }: { onReady: (generation: number) => void }) 
                     <p className="truncate text-xs text-muted-foreground">{open.from}</p>
                   </div>
                   <span className="shrink-0 text-xs tabular-nums text-muted-foreground">
-                    {formatStamp(open.receivedAt || open.sentAt)}
+                    {formatStamp(open.receivedAt || open.sentAt, true)}
                   </span>
                 </div>
               </div>
@@ -1502,6 +1528,24 @@ function MiniAppSession({ onReady }: { onReady: (generation: number) => void }) 
                         aria-describedby={recipients.problem ? "mini-recipient-problem" : undefined}
                         onChange={(event) => {
                           const value = event.currentTarget.value
+                          setDraft((current) => ({ ...current, [field]: value }))
+                        }}
+                        onPaste={(event) => {
+                          if (event.defaultPrevented || sending) return
+                          const input = event.currentTarget
+                          const text = event.clipboardData.getData("text/plain")
+                          const start = input.selectionStart ?? input.value.length
+                          const end = input.selectionEnd ?? start
+                          const addresses = normalizeRecipientPaste(
+                            text,
+                            input.value.slice(0, start),
+                            input.value.slice(end)
+                          )
+                          if (addresses === text) return
+                          event.preventDefault()
+                          if (!addresses) return
+                          input.setRangeText(addresses, start, end, "end")
+                          const value = input.value
                           setDraft((current) => ({ ...current, [field]: value }))
                         }}
                         inputMode="email"

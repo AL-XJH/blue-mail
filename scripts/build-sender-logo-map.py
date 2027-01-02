@@ -15,6 +15,7 @@ import argparse
 import csv
 import json
 import re
+import uuid
 from collections import defaultdict
 from pathlib import Path
 from urllib.parse import urlparse
@@ -244,7 +245,12 @@ def main() -> None:
     }
     out = Path(args.out)
     out.parent.mkdir(parents=True, exist_ok=True)
-    out.write_text(json.dumps(payload, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
+    staged = out.with_name(f".logo-{uuid.uuid4().hex}.tmp")
+    try:
+        staged.write_text(json.dumps(payload, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
+        staged.replace(out)
+    finally:
+        staged.unlink(missing_ok=True)
     print(f"assets={len(assets)} domains={len(domains)} names={len(name_map)} bytes={out.stat().st_size}")
     for probe in ("microsoft.com", "google.com", "tencent.com", "gate.com", "dmit.io", "adspower.com", "ciallonetworks.com"):
         print(f"{probe} -> {domains.get(probe)}")

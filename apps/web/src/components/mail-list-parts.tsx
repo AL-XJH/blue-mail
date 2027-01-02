@@ -62,7 +62,11 @@ export function MailListScrollArea({
   )
 }
 
-export function MessageSkeleton({ compact = false }: { compact?: boolean }) {
+export const MessageSkeleton = React.memo(function MessageSkeleton({
+  compact = false,
+}: {
+  compact?: boolean
+}) {
   useUiLanguage()
 
   // 详细模式的占位行与邮件行共用发件人、主题和摘要的行高及左侧缩进。
@@ -111,7 +115,7 @@ export function MessageSkeleton({ compact = false }: { compact?: boolean }) {
       ))}
     </div>
   )
-}
+})
 
 export function ReaderEmptyState({ text }: { text: string }) {
   return (
@@ -187,6 +191,17 @@ export function MailReaderNavigation({
   nextUnread?: MailMessage
   onSelect: (id: string, message: MailMessage) => void
 }) {
+  const navigation = React.useRef<HTMLDivElement>(null)
+  const pendingUnreadFocus = React.useRef<HTMLButtonElement | null>(null)
+  React.useLayoutEffect(() => {
+    const trigger = pendingUnreadFocus.current
+    pendingUnreadFocus.current = null
+    if (!trigger || trigger.isConnected) return
+    const active = trigger.ownerDocument.activeElement
+    if (active && active !== trigger.ownerDocument.body) return
+    const target = navigation.current?.querySelector<HTMLButtonElement>("button:not(:disabled)")
+    ;(target ?? navigation.current)?.focus({ preventScroll: true })
+  })
   const mobile = layout === "mobile"
   const showLabels = layout === "tablet"
   const button = {
@@ -206,6 +221,10 @@ export function MailReaderNavigation({
   } as const
   return (
     <div
+      ref={navigation}
+      role="group"
+      aria-label={uiText("邮件导航")}
+      tabIndex={-1}
       className={cn(
         "flex min-w-0 max-w-full flex-wrap items-center",
         mobile ? "gap-1 @xs/reader:gap-2" : "gap-1.5 @4xl/reader:gap-2",
@@ -242,7 +261,15 @@ export function MailReaderNavigation({
           )}
           title={uiText("本页下一封未读 · {0}", [nextUnread.subject || uiText("(无主题)")])}
           aria-label={uiText("本页下一封未读")}
-          onClick={() => onSelect(nextUnread.id, nextUnread)}
+          onClick={(event) => {
+            if (
+              event.detail === 0 &&
+              event.currentTarget === event.currentTarget.ownerDocument.activeElement
+            ) {
+              pendingUnreadFocus.current = event.currentTarget
+            }
+            onSelect(nextUnread.id, nextUnread)
+          }}
         >
           <Mail aria-hidden="true" className={iconClassName} />
           {!mobile && (
@@ -525,7 +552,6 @@ export function MailPageSelection({
   const menuLabel = uiText(tasks ? "按条件选择本页任务" : "按条件选择本页邮件")
   const selected = inverse.length !== all.length
   const unavailable = disabled || !all.length
-  const options = [[tasks ? "全部任务" : "全部邮件", all], ...extra] as const
   return (
     <div className="flex shrink-0 items-center gap-0.5">
       <Checkbox
@@ -550,31 +576,57 @@ export function MailPageSelection({
           </Button>
         </DropdownMenuTrigger>
         <DropdownMenuContent align="start" className="min-w-44">
-          <DropdownMenuLabel>{selectLabel}</DropdownMenuLabel>
-          {options.map(([label, ids]) => (
-            <DropdownMenuItem
-              key={label}
-              disabled={unavailable || !ids.length}
-              onSelect={() => onChange(ids)}
-            >
-              {uiText(label)}
-              <span className="ml-auto pl-3 text-xs tabular-nums text-muted-foreground">
-                {uiText(tasks ? "{0} 项" : "{0} 封", [ids.length])}
-              </span>
-            </DropdownMenuItem>
-          ))}
-          <DropdownMenuSeparator />
-          <DropdownMenuItem disabled={unavailable} onSelect={() => onChange(inverse)}>
-            {uiText("反选")}
-            <span className="ml-auto pl-3 text-xs tabular-nums text-muted-foreground">
-              {uiText(tasks ? "{0} 项" : "{0} 封", [inverse.length])}
-            </span>
-          </DropdownMenuItem>
-          <DropdownMenuItem disabled={unavailable || !selected} onSelect={() => onChange([])}>
-            {uiText("取消选择")}
-          </DropdownMenuItem>
+          <MailPageSelectionOptions
+            tasks={tasks}
+            all={all}
+            inverse={inverse}
+            options={extra}
+            disabled={disabled}
+            onChange={onChange}
+          />
         </DropdownMenuContent>
       </DropdownMenu>
     </div>
+  )
+}
+
+function MailPageSelectionOptions({
+  tasks = false,
+  all,
+  inverse,
+  options: extra,
+  disabled,
+  onChange,
+}: React.ComponentProps<typeof MailPageSelection>) {
+  useUiLanguage()
+  const options = [[tasks ? "全部任务" : "全部邮件", all], ...extra] as const
+  const selected = inverse.length !== all.length
+  const unavailable = disabled || !all.length
+  return (
+    <>
+      <DropdownMenuLabel>{uiText(tasks ? "选择当前页任务" : "选择当前页邮件")}</DropdownMenuLabel>
+      {options.map(([label, ids]) => (
+        <DropdownMenuItem
+          key={label}
+          disabled={unavailable || !ids.length}
+          onSelect={() => onChange(ids)}
+        >
+          {uiText(label)}
+          <span className="ml-auto pl-3 text-xs tabular-nums text-muted-foreground">
+            {uiText(tasks ? "{0} 项" : "{0} 封", [ids.length])}
+          </span>
+        </DropdownMenuItem>
+      ))}
+      <DropdownMenuSeparator />
+      <DropdownMenuItem disabled={unavailable} onSelect={() => onChange(inverse)}>
+        {uiText("反选")}
+        <span className="ml-auto pl-3 text-xs tabular-nums text-muted-foreground">
+          {uiText(tasks ? "{0} 项" : "{0} 封", [inverse.length])}
+        </span>
+      </DropdownMenuItem>
+      <DropdownMenuItem disabled={unavailable || !selected} onSelect={() => onChange([])}>
+        {uiText("取消选择")}
+      </DropdownMenuItem>
+    </>
   )
 }

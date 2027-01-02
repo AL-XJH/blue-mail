@@ -1,7 +1,7 @@
 import * as React from "react"
 import { calendarTimeProblem } from "@/lib/compose-calendar"
 import { CalendarDays, X } from "lucide-react"
-import { cn } from "@/lib/utils"
+import { cn, isComposing } from "@/lib/utils"
 import { ActionLabel } from "@/components/action-label"
 import { ComposerDialogHeading } from "@/components/mail-composer-parts"
 import { mailReaderActionClassName } from "@/lib/mail-reader-styles"
@@ -71,6 +71,8 @@ export default function ScheduleDialog({
   onConfirm: (file: File, attrs: ReturnType<typeof scheduleToNodeAttributes>) => boolean
 }) {
   const [language] = useUiLanguage()
+  const fieldId = React.useId()
+  const composing = React.useRef(false)
 
   const [duration, setDuration] = React.useState("60")
   const [reminder, setReminder] = React.useState("15")
@@ -82,7 +84,10 @@ export default function ScheduleDialog({
   const [startValue, setStartValue] = React.useState("")
 
   React.useEffect(() => {
-    if (open) setStartValue(defaultScheduleStartValue())
+    if (open) {
+      composing.current = false
+      setStartValue(defaultScheduleStartValue())
+    }
   }, [open])
 
   function changeStart(value: string) {
@@ -145,7 +150,18 @@ export default function ScheduleDialog({
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="w-[min(94vw,36rem)] max-w-none gap-3 bg-card p-4 sm:gap-4 sm:p-5">
+      <DialogContent
+        className="w-[min(94vw,36rem)] max-w-none gap-3 bg-card p-4 sm:gap-4 sm:p-5"
+        onCompositionStartCapture={() => {
+          composing.current = true
+        }}
+        onCompositionEndCapture={() => {
+          composing.current = false
+        }}
+        onEscapeKeyDown={(event) => {
+          if (composing.current || isComposing(event)) event.preventDefault()
+        }}
+      >
         <ComposerDialogHeading icon={<CalendarDays />}>{uiText("新建日程")}</ComposerDialogHeading>
         <form className="min-w-0 space-y-3 sm:space-y-4" onSubmit={submit}>
           <Input
@@ -156,8 +172,9 @@ export default function ScheduleDialog({
             className="h-10 bg-background font-medium placeholder:font-normal md:text-base"
           />
           <div className="grid gap-2 sm:gap-3">
-            <ScheduleRow label={uiText("开始")}>
+            <ScheduleRow label={uiText("开始")} htmlFor={`${fieldId}-start`}>
               <Input
+                id={`${fieldId}-start`}
                 name="start"
                 required
                 type={allDay ? "date" : "datetime-local"}
@@ -165,7 +182,7 @@ export default function ScheduleDialog({
                 onChange={(event) => changeStart(event.currentTarget.value)}
               />
               <CheckLabel
-                id="schedule-all-day"
+                id={`${fieldId}-all-day`}
                 label={uiText("全天")}
                 checked={allDay}
                 onCheckedChange={setAllDay}
@@ -173,11 +190,19 @@ export default function ScheduleDialog({
             </ScheduleRow>
             {/* 全天日程按日历日结束。保留切换前的时长输入，但不让它参与表单校验。 */}
             <fieldset hidden={allDay} disabled={allDay} className="min-w-0">
-              <ScheduleRow label={uiText("持续")}>
+              <ScheduleRow label={uiText("持续")} htmlFor={`${fieldId}-duration`}>
                 {customDuration ? (
-                  <Input name="customDuration" required type="number" min={1} defaultValue="60" />
+                  <Input
+                    id={`${fieldId}-duration`}
+                    name="customDuration"
+                    required
+                    type="number"
+                    min={1}
+                    defaultValue="60"
+                  />
                 ) : (
                   <NativeSelect
+                    id={`${fieldId}-duration`}
                     aria-label={uiText("持续")}
                     value={duration}
                     onChange={(event) => setDuration(event.currentTarget.value)}
@@ -190,18 +215,26 @@ export default function ScheduleDialog({
                   </NativeSelect>
                 )}
                 <CheckLabel
-                  id="schedule-custom-duration"
+                  id={`${fieldId}-custom-duration`}
                   label={uiText("自定义")}
                   checked={customDuration}
                   onCheckedChange={setCustomDuration}
                 />
               </ScheduleRow>
             </fieldset>
-            <ScheduleRow label={uiText("提醒")}>
+            <ScheduleRow label={uiText("提醒")} htmlFor={`${fieldId}-reminder`}>
               {customReminder ? (
-                <Input name="customReminder" required type="number" min={0} defaultValue="15" />
+                <Input
+                  id={`${fieldId}-reminder`}
+                  name="customReminder"
+                  required
+                  type="number"
+                  min={0}
+                  defaultValue="15"
+                />
               ) : (
                 <NativeSelect
+                  id={`${fieldId}-reminder`}
                   aria-label={uiText("提醒")}
                   value={reminder}
                   onChange={(event) => setReminder(event.currentTarget.value)}
@@ -214,14 +247,15 @@ export default function ScheduleDialog({
                 </NativeSelect>
               )}
               <CheckLabel
-                id="schedule-custom-reminder"
+                id={`${fieldId}-custom-reminder`}
                 label={uiText("自定义")}
                 checked={customReminder}
                 onCheckedChange={setCustomReminder}
               />
             </ScheduleRow>
-            <ScheduleRow label={uiText("重复")}>
+            <ScheduleRow label={uiText("重复")} htmlFor={`${fieldId}-repeat`}>
               <NativeSelect
+                id={`${fieldId}-repeat`}
                 aria-label={uiText("重复")}
                 value={repeat}
                 onChange={(event) =>
@@ -235,17 +269,25 @@ export default function ScheduleDialog({
                 ))}
               </NativeSelect>
               <CheckLabel
-                id="schedule-lunar"
+                id={`${fieldId}-lunar`}
                 label={uiText("农历")}
                 checked={lunar}
                 onCheckedChange={setLunar}
               />
             </ScheduleRow>
-            <ScheduleRow label={uiText("位置")}>
-              <Input name="location" placeholder={uiText("请输入位置")} />
+            <ScheduleRow label={uiText("位置")} htmlFor={`${fieldId}-location`}>
+              <Input
+                id={`${fieldId}-location`}
+                name="location"
+                placeholder={uiText("请输入位置")}
+              />
             </ScheduleRow>
-            <ScheduleRow label={uiText("描述")}>
-              <Input name="description" placeholder={uiText("输入描述")} />
+            <ScheduleRow label={uiText("描述")} htmlFor={`${fieldId}-description`}>
+              <Input
+                id={`${fieldId}-description`}
+                name="description"
+                placeholder={uiText("输入描述")}
+              />
             </ScheduleRow>
           </div>
           <DialogFooter className="flex-row flex-wrap justify-end border-t pt-3 [&>button]:flex-1 sm:[&>button]:flex-none">
@@ -267,7 +309,15 @@ export default function ScheduleDialog({
   )
 }
 
-function ScheduleRow({ label, children }: { label: string; children: React.ReactNode }) {
+function ScheduleRow({
+  label,
+  htmlFor,
+  children,
+}: {
+  label: string
+  htmlFor: string
+  children: React.ReactNode
+}) {
   useUiLanguage()
 
   return (
@@ -279,7 +329,10 @@ function ScheduleRow({ label, children }: { label: string; children: React.React
           : "grid-cols-[minmax(0,1fr)_auto] sm:grid-cols-[3rem_minmax(0,1fr)_5.5rem] [&>input]:tabular-nums max-sm:[&>input]:col-span-full max-sm:[&>button]:col-span-full"
       )}
     >
-      <Label className="text-[13px] text-muted-foreground transition-colors group-focus-within:text-brand-strong sm:text-sm">
+      <Label
+        htmlFor={htmlFor}
+        className="text-[13px] text-muted-foreground transition-colors group-focus-within:text-brand-strong sm:text-sm"
+      >
         {uiText(label)}
       </Label>
       {children}

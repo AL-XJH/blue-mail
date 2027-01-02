@@ -309,8 +309,22 @@ func (c *rebindingConn) IsValid() bool {
 // question-mark operator when it would otherwise be ambiguous.
 func rebindPostgres(query string) string {
 	var out strings.Builder
-	out.Grow(len(query) + 8)
+	extra := 8
+	// 常见批量列表使用 ?, 分隔参数。这里只估算容量，实际编号仍由
+	// 下方解析决定；额外空间有上限，连续的字面量问号无需扩充缓冲。
+	if len(query) >= 128 && strings.Contains(query, "?,") {
+		if count := strings.Count(query, "?"); count >= 100 {
+			count = min(count, 16*1024)
+			extra = count
+			for power := 10; power <= count; power *= 10 {
+				extra += count - power + 1
+			}
+			extra = min(extra, 16*1024)
+		}
+	}
+	out.Grow(len(query) + extra)
 	placeholder := 1
+	var number [20]byte
 
 	for i := 0; i < len(query); {
 		switch query[i] {
@@ -412,7 +426,11 @@ func rebindPostgres(query string) string {
 				continue
 			}
 			out.WriteByte('$')
-			out.WriteString(strconv.Itoa(placeholder))
+			if placeholder < 100 {
+				out.WriteString(strconv.Itoa(placeholder))
+			} else {
+				out.Write(strconv.AppendInt(number[:0], int64(placeholder), 10))
+			}
 			placeholder++
 			i++
 		default:

@@ -21,8 +21,20 @@ export function mailDeepLinkStatus(
     : "invalid"
 }
 
-export type MailSelection = { ids: string[]; anchor?: string }
+export type MailSelection = {
+  ids: string[]
+  anchor?: string
+  marks?: ReadonlyMap<string, symbol>
+}
 export type MailReaderSelection = { id: string }
+
+// 持续勾选沿用标识，取消时移除；同一 ID 再次勾选属于新一次选择。
+export function trackMailSelection(next: MailSelection, previous?: MailSelection): MailSelection {
+  if (next === previous) return next
+  const marks = new Map<string, symbol>()
+  for (const id of next.ids) marks.set(id, previous?.marks?.get(id) ?? Symbol())
+  return { ...next, marks }
+}
 
 // 只对当前页可见行做集合运算。预设会替换原选择，同时清除旧的 Shift 起点。
 export function mailPageSelections(
@@ -67,11 +79,24 @@ export function finishBulkSelection(
     },
     // 调用方已核对页面作用域。同页内保留用户的新选择和取消勾选，只移除已结算项。
     selection: (current: MailSelection): MailSelection => {
-      if (current === submitted) return { ids: ids.filter((id) => failures.has(id)) }
-      const remaining = current.ids.filter((id) => !completed.has(id))
-      const anchor = current.anchor
-      if (anchor && completed.has(anchor)) return { ids: remaining }
-      return remaining.length === current.ids.length ? current : { ...current, ids: remaining }
+      if (current === submitted) {
+        const next = { ids: ids.filter((id) => failures.has(id)) }
+        return current.marks ? trackMailSelection(next, current) : next
+      }
+      const settled = (id: string) => {
+        const mark = current.marks?.get(id)
+        return (
+          completed.has(id) &&
+          (current.marks || submitted.marks
+            ? mark !== undefined && mark === submitted.marks?.get(id)
+            : true)
+        )
+      }
+      const remaining = current.ids.filter((id) => !settled(id))
+      const resetAnchor = !!current.anchor && settled(current.anchor)
+      if (!resetAnchor && remaining.length === current.ids.length) return current
+      const next = resetAnchor ? { ids: remaining } : { ...current, ids: remaining }
+      return current.marks ? trackMailSelection(next, current) : next
     },
   }
 }

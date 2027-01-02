@@ -432,11 +432,11 @@ func TestDeleteMailFolderReportsRulesForSelectedMailbox(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	const folderName = "Receipts"
+	const folderName = "Project Bills"
 	for _, rule := range []struct{ mailboxID, name, target string }{
-		{"all", "account rule", "receipts"},
+		{"all", "account rule", "project   bills"},
 		{primary.ID, "primary rule", folderName},
-		{secondaryID, "secondary rule", folderName},
+		{secondaryID, "secondary rule", "Project\tBills"},
 		{secondaryID, "different folder rule", "Invoices"},
 	} {
 		code := client.do(http.MethodPost, "/api/me/rules", map[string]any{

@@ -577,7 +577,7 @@ func (a *App) enqueueTelegramNotification(ctx context.Context, userID, mailboxID
 	// 验证码常在第 2、3 才出现，摘要里没有，所以正文一起扫。
 	code := extractVerificationCode(subject, bodyText)
 	// 直接推整封正文：纯文本优先，纯 HTML 邮件先转成可读文本。
-	body := emailPlainBody(bodyText, bodyHTML, snippet)
+	body := emailPlainBodyWithLayout(bodyText, bodyHTML, snippet, true)
 	fromLabel := telegramCleanLine(fromName, "")
 	if fromLabel == "" {
 		fromLabel = telegramDisplayName(fromAddress)
@@ -756,7 +756,11 @@ func telegramCardHTML(content telegramMessageContent, full bool) string {
 	sender = telegramTruncateRunes(sender, 80)
 	text := "<b>" + telegramEscapeText(subject) + "</b>\n" + telegramEscapeText(sender)
 	if body := telegramBodyHTML(content.Body, full); body != "" {
-		text += "\n\n<blockquote>" + body + "</blockquote>"
+		tag := "blockquote"
+		if full && (strings.ContainsRune(content.Body, '\t') || strings.Contains(content.Body, "  ")) {
+			tag = "pre"
+		}
+		text += "\n\n<" + tag + ">" + body + "</" + tag + ">"
 	}
 	if stamp := telegramReceivedStamp(content.ReceivedAt); stamp != "" {
 		text += "\n<i>" + telegramEscapeText(stamp) + "</i>"
@@ -774,14 +778,19 @@ func telegramLooksLikeHTML(text string) bool {
 // 展开时传入已经分页的正文。紧凑卡片一般最多 12 行，单个长 URL
 // 可能独占整张卡片，仍需在 HTML 转义之前限制可见字数。
 func telegramBodyHTML(body string, full bool) string {
+	if strings.TrimSpace(body) == "" {
+		return ""
+	}
+	takeChunk := takeTelegramFullChunk
 	if !full {
 		lines, truncated := telegramWrapBody(body, telegramBodyLineMaxColumns, telegramBodyMaxLines)
 		if truncated {
 			lines = append(lines, telegramTruncatedHint)
 		}
 		body = strings.Join(lines, "\n")
+		takeChunk = takeTelegramChunk
 	}
-	chunk, rest := takeTelegramChunk(body)
+	chunk, rest := takeChunk(body)
 	if rest != "" {
 		chunk += "\n" + telegramTruncatedHint
 	}
@@ -871,6 +880,14 @@ func telegramWrapLine(line string, maxColumns int) iter.Seq2[string, int] {
 }
 
 func telegramIsLongURL(word string) bool {
+	// HTML 转出的链接写作 (URL)，闭括号后可能紧跟正文标点。
+	if strings.HasPrefix(word, "(") {
+		end := strings.LastIndexByte(word, ')')
+		if end < 0 {
+			return false
+		}
+		word = word[1:end]
+	}
 	return len(word) >= 7 && strings.EqualFold(word[:7], "http://") || len(word) >= 8 && strings.EqualFold(word[:8], "https://")
 }
 
@@ -962,21 +979,47 @@ func telegramRuneColumns(r rune) int {
 	return 1
 }
 
-// 在 UTF-8 边界分页，末尾五分之一内优先按空白分隔。使用原字符串的切片，
+// 分页保留完整显示单元，末尾五分之一内优先按空白分隔。使用原字符串的切片，
 // 翻页时无需为整封信分配 []rune 或保存其他页。
 func takeTelegramChunk(value string) (string, string) {
+	return takeTelegramTextChunk(value, false)
+}
+
+func takeTelegramFullChunk(value string) (string, string) {
+	return takeTelegramTextChunk(value, true)
+}
+
+func takeTelegramTextChunk(value string, preserveLayout bool) (string, string) {
 	count, boundary := 0, 0
+	cellBoundary, cellEnd := 0, 0
 	for i, r := range value {
+		if i == cellEnd {
+			cellBoundary, cellEnd = i, i+1
+			if r >= utf8.RuneSelf || cellEnd < len(value) && value[cellEnd] >= utf8.RuneSelf {
+				_, size, _ := telegramDisplayCell(value[i:])
+				cellEnd = i + size
+			}
+		}
 		if count >= telegramPreviewBodyMaxRunes*4/5 && unicode.IsSpace(r) {
 			boundary = i
 		}
 		if count == telegramPreviewBodyMaxRunes {
 			if boundary == 0 {
-				boundary = i
+				boundary = cellBoundary
+				if boundary == 0 {
+					// A single oversized cell must still fit the page and make progress.
+					boundary = i
+				}
+			}
+			if preserveLayout {
+				return value[:boundary], value[boundary:]
 			}
 			return strings.TrimSpace(value[:boundary]), strings.TrimLeftFunc(value[boundary:], unicode.IsSpace)
 		}
 		count++
+	}
+	if preserveLayout {
+		return value, ""
 	}
 	return strings.TrimSpace(value), ""
 }
@@ -1001,6 +1044,8 @@ func (a *App) telegramMessageURLFor(mailboxID, messageID, externalAccountID stri
 	return base.String()
 }
 
+const telegramNotificationScanInterval = 10 * time.Second
+
 func (a *App) telegramNotificationWorker(ctx context.Context) {
 	if strings.TrimSpace(a.config().NotificationSecretKey) == "" {
 		return
@@ -1009,7 +1054,7 @@ func (a *App) telegramNotificationWorker(ctx context.Context) {
 	// 升级到「按钮版」后，老设置里还没有 webhook_secret，也没有注册过回调地址；
 	// 启动时补一次，用户不必重新保存设置才能点「预览」。
 	a.ensureTelegramWebhooks(ctx)
-	ticker := time.NewTicker(10 * time.Second)
+	ticker := time.NewTicker(telegramNotificationScanInterval)
 	defer ticker.Stop()
 	for {
 		if err := a.processDueTelegramNotifications(ctx); err != nil && !errors.Is(err, context.Canceled) {
@@ -1036,44 +1081,69 @@ func (a *App) processDueTelegramNotifications(ctx context.Context) error {
 	if strings.TrimSpace(a.config().NotificationSecretKey) == "" {
 		return nil
 	}
+	started := time.Now()
+	attempted := make(map[string]struct{})
+	for {
+		more, err := a.processDueTelegramNotificationBatch(ctx, attempted)
+		if err != nil || !more {
+			return err
+		}
+		if time.Since(started) >= telegramNotificationScanInterval {
+			return ctx.Err()
+		}
+	}
+}
+
+func (a *App) processDueTelegramNotificationBatch(ctx context.Context, attempted map[string]struct{}) (bool, error) {
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
 	// UTC 时间先按下一整秒取索引上界，再核验同秒内的变宽时间和无效值。
 	// 直接用 julianday 包住列会让每次空轮询也遍历整张表和所有未来任务。
 	now := a.now().UTC()
 	nowText := queueTimestamp(now)
 	rows, err := a.db.QueryContext(ctx, telegramPollSQL, queueTimestamp(now.Truncate(time.Second).Add(time.Second)), nowText, nowText)
 	if err != nil {
-		return err
+		return false, err
 	}
 	ids := []string{}
 	for rows.Next() {
 		var id string
 		if err := rows.Scan(&id); err != nil {
 			rows.Close()
-			return err
+			return false, err
 		}
 		ids = append(ids, id)
 	}
 	if err := rows.Err(); err != nil {
 		rows.Close()
-		return err
+		return false, err
 	}
 	if err := rows.Close(); err != nil {
-		return err
+		return false, err
 	}
 	// 单条领取或投递前检查故障不能阻塞后续通知，处理完这一批再向 worker 报错。
 	var batchErr error
+	claimed := false
 	for _, id := range ids {
+		// A released or unchanged row is left for a later wake instead of being
+		// retried repeatedly while draining the current set of due work.
+		if _, seen := attempted[id]; seen {
+			continue
+		}
+		attempted[id] = struct{}{}
 		value, err := a.claimTelegramNotification(ctx, id)
 		if errors.Is(err, sql.ErrNoRows) {
 			continue
 		}
 		if err != nil {
 			if ctx.Err() != nil {
-				return ctx.Err()
+				return false, ctx.Err()
 			}
 			batchErr = errors.Join(batchErr, fmt.Errorf("claim Telegram notification %s: %w", id, err))
 			continue
 		}
+		claimed = true
 		var payload telegramNotificationPayload
 		if err := json.Unmarshal([]byte(value.payload), &payload); err != nil {
 			a.failTelegramNotification(ctx, value.id, value.userID, value.attempt, value.leaseToken, &telegramDeliveryError{message: "invalid Telegram notification payload", permanent: true})
@@ -1088,7 +1158,7 @@ func (a *App) processDueTelegramNotifications(ctx context.Context) error {
 			releaseErr := a.deferTelegramPreflight(ctx, value)
 			batchErr = errors.Join(batchErr, fmt.Errorf("check Telegram notification %s: %w", id, err), releaseErr)
 			if ctx.Err() != nil {
-				return batchErr
+				return false, batchErr
 			}
 			continue
 		}
@@ -1103,7 +1173,7 @@ func (a *App) processDueTelegramNotifications(ctx context.Context) error {
 					batchErr = errors.Join(batchErr, fmt.Errorf("prepare Telegram notification %s: %w", id, err), releaseErr)
 				}
 				if ctx.Err() != nil {
-					return errors.Join(batchErr, ctx.Err())
+					return false, errors.Join(batchErr, ctx.Err())
 				}
 			} else if !errors.Is(err, sql.ErrNoRows) {
 				a.failTelegramNotification(ctx, value.id, value.userID, value.attempt, value.leaseToken, err)
@@ -1116,7 +1186,7 @@ func (a *App) processDueTelegramNotifications(ctx context.Context) error {
             WHERE user_id=? AND enabled=1 AND bot_token_ciphertext=? AND chat_id=? AND webhook_secret=?`,
 			stamp, stamp, value.userID, settings.BotTokenCiphertext, settings.ChatID, settings.WebhookSecret)
 	}
-	return batchErr
+	return len(ids) == 20 && claimed, batchErr
 }
 
 type telegramNotificationOutboxItem struct {
@@ -1337,6 +1407,9 @@ func (a *App) deliverTelegramMessage(ctx context.Context, settings telegramSetti
 	}
 	// 翻译或发送首段之前检查整条通知，避免发到一半才发现后续分段无效。
 	parts := payload.messageParts()
+	// 卡片构造器写入 Parts；历史仅有 Text 的通知始终按纯文本发送，
+	// 不能用主题恰好出现的标签判断它的格式。
+	htmlParts := len(payload.Parts) > 0
 	if alreadySent < 0 || alreadySent > len(parts) {
 		return &telegramDeliveryError{message: "invalid Telegram notification progress", permanent: true}
 	}
@@ -1350,7 +1423,8 @@ func (a *App) deliverTelegramMessage(ctx context.Context, settings telegramSetti
 	}
 	// 已有进度的旧多段通知必须沿用原分段，重新翻译可能把剩余内容合并到第一段。
 	cfg := a.config()
-	if outboxID != "" && alreadySent == 0 && cfg.MailTranslateEnabled && cfg.TelegramTranslateEnabled && strings.TrimSpace(payload.Body) != "" {
+	if outboxID != "" && alreadySent == 0 && cfg.MailTranslateEnabled && cfg.TelegramTranslateEnabled &&
+		(strings.TrimSpace(payload.Body) != "" || telegramNeedsTranslation(payload.Subject, 8)) {
 		// 翻译服务同样会收到邮件内容。翻译前检查一次，返回后发送首段仍须重新检查。
 		if err := a.renewTelegramPartLease(ctx, outboxID, settings.UserID, leaseToken, 0); err != nil {
 			return fmt.Errorf("%w: %w", errTelegramPartNotSent, err)
@@ -1358,6 +1432,7 @@ func (a *App) deliverTelegramMessage(ctx context.Context, settings telegramSetti
 		translated := a.translateTelegramPayload(ctx, payload)
 		if translated.messageParts()[0] != parts[0] {
 			parts = translated.messageParts()
+			htmlParts = len(translated.Parts) > 0
 			payload.TranslatedCard = parts[0]
 		}
 	}
@@ -1370,7 +1445,7 @@ func (a *App) deliverTelegramMessage(ctx context.Context, settings telegramSetti
 			"text":                     part,
 			"disable_web_page_preview": true,
 		}
-		if telegramLooksLikeHTML(part) {
+		if htmlParts && telegramLooksLikeHTML(part) {
 			body["parse_mode"] = "HTML"
 		}
 		// 按钮只挂在第一条：预览 / 摘要 / 打开邮件。

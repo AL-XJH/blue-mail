@@ -951,8 +951,8 @@ func (a *App) handleTestSMTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	cfg.SMTPPort = strconv.Itoa(port)
-	to := normalizeEmail(req.To)
-	if to == "" || !strings.Contains(to, "@") {
+	to := strings.TrimSpace(req.To)
+	if !validRecipientAddress(to) {
 		badRequest(w, errors.New("收件邮箱无效"))
 		return
 	}

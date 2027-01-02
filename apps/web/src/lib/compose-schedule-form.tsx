@@ -55,9 +55,16 @@ export default function ScheduleForm({
     }
   }, [])
   const minimumSendAt = minimumSendTime(now)
-  const scheduledValue = retrying ? initial.value : value
   const scheduledInstant = retrying ? initial.instant : presetInstant
+  const scheduledValue =
+    scheduledInstant === undefined ? value : localMinute(new Date(scheduledInstant))
   const feedback = scheduledTimeFeedback(scheduledValue, now, scheduledInstant)
+  const selectedPreset = scheduledSendPresets.find((preset) => preset.label === presetLabel)
+  // 日历预设跨日或跨周后可能已改变含义，只清除选中提示，保留原发送时间。
+  const activePresetLabel =
+    selectedPreset && (presetInstant !== undefined || selectedPreset.resolve(now).value === value)
+      ? presetLabel
+      : ""
 
   function submit(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault()
@@ -81,8 +88,8 @@ export default function ScheduleForm({
               type="button"
               key={preset.label}
               disabled={pending}
-              aria-pressed={presetLabel === preset.label}
-              variant={presetLabel === preset.label ? "secondary" : "outline"}
+              aria-pressed={activePresetLabel === preset.label}
+              variant={activePresetLabel === preset.label ? "secondary" : "outline"}
               size="lg"
               className="group min-w-0 justify-start px-2 tabular-nums aria-pressed:border-brand/40 aria-pressed:bg-brand-soft aria-pressed:text-brand-strong sm:px-3"
               onClick={() => {
@@ -94,7 +101,7 @@ export default function ScheduleForm({
                 setPresetLabel(preset.label)
               }}
             >
-              {presetLabel === preset.label ? (
+              {activePresetLabel === preset.label ? (
                 <Check aria-hidden="true" className="text-icon-selected" />
               ) : (
                 <Clock3

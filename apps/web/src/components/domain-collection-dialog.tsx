@@ -6,6 +6,7 @@ import { uiText, useLanguage } from "@/lib/language"
 import { ApiError, errorMessage } from "@/lib/ui-errors"
 import { authSessionGeneration } from "@/lib/auth-session"
 import { refreshAfterWrite } from "@/lib/query-cache"
+import { usePageVisible } from "@/hooks/use-page-visible"
 import { cn, isComposing } from "@/lib/utils"
 import { ActionLabel } from "@/components/action-label"
 import {
@@ -383,38 +384,44 @@ function CollectionForm({
 // 先由后端按目标和状态筛选。全站最近 100 条可能都是其他邮箱或已完成的投递。
 const DeliveryJobs = memo(function DeliveryJobs({ mailboxId }: { mailboxId: string }) {
   useLanguage()
-  const failed = useQuery({
-    queryKey: ["local-delivery-jobs", mailboxId, "failed"],
-    queryFn: ({ signal }) => adminApi.localDeliveryJobs(mailboxId, "failed", signal),
+  const visible = usePageVisible()
+  const status = useQuery({
+    queryKey: ["local-delivery-jobs", mailboxId, "snapshot"],
+    queryFn: async ({ signal }) => {
+      // 待处理先读，失败后读，任务转为失败时至少出现在其中一份结果中。
+      const pending = await adminApi.localDeliveryJobs(mailboxId, "pending", signal)
+      const failed = await adminApi.localDeliveryJobs(mailboxId, "failed", signal)
+      return { pending, failed }
+    },
     staleTime: 0,
+    refetchOnWindowFocus: true,
+    refetchInterval: (query) =>
+      visible && (query.state.data?.pending.items.length || query.state.data?.pending.hasMore)
+        ? 5000
+        : false,
   })
-  const pending = useQuery({
-    queryKey: ["local-delivery-jobs", mailboxId, "pending"],
-    queryFn: ({ signal }) => adminApi.localDeliveryJobs(mailboxId, "pending", signal),
-    staleTime: 0,
-  })
-  if (failed.isError || pending.isError)
+  if (status.isError)
     return (
       <AdminRetryAlert
-        aria-busy={failed.isFetching || pending.isFetching}
-        disabled={failed.isFetching || pending.isFetching}
+        aria-busy={status.isFetching}
+        disabled={status.isFetching}
         onClick={() => {
-          void failed.refetch()
-          void pending.refetch()
+          void status.refetch()
         }}
       >
         {uiText("无法加载本地投递状态")}
       </AdminRetryAlert>
     )
-  if (!failed.data || !pending.data) return null
+  if (!status.data) return null
+  const { failed, pending } = status.data
   // 两次读取之间任务可能从投递中转为失败，优先显示终态。
-  const failedIds = new Set(failed.data.items.map((job) => job.id))
-  const jobs = [...failed.data.items, ...pending.data.items.filter((job) => !failedIds.has(job.id))]
+  const failedIds = new Set(failed.items.map((job) => job.id))
+  const jobs = [...failed.items, ...pending.items.filter((job) => !failedIds.has(job.id))]
   if (!jobs.length) return null
   return (
     <section className="space-y-2 rounded-lg border border-border/70 bg-muted/40 p-3">
       <h3 className="text-sm font-medium">{uiText("本地投递任务")}</h3>
-      {(failed.data.hasMore || pending.data.hasMore) && (
+      {(failed.hasMore || pending.hasMore) && (
         <p className="text-xs text-muted-foreground">{uiText("失败和待处理任务各显示最近 5 条")}</p>
       )}
       {jobs.map((job) => (

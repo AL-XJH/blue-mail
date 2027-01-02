@@ -13,11 +13,8 @@
  * 非拉丁文字是否占优。
  */
 
+const ANGLED_URL = /<https?:\/\/[^\s<>\u2e80-\u9fff\uf900-\ufaff\ufe30-\ufe4f\uff00-\uffef]+>/gi
 const NON_PROSE_PATTERNS: RegExp[] = [
-  // URL 只按 ASCII 字符匹配，遇到中文或全角标点立即停止，避免吞掉紧邻链接的正文。
-  /<https?:\/\/[^\s<>\u2e80-\u9fff\uf900-\ufaff\ufe30-\ufe4f\uff00-\uffef]+>/gi, // 纯文本邮件里的 <https://...>
-  /https?:\/\/[^\s<>\u2e80-\u9fff\uf900-\ufaff\ufe30-\ufe4f\uff00-\uffef]+/gi, // 裸链接
-  /\bwww\.[^\s<>\u2e80-\u9fff\uf900-\ufaff\ufe30-\ufe4f\uff00-\uffef]+/gi,
   /\b[\w.+-]+@[\w.-]+\.[a-z]{2,}\b/gi, // 邮箱地址
   /\b(?=[a-z0-9+/]*\d)[a-z0-9+/]{24,}={0,2}\b/gi, // base64 片段、追踪令牌（必须含数字，避免误删超长英文单词）
   /\bcid:[^\s"'<>]+/gi, // 内嵌图片引用
@@ -25,15 +22,48 @@ const NON_PROSE_PATTERNS: RegExp[] = [
 
 const TRANSLATION_SAMPLE_CHARS = 6000
 
-// 假名单独计数（含片假名长音符 ー，它是 Common 脚本，不算进 Unicode 的 Kana）。
-const KANA_PATTERN = /[\u3040-\u30ff\u31f0-\u31ff\uff66-\uff9f]/g
+// 只统计假名字母；长音符在有假名字母时计入，间隔点等标点不参与。
+const KANA_PATTERN = /(?=\p{L})[\p{Script=Hiragana}\p{Script=Katakana}]/gu
+const KANA_LONG_SOUND = /[\u30fc\uff70]/g
 const SCRIPT_HAN = /\p{Script=Han}/gu
 const SCRIPT_HANGUL = /\p{Script=Hangul}/gu
 const SCRIPT_LATIN = /\p{Script=Latin}/gu
 const ALL_LETTERS = /\p{L}/gu
 
+function stripBareUrls(value: string) {
+  const starts = /https?:\/\/|\bwww\./gi
+  const delimiters = /[\s<>()[\]{}\u2e80-\u9fff\uf900-\ufaff\ufe30-\ufe4f\uff00-\uffef]/g
+  let offset = 0
+  const parts: string[] = []
+  for (let start = starts.exec(value); start; start = starts.exec(value)) {
+    const closing: string[] = []
+    let end = value.length
+    delimiters.lastIndex = starts.lastIndex
+    for (let delimiter = delimiters.exec(value); delimiter; delimiter = delimiters.exec(value)) {
+      const character = delimiter[0]
+      const opening = "([{".indexOf(character)
+      if (opening >= 0) {
+        closing.push(")]}"[opening])
+        continue
+      }
+      if (closing.length && character === closing[closing.length - 1]) {
+        closing.pop()
+        continue
+      }
+      // 路径内配对括号属于网址；外层右括号及其后的正文留在样本中。
+      end = delimiter.index
+      break
+    }
+    parts.push(value.slice(offset, start.index), " ")
+    offset = end
+    starts.lastIndex = end
+  }
+  parts.push(value.slice(offset))
+  return parts.join("")
+}
+
 function stripNonProse(value: string): string {
-  let out = value
+  let out = stripBareUrls(value.replace(ANGLED_URL, " "))
   for (const pattern of NON_PROSE_PATTERNS) {
     out = out.replace(pattern, " ")
   }
@@ -52,7 +82,8 @@ type ProseScripts = {
 function countProseLetters(value: string): ProseScripts {
   const prose = stripNonProse(value)
   const han = (prose.match(SCRIPT_HAN) || []).length
-  const kana = (prose.match(KANA_PATTERN) || []).length
+  const kanaLetters = (prose.match(KANA_PATTERN) || []).length
+  const kana = kanaLetters ? kanaLetters + (prose.match(KANA_LONG_SOUND) || []).length : 0
   const hangul = (prose.match(SCRIPT_HANGUL) || []).length
   const latin = (prose.match(SCRIPT_LATIN) || []).length
   const letters = (prose.match(ALL_LETTERS) || []).length

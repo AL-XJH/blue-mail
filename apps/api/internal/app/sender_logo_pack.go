@@ -119,25 +119,63 @@ func (a *App) senderLogoDir() string {
 func (a *App) handleGetSenderLogoPack(w http.ResponseWriter, r *http.Request) {
 	dir := a.senderLogoDir()
 	status := logoPackStatus{Dir: dir, Source: logoPackManifestURL()}
+	err := readLogoPackStatus(&status)
+	if err != nil {
+		if a.log != nil {
+			a.log.Error("failed to read sender logo pack status", "error", err)
+		}
+		respondError(w, http.StatusInternalServerError, "failed to read sender logo pack status")
+		return
+	}
+	respondJSON(w, http.StatusOK, status)
+}
+
+func readLogoPackStatus(status *logoPackStatus) error {
 	logoPackFilesMu.RLock()
-	if dir != "" {
-		if entries, err := os.ReadDir(dir); err == nil {
-			for _, entry := range entries {
-				if entry.IsDir() || strings.HasPrefix(entry.Name(), ".") {
-					continue
-				}
-				status.Files++
+	defer logoPackFilesMu.RUnlock()
+	if status.Dir == "" {
+		return nil
+	}
+	dir, err := os.Open(status.Dir)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("read logo directory: %w", err)
+	}
+	defer dir.Close()
+	files := 0
+	for {
+		entries, err := dir.ReadDir(256)
+		if err != nil && !errors.Is(err, io.EOF) {
+			return fmt.Errorf("read logo directory: %w", err)
+		}
+		for _, entry := range entries {
+			if !entry.IsDir() && !strings.HasPrefix(entry.Name(), ".") {
+				files++
 			}
 		}
-		if data, err := os.ReadFile(filepath.Join(dir, logoPackMetaFile)); err == nil {
-			var meta installedLogoPack
-			if json.Unmarshal(data, &meta) == nil && meta.Version != "" {
-				status.Installed = &meta
-			}
+		if errors.Is(err, io.EOF) {
+			break
 		}
 	}
-	logoPackFilesMu.RUnlock()
-	respondJSON(w, http.StatusOK, status)
+	status.Files += files
+	data, err := os.ReadFile(filepath.Join(status.Dir, logoPackMetaFile))
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("read logo pack metadata: %w", err)
+	}
+	var meta installedLogoPack
+	if err := json.Unmarshal(data, &meta); err != nil {
+		return fmt.Errorf("decode logo pack metadata: %w", err)
+	}
+	if strings.TrimSpace(meta.Version) == "" {
+		return errors.New("logo pack metadata has no version")
+	}
+	status.Installed = &meta
+	return nil
 }
 
 func (a *App) handleUpdateSenderLogoPack(w http.ResponseWriter, r *http.Request) {

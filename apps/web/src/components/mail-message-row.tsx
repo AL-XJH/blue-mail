@@ -5,6 +5,7 @@ import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Checkbox } from "@/components/ui/checkbox"
 import { toast } from "@/hooks/use-toast"
+import { useLocalDateContext } from "@/hooks/use-local-date-context"
 import type { MailLabel, MailMessage } from "@/lib/api-types"
 import {
   focusMailSearch,
@@ -19,14 +20,15 @@ import {
   isTouchContextMenu,
   type MailContextTrigger,
 } from "@/lib/mail-context-trigger"
-import { labelDotColor, senderDisplayName, senderTitle } from "@/lib/mail-format"
+import { labelDotColor, senderPresentation } from "@/lib/mail-format"
 import { mailRowSelectionAction } from "@/lib/mail-selection"
 import { mailListPatterns, senderSearchQuery } from "@/lib/mail-search"
 
-import { cn, formatDate, formatListDate } from "@/lib/utils"
+import { cn, formatDate, formatDateTime, formatListDate } from "@/lib/utils"
 import { extractVerificationCode } from "@/lib/verification-code"
 
 let graphemes: Intl.Segmenter | undefined
+const numericPatterns = new WeakMap<RegExp, string | null>()
 
 // 摘要只有一行，把靠后的首次命中移到可见区域。按字素边界截取，避免拆开表情和组合字符。
 function snippetPrefix(prefix: string) {
@@ -41,21 +43,31 @@ function snippetPrefix(prefix: string) {
 
 function highlightMatches(text: string, pattern?: RegExp, preview = false) {
   if (!text || !pattern) return text
+  let digits = numericPatterns.get(pattern)
+  if (digits === undefined) {
+    digits = pattern.flags === "giu" && /^[0-9]+$/.test(pattern.source) ? pattern.source : null
+    numericPatterns.set(pattern, digits)
+  }
+  // 只有单个数字字面量可以跳过正则，非零起点仍沿用 matchAll 的语义。
+  const literal = pattern.lastIndex === 0 ? digits : null
+  const matches = literal ? undefined : text.matchAll(pattern)
   const parts: React.ReactNode[] = []
   let offset = 0
-  for (const match of text.matchAll(pattern)) {
+  for (;;) {
+    const match = matches?.next().value
+    const index = literal ? text.indexOf(literal, offset) : (match?.index ?? -1)
+    if (index < 0) break
+    const value = literal ?? match![0]
     parts.push(
-      preview && !offset
-        ? snippetPrefix(text.slice(0, match.index))
-        : text.slice(offset, match.index),
+      preview && !offset ? snippetPrefix(text.slice(0, index)) : text.slice(offset, index),
       <mark
-        key={match.index}
+        key={index}
         className="rounded-sm bg-amber-200 text-amber-950 dark:bg-amber-400/30 dark:text-amber-100"
       >
-        {match[0]}
+        {value}
       </mark>
     )
-    offset = match.index + match[0].length
+    offset = index + value.length
     // 单字符搜索也不能让一个超长邮件头生成大量节点。
     if (parts.length >= 40) break
   }
@@ -65,7 +77,10 @@ function highlightMatches(text: string, pattern?: RegExp, preview = false) {
 }
 
 // 发送任务的首列展示收件人。这个标签仅用于列表，不属于邮件的 From 头。
-export type MessageRowData = MailMessage & { recipientLabel?: string }
+export type MessageRowData = MailMessage & {
+  recipientLabel?: string
+  scheduledSnippetAt?: string
+}
 
 type MessageRowProps = {
   patterns?: ReturnType<typeof mailListPatterns>
@@ -85,10 +100,15 @@ type MessageRowProps = {
 
 // 长按菜单：计时器到点后置 fired，由随后的合成 click 消费，避免长按松手
 // 同时触发「打开邮件」。
-function useLongPressMenu(onLongPress?: (x: number, y: number) => void) {
+function useLongPressMenu(message: MessageRowData, onLongPress?: (x: number, y: number) => void) {
   const timer = React.useRef<number | undefined>(undefined)
   const origin = React.useRef({ x: 0, y: 0 })
   const fired = React.useRef(false)
+  const latest = React.useRef(onLongPress)
+  const enabled = !!onLongPress
+  React.useLayoutEffect(() => {
+    latest.current = onLongPress
+  }, [onLongPress])
   const clear = () => {
     if (timer.current !== undefined) window.clearTimeout(timer.current)
     timer.current = undefined
@@ -100,11 +120,18 @@ function useLongPressMenu(onLongPress?: (x: number, y: number) => void) {
       if (timer.current !== undefined) fired.current = true
       clear()
     },
-    [onLongPress]
+    [
+      message.id,
+      message.mailboxId,
+      message.externalAccountId,
+      message.folderId,
+      message.folder,
+      enabled,
+    ]
   )
   return {
     handlesContextMenu: (event: React.MouseEvent) =>
-      !!onLongPress && isTouchContextMenu(event, timer.current !== undefined || fired.current),
+      enabled && isTouchContextMenu(event, timer.current !== undefined || fired.current),
     handlers: {
       onTouchStart: (event: React.TouchEvent) => {
         // 第二根手指落下（双指缩放/双指点击）要取消尚未触发的长按计时器，
@@ -114,7 +141,7 @@ function useLongPressMenu(onLongPress?: (x: number, y: number) => void) {
           clear()
           return
         }
-        if (!onLongPress) return
+        if (!enabled) return
         const target = event.target instanceof Element ? event.target : null
         if (target?.closest("button,a,input,textarea,[role=menu]")) return
         clear()
@@ -127,7 +154,7 @@ function useLongPressMenu(onLongPress?: (x: number, y: number) => void) {
           fired.current = true
           // inert 阻止新手势，但不会取消搜索开始前已排队的计时器。
           if (!row.isConnected || row.closest("[inert]")) return
-          onLongPress(origin.current.x, origin.current.y)
+          latest.current?.(origin.current.x, origin.current.y)
         }, 500)
       },
       onTouchMove: (event: React.TouchEvent) => {
@@ -165,13 +192,16 @@ function useLongPressMenu(onLongPress?: (x: number, y: number) => void) {
 
 function rowContact(message: MessageRowData, pattern?: RegExp) {
   if (message.recipientLabel) {
-    return { name: message.recipientLabel, title: message.recipientLabel }
+    return { name: message.recipientLabel, title: message.recipientLabel, unmatched: false }
   }
-  const name = senderDisplayName(message)
-  const address = pattern && name.search(pattern) < 0 ? senderSearchQuery(message.from) : undefined
+  const { name, title } = senderPresentation(message)
+  const nameMissed = Boolean(pattern && name.search(pattern) < 0)
+  const address = nameMissed ? senderSearchQuery(message.from) : undefined
+  const matchingAddress = address && pattern && address.search(pattern) >= 0 ? address : undefined
   return {
-    name: address && pattern && address.search(pattern) >= 0 ? address : name,
-    title: senderTitle(message),
+    name: matchingAddress || name,
+    title,
+    unmatched: nameMissed && !matchingAddress,
   }
 }
 
@@ -181,9 +211,14 @@ function useRowDerived(message: MessageRowData, pattern?: RegExp) {
   const visibleLabels = (message.labels || []).slice(0, 2)
   const hiddenLabelCount = Math.max((message.labels?.length || 0) - visibleLabels.length, 0)
   const readStateLabel = message.isRead ? uiText("已读") : uiText("未读")
+  const snippet =
+    message.scheduledSnippetAt !== undefined
+      ? uiText("计划发送：{0}", [formatDateTime(message.scheduledSnippetAt)])
+      : message.snippet
   const verificationCode =
-    message.verificationCode || extractVerificationCode(message.subject, message.snippet)
+    message.verificationCode || extractVerificationCode(message.subject, snippet)
   return {
+    snippet,
     visibleLabels,
     hiddenLabelCount,
     contact: rowContact(message, pattern),
@@ -195,6 +230,7 @@ function useRowDerived(message: MessageRowData, pattern?: RegExp) {
 // 行交互（长按菜单、键盘打开）桌面与手机共用，避免两处守卫逻辑漂移。
 function useRowInteraction(
   {
+    message,
     checked,
     onCheckedChange,
     rangeEnabled,
@@ -204,22 +240,26 @@ function useRowInteraction(
     onContextMenu,
     onLongPress,
   }: MessageRowProps,
-  ariaLabel: string
+  ariaLabel: string,
+  singleKeys: boolean
 ) {
   const selectable = canOrganize && rangeEnabled
 
-  const longPress = useLongPressMenu(onLongPress)
-  const singleKeys = useSingleKeys()
+  const longPress = useLongPressMenu(message, onLongPress)
   const navigationKeys = "ArrowUp ArrowDown Home End" + (singleKeys ? " /" : "")
   return {
     role: "button" as const,
     tabIndex: 0,
     "aria-label": selectable && checked ? uiText("已选择") + " " + ariaLabel : ariaLabel,
     "aria-keyshortcuts":
-      selectable && !selectionDisabled ? navigationKeys + " X Shift+X Shift+Space" : navigationKeys,
+      selectable && !selectionDisabled
+        ? navigationKeys + (singleKeys ? " X" : "") + " Shift+X Shift+Space"
+        : navigationKeys,
     "aria-description":
       selectable && !selectionDisabled
-        ? uiText(checked ? "已选择，按 X 取消选择" : "按 X 选择，按 Shift+空格连续选择")
+        ? singleKeys
+          ? uiText(checked ? "已选择，按 X 取消选择" : "按 X 选择，按 Shift+空格连续选择")
+          : uiText("按住 Shift 连续选择邮件")
         : undefined,
 
     ...longPress.handlers,
@@ -253,6 +293,7 @@ function useRowInteraction(
       }
       const action = selectable && mailRowSelectionAction(event)
       if (action) {
+        if (action === "toggle" && !singleKeys) return
         event.preventDefault()
         if (!event.repeat && !selectionDisabled) onCheckedChange(!checked, action === "range")
         return
@@ -304,12 +345,14 @@ function useRowInteraction(
 
 function MessageCheckbox({
   checked,
+  singleKeys,
   rangeEnabled,
   selectionDisabled,
   onCheckedChange,
   className,
 }: Pick<MessageRowProps, "checked" | "rangeEnabled" | "selectionDisabled" | "onCheckedChange"> & {
   className: string
+  singleKeys: boolean
 }) {
   return (
     <Checkbox
@@ -317,7 +360,10 @@ function MessageCheckbox({
       disabled={selectionDisabled}
       title={
         rangeEnabled
-          ? uiText("选择邮件") + " (X) · " + uiText("按住 Shift 连续选择邮件")
+          ? uiText("选择邮件") +
+            (singleKeys ? " (X)" : "") +
+            " · " +
+            uiText("按住 Shift 连续选择邮件")
           : undefined
       }
 
@@ -343,7 +389,7 @@ function MessageCheckbox({
   )
 }
 
-function MessageStarButton({
+const MessageStarButton = React.memo(function MessageStarButton({
   starred,
   onStar,
   compact = false,
@@ -375,13 +421,16 @@ function MessageStarButton({
       <Star aria-hidden="true" className={starred ? "mail-star-active" : undefined} />
     </Button>
   )
-}
+})
 
 function rowSurface(active: boolean, checked: boolean) {
   if (active) return "bg-brand-soft"
   if (checked) return "bg-brand-soft/70 hover:bg-brand-soft"
   return "bg-card hover:bg-accent/70"
 }
+
+const unreadDotClass =
+  "after:pointer-events-none after:absolute after:left-1/2 after:top-1/2 after:size-1.5 after:-translate-x-1/2 after:-translate-y-1/2 after:rounded-full after:transition-colors after:content-['']"
 
 export function CompactMessageRow({
   message,
@@ -398,9 +447,17 @@ export function CompactMessageRow({
   onLongPress,
   selectionDisabled,
 }: MessageRowProps) {
-  const { visibleLabels, hiddenLabelCount, contact, readStateLabel, verificationCode } =
-    useRowDerived(message, patterns?.sender)
-  const snippet = highlightMatches(message.snippet, patterns?.snippet, true)
+  const {
+    snippet: snippetText,
+    visibleLabels,
+    hiddenLabelCount,
+    contact,
+    readStateLabel,
+    verificationCode,
+  } = useRowDerived(message, patterns?.sender)
+  const receivedAtLabel = formatDate(message.receivedAt)
+  const snippet = highlightMatches(snippetText, patterns?.snippet, true)
+  const singleKeys = useSingleKeys()
   const rowInteraction = useRowInteraction(
     {
       message,
@@ -414,7 +471,8 @@ export function CompactMessageRow({
       onContextMenu,
       onLongPress,
     },
-    `${contact.name} ${message.subject} ${readStateLabel}`.trim()
+    `${contact.name} ${message.subject} ${readStateLabel}`.trim(),
+    singleKeys
   )
 
   return (
@@ -428,30 +486,26 @@ export function CompactMessageRow({
       )}
     >
       <div className="flex gap-3 @xl/mail:contents">
-        <div className="relative flex min-h-4 w-4 shrink-0 flex-col items-center self-stretch @xl/mail:self-center">
+        <div
+          className={cn(
+            "relative flex min-h-4 w-4 shrink-0 flex-col items-center self-stretch @xl/mail:self-center",
+            unreadDotClass,
+            message.isRead
+              ? "after:bg-transparent"
+              : "after:bg-brand after:ring-2 after:ring-brand/10",
+            canOrganize && "@xl/mail:after:left-[calc(100%+10px)]"
+          )}
+        >
           {canOrganize && (
             <MessageCheckbox
               checked={checked}
+              singleKeys={singleKeys}
               rangeEnabled={rangeEnabled}
               selectionDisabled={selectionDisabled}
               onCheckedChange={onCheckedChange}
               className="mt-0.5 shrink-0 @xl/mail:mt-0"
             />
           )}
-          <span
-            className={cn(
-              "pointer-events-none absolute left-1/2 top-1/2 flex h-4 w-4 -translate-x-1/2 -translate-y-1/2 items-center justify-center",
-              canOrganize && "@xl/mail:left-[calc(100%+10px)]"
-            )}
-            aria-hidden="true"
-          >
-            <span
-              className={cn(
-                "h-1.5 w-1.5 rounded-full transition-colors",
-                message.isRead ? "bg-transparent" : "bg-brand ring-2 ring-brand/10"
-              )}
-            />
-          </span>
         </div>
         <div className="min-w-0 flex-1 @xl/mail:contents">
           <div className="flex min-w-0 items-center justify-between gap-2 @xl/mail:block">
@@ -462,7 +516,7 @@ export function CompactMessageRow({
               )}
               title={contact.title}
             >
-              {highlightMatches(contact.name, patterns?.sender)}
+              {contact.unmatched ? contact.name : highlightMatches(contact.name, patterns?.sender)}
             </div>
             <div className="flex shrink-0 items-center gap-1 @xl/mail:hidden">
               <span
@@ -471,7 +525,7 @@ export function CompactMessageRow({
                   message.isRead ? "text-muted-foreground" : "font-medium text-brand-strong"
                 )}
               >
-                {formatDate(message.receivedAt)}
+                {receivedAtLabel}
               </span>
               {onStar && <MessageStarButton compact starred={message.isStarred} onStar={onStar} />}
             </div>
@@ -496,7 +550,7 @@ export function CompactMessageRow({
               {verificationCode && (
                 <VerificationCodeChip key={verificationCode} code={verificationCode} />
               )}
-              {message.snippet && (
+              {snippetText && (
                 <span
                   className={cn(
                     "hidden min-w-0 flex-1 truncate text-[13px] text-muted-foreground @xl/mail:block",
@@ -507,47 +561,53 @@ export function CompactMessageRow({
                 </span>
               )}
             </span>
-            <div className="flex min-w-0 max-w-full flex-wrap items-center gap-1 empty:hidden">
-              {message.mailboxAddress && (
-                <span
-                  className="max-w-32 truncate rounded bg-muted px-1.5 py-0.5 text-[11px] text-muted-foreground"
-                  title={message.mailboxAddress}
-                >
-                  {message.mailboxAddress}
-                </span>
-              )}
-              {(message.threadCount || 0) > 1 && (
-                <Badge
-                  variant="outline"
-                  className="h-5 shrink-0 rounded-md px-1.5 text-[11px] font-normal text-muted-foreground"
-                  title={uiText("会话邮件数")}
-                >
-                  {uiText("会话 {0} 封", [message.threadCount || 0])}
-                </Badge>
-              )}
-              {scheduled && (
-                <Badge
-                  variant="warning"
-                  className="h-5 shrink-0 rounded-md px-1.5 text-[11px] font-normal"
-                >
-                  {uiText("已定时")}
-                </Badge>
-              )}
-              {visibleLabels.map((label) => (
-                <MailLabelBadge key={label.id} label={label} />
-              ))}
-              {hiddenLabelCount > 0 && (
-                <Badge
-                  variant="outline"
-                  className="h-5 shrink-0 rounded-md px-1.5 text-[11px] font-normal text-muted-foreground"
-                >
-                  +{uiText("{0}", [hiddenLabelCount])}
-                </Badge>
-              )}
-            </div>
+            {(!!message.mailboxAddress ||
+              (message.threadCount || 0) > 1 ||
+              scheduled ||
+              visibleLabels.length > 0 ||
+              hiddenLabelCount > 0) && (
+              <div className="flex min-w-0 max-w-full flex-wrap items-center gap-1 empty:hidden">
+                {message.mailboxAddress && (
+                  <span
+                    className="max-w-32 truncate rounded bg-muted px-1.5 py-0.5 text-[11px] text-muted-foreground"
+                    title={message.mailboxAddress}
+                  >
+                    {message.mailboxAddress}
+                  </span>
+                )}
+                {(message.threadCount || 0) > 1 && (
+                  <Badge
+                    variant="outline"
+                    className="h-5 shrink-0 rounded-md px-1.5 text-[11px] font-normal text-muted-foreground"
+                    title={uiText("会话邮件数")}
+                  >
+                    {uiText("会话 {0} 封", [message.threadCount || 0])}
+                  </Badge>
+                )}
+                {scheduled && (
+                  <Badge
+                    variant="warning"
+                    className="h-5 shrink-0 rounded-md px-1.5 text-[11px] font-normal"
+                  >
+                    {uiText("已定时")}
+                  </Badge>
+                )}
+                {visibleLabels.map((label) => (
+                  <MailLabelBadge key={label.id} label={label} />
+                ))}
+                {hiddenLabelCount > 0 && (
+                  <Badge
+                    variant="outline"
+                    className="h-5 shrink-0 rounded-md px-1.5 text-[11px] font-normal text-muted-foreground"
+                  >
+                    +{uiText("{0}", [hiddenLabelCount])}
+                  </Badge>
+                )}
+              </div>
+            )}
           </div>
           <div className="mt-1.5 flex min-h-5 items-center gap-2 text-[13px] text-muted-foreground empty:hidden @xl/mail:hidden">
-            {message.snippet && <span className="min-w-0 flex-1 truncate">{snippet}</span>}
+            {snippetText && <span className="min-w-0 flex-1 truncate">{snippet}</span>}
           </div>
         </div>
       </div>
@@ -558,7 +618,7 @@ export function CompactMessageRow({
             message.isRead ? "text-muted-foreground" : "font-medium text-brand-strong"
           )}
         >
-          {formatDate(message.receivedAt)}
+          {receivedAtLabel}
         </div>
         {onStar && <MessageStarButton compact starred={message.isStarred} onStar={onStar} />}
       </div>
@@ -631,8 +691,9 @@ export function MessageRow({
   onLongPress,
   selectionDisabled,
 }: MessageRowProps) {
-  const { visibleLabels, hiddenLabelCount, contact, readStateLabel, verificationCode } =
+  const { snippet, visibleLabels, hiddenLabelCount, contact, readStateLabel, verificationCode } =
     useRowDerived(message, patterns?.sender)
+  const singleKeys = useSingleKeys()
   const rowInteraction = useRowInteraction(
     {
       message,
@@ -646,7 +707,8 @@ export function MessageRow({
       onContextMenu,
       onLongPress,
     },
-    `${contact.name} ${message.subject} ${readStateLabel}`.trim()
+    `${contact.name} ${message.subject} ${readStateLabel}`.trim(),
+    singleKeys
   )
 
   return (
@@ -661,10 +723,19 @@ export function MessageRow({
       )}
     >
       <div className="relative z-10 flex items-start gap-2 @xs/mail:gap-3">
-        <div className="relative flex min-h-4 w-4 shrink-0 flex-col items-center self-stretch pt-0.5">
+        <div
+          className={cn(
+            "relative flex min-h-4 w-4 shrink-0 flex-col items-center self-stretch pt-0.5",
+            unreadDotClass,
+            message.isRead
+              ? "after:bg-transparent"
+              : "after:bg-brand after:ring-2 after:ring-brand/10"
+          )}
+        >
           {canOrganize && (
             <MessageCheckbox
               checked={checked}
+              singleKeys={singleKeys}
               rangeEnabled={rangeEnabled}
               selectionDisabled={selectionDisabled}
               onCheckedChange={onCheckedChange}
@@ -676,17 +747,6 @@ export function MessageRow({
               )}
             />
           )}
-          <span
-            className="pointer-events-none absolute left-1/2 top-1/2 flex h-4 w-4 -translate-x-1/2 -translate-y-1/2 items-center justify-center"
-            aria-hidden="true"
-          >
-            <span
-              className={cn(
-                "h-1.5 w-1.5 rounded-full transition-colors",
-                message.isRead ? "bg-transparent" : "bg-brand ring-2 ring-brand/10"
-              )}
-            />
-          </span>
         </div>
         <div className="min-w-0 flex-1">
           <div className="mb-1 flex flex-wrap items-center justify-between gap-x-1.5 gap-y-1">
@@ -700,7 +760,9 @@ export function MessageRow({
                 )}
                 title={contact.title}
               >
-                {highlightMatches(contact.name, patterns?.sender)}
+                {contact.unmatched
+                  ? contact.name
+                  : highlightMatches(contact.name, patterns?.sender)}
               </span>
               {message.hasAttachments && (
                 <Paperclip className="size-3.5 shrink-0 text-icon-muted" />
@@ -736,30 +798,32 @@ export function MessageRow({
               {verificationCode && (
                 <VerificationCodeChip key={verificationCode} code={verificationCode} />
               )}
-              {message.snippet && (
+              {snippet && (
                 <span className="min-w-0 truncate">
-                  {highlightMatches(message.snippet, patterns?.snippet, true)}
+                  {highlightMatches(snippet, patterns?.snippet, true)}
                 </span>
               )}
             </div>
-            <div className="flex min-w-0 max-w-full flex-wrap items-center gap-1 empty:hidden">
-              {message.mailboxAddress && (
-                <span
-                  className="max-w-32 truncate rounded bg-muted px-1.5 py-0.5 text-[11px] text-muted-foreground"
-                  title={message.mailboxAddress}
-                >
-                  {message.mailboxAddress}
-                </span>
-              )}
-              {visibleLabels.map((label) => (
-                <MailLabelBadge key={label.id} label={label} />
-              ))}
-              {hiddenLabelCount > 0 && (
-                <span className="text-[11px] text-muted-foreground">
-                  +{uiText("{0}", [hiddenLabelCount])}
-                </span>
-              )}
-            </div>
+            {(!!message.mailboxAddress || visibleLabels.length > 0 || hiddenLabelCount > 0) && (
+              <div className="flex min-w-0 max-w-full flex-wrap items-center gap-1 empty:hidden">
+                {message.mailboxAddress && (
+                  <span
+                    className="max-w-32 truncate rounded bg-muted px-1.5 py-0.5 text-[11px] text-muted-foreground"
+                    title={message.mailboxAddress}
+                  >
+                    {message.mailboxAddress}
+                  </span>
+                )}
+                {visibleLabels.map((label) => (
+                  <MailLabelBadge key={label.id} label={label} />
+                ))}
+                {hiddenLabelCount > 0 && (
+                  <span className="text-[11px] text-muted-foreground">
+                    +{uiText("{0}", [hiddenLabelCount])}
+                  </span>
+                )}
+              </div>
+            )}
           </div>
         </div>
       </div>
@@ -767,7 +831,7 @@ export function MessageRow({
   )
 }
 
-function MailLabelBadge({ label }: { label: MailLabel }) {
+const MailLabelBadge = React.memo(function MailLabelBadge({ label }: { label: MailLabel }) {
   useUiLanguage()
 
   return (
@@ -783,7 +847,7 @@ function MailLabelBadge({ label }: { label: MailLabel }) {
       <span className="max-w-20 truncate">{label.name}</span>
     </Badge>
   )
-}
+})
 
 type RowActions = {
   onToggleSelected: (id: string, checked: boolean, extend: boolean) => void
@@ -829,8 +893,7 @@ export function MessageRows({
   React.useLayoutEffect(() => {
     handlers.current = actions
   })
-  // 跨天后需要重新计算“昨天”和当天时间。
-  const today = new Date().toDateString()
+  const today = useLocalDateContext()
   return React.useMemo(() => {
     const checked = new Set(selectedIds)
     return messages.map((message) => (
@@ -892,6 +955,7 @@ const ListMessageRow = React.memo(function ListMessageRow({
   today: string
   handlers: React.RefObject<RowActions>
 }) {
+  const onStar = React.useCallback(() => handlers.current.onStar?.(message), [handlers, message])
   const Row = compact ? CompactMessageRow : MessageRow
   return (
     <Row
@@ -911,7 +975,7 @@ const ListMessageRow = React.memo(function ListMessageRow({
       onLongPress={
         canLongPress ? (x, y) => handlers.current.onLongPressMenu?.(x, y, message) : undefined
       }
-      onStar={canStar ? () => handlers.current.onStar?.(message) : undefined}
+      onStar={canStar ? onStar : undefined}
     />
   )
 })

@@ -511,9 +511,22 @@ func renderMailTemplate(tpl MailTemplate, data templateRenderData) MIMEMessage {
 		htmlReplacements = append(htmlReplacements, placeholder, escaped)
 	}
 	textReplacer := strings.NewReplacer(textReplacements...)
+	subject := normalizeMailSubject(textReplacer.Replace(tpl.Subject))
+	// Resolve the title once before inserting it into either body format.
+	// Replacer does not expand placeholders inside replacement values again.
+	if subject != data.Subject && (strings.Contains(tpl.BodyText, "{{subject}}") || strings.Contains(tpl.BodyHTML, "{{subject}}")) {
+		for i := 0; i < len(textReplacements); i += 2 {
+			if textReplacements[i] == "{{subject}}" {
+				textReplacements[i+1] = subject
+				htmlReplacements[i+1] = html.EscapeString(subject)
+				break
+			}
+		}
+		textReplacer = strings.NewReplacer(textReplacements...)
+	}
 	htmlReplacer := strings.NewReplacer(htmlReplacements...)
 	return MIMEMessage{
-		Subject: normalizeMailSubject(textReplacer.Replace(tpl.Subject)),
+		Subject: subject,
 		Text:    textReplacer.Replace(tpl.BodyText),
 		HTML:    htmlReplacer.Replace(tpl.BodyHTML),
 	}

@@ -36,7 +36,9 @@ func readContactUpload(w http.ResponseWriter, r *http.Request) (contactUpload, e
 	}
 	switch typ {
 	case "application/json":
-		if err := decodeJSONWithLimit(r, &upload, 2*maxContactImportBytes); err != nil {
+		// Each source byte may use a six-byte JSON escape. Leave room for
+		// the envelope, then apply the same decoded file limit as other inputs.
+		if err := decodeJSONWithLimit(r, &upload, 6*maxContactImportBytes+(64<<10)); err != nil {
 			return upload, err
 		}
 	case "multipart/form-data":
@@ -145,7 +147,7 @@ func (a *App) handleImportContacts(w http.ResponseWriter, r *http.Request) {
 	defer tx.Rollback()
 	var groups []contactGroup
 	if upload.GroupID != "" || b.memberships > 0 {
-		groups, _, err = a.loadContactGroups(r.Context(), tx, currentUser(r).ID, false)
+		groups, _, err = a.loadContactGroups(r.Context(), tx, currentUser(r).ID, "", nil)
 		if err != nil {
 			respondError(w, 500, "failed to load contact groups")
 			return

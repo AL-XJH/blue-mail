@@ -1,6 +1,7 @@
 package app
 
 import (
+	"database/sql"
 	"errors"
 	"net/http"
 	"slices"
@@ -18,8 +19,24 @@ func validContactGroupName(name string) bool {
 }
 
 func (a *App) handleContactGroups(w http.ResponseWriter, r *http.Request) {
-	groups, _, err := a.loadContactGroups(r.Context(), a.db, currentUser(r).ID, false)
+	var opts *sql.TxOptions
+	switch a.config().DBDriver {
+	case databaseDriverMySQL, databaseDriverPostgres:
+		opts = &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true}
+	}
+	tx, err := a.db.BeginTx(r.Context(), opts)
 	if err != nil {
+		respondError(w, 500, "failed to load contact groups")
+		return
+	}
+	defer tx.Rollback()
+	// Membership and live contact IDs must describe one committed state.
+	groups, _, err := a.loadContactGroups(r.Context(), tx, currentUser(r).ID, chi.URLParam(r, "id"), nil)
+	if err != nil {
+		respondError(w, 500, "failed to load contact groups")
+		return
+	}
+	if err := tx.Commit(); err != nil {
 		respondError(w, 500, "failed to load contact groups")
 		return
 	}
@@ -97,7 +114,7 @@ func (a *App) handleSaveContactGroup(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer tx.Rollback()
-	groups, owned, err := a.loadContactGroups(r.Context(), tx, currentUser(r).ID, true)
+	groups, owned, err := a.loadContactGroups(r.Context(), tx, currentUser(r).ID, "", slices.Concat(edit.ContactIDs, edit.Add, edit.Remove))
 	if err != nil {
 		respondError(w, 500, "failed to load contact groups")
 		return
@@ -138,7 +155,7 @@ func (a *App) handleDeleteContactGroup(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer tx.Rollback()
-	groups, _, err := a.loadContactGroups(r.Context(), tx, currentUser(r).ID, false)
+	groups, _, err := a.loadContactGroups(r.Context(), tx, currentUser(r).ID, "", nil)
 	if err != nil {
 		respondError(w, 500, "failed to load contact groups")
 		return

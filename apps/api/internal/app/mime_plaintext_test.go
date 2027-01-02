@@ -196,7 +196,7 @@ func TestPlainMailHTMLMixedReports(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if msg.BodyText != text || mailHTMLText(msg.BodyHTML, false) != normalizePlainBody(text) {
+	if msg.BodyText != text || mailHTMLText(msg.BodyHTML, false) != strings.ReplaceAll(text, "\r\n", "\n") {
 		t.Fatal("report changed plain text or the text extracted from HTML")
 	}
 	for _, html := range []string{body, msg.BodyHTML} {
@@ -230,7 +230,7 @@ func TestPlainMailHTMLMixedBlockLayout(t *testing.T) {
 		if strings.Count(clean, "margin: 0.18em 0") != 2 || strings.Count(clean, "background-color: rgba(") != 1 || strings.Contains(clean, "; color:") {
 			t.Errorf("expected separated blocks with inherited text color: %s", clean)
 		}
-		if mailHTMLText(clean, false) != normalizePlainBody(tc.text) {
+		if mailHTMLText(clean, false) != tc.text {
 			t.Fatalf("block layout changed plain text: %s", clean)
 		}
 	}
@@ -291,7 +291,7 @@ func TestPlainMailHTMLQuotedReplies(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if msg.BodyText != text || mailHTMLText(msg.BodyHTML, false) != normalizePlainBody(text) {
+	if msg.BodyText != text || mailHTMLText(msg.BodyHTML, false) != strings.ReplaceAll(text, "\r\n", "\n") {
 		t.Fatal("quoted lines changed after MIME round trip")
 	}
 	for _, html := range []string{body, msg.BodyHTML} {
@@ -331,7 +331,7 @@ func TestPlainMailHTMLReportDividers(t *testing.T) {
 	} {
 		text := "Hello\n\n" + report + "\n\n> Please confirm\nThanks!"
 		clean := strings.ReplaceAll(policy.Sanitize(plainMailHTML(text)), "<br/>", "<br>")
-		if strings.Count(clean, "ui-monospace") != 1 || !strings.Contains(clean, ">"+htmlEscape(report)+"</span>") || !strings.Contains(clean, "&gt; Please confirm</span>") || mailHTMLText(clean, false) != normalizePlainBody(text) {
+		if strings.Count(clean, "ui-monospace") != 1 || !strings.Contains(clean, ">"+htmlEscape(report)+"</span>") || !strings.Contains(clean, "&gt; Please confirm</span>") || mailHTMLText(clean, false) != text {
 			t.Errorf("report not isolated from prose and quote: %s", clean)
 		}
 	}
@@ -359,7 +359,7 @@ func TestPlainMailHTMLQuotedReports(t *testing.T) {
 		{"----- Original Message -----\n> Name\tQty\n> Tea\t12", ""},
 	} {
 		clean := policy.Sanitize(plainMailHTML(tc.text))
-		if strings.Count(clean, "ui-monospace") != 1 || mailHTMLText(clean, false) != normalizePlainBody(tc.text) {
+		if strings.Count(clean, "ui-monospace") != 1 || mailHTMLText(clean, false) != tc.text {
 			t.Fatalf("report typography or content changed: %s", clean)
 		}
 		if tc.edge == "" {
@@ -387,7 +387,7 @@ func TestPlainMailHTMLSignature(t *testing.T) {
 			t.Fatal(err)
 		}
 		clean := strings.ReplaceAll(a.policy.Sanitize(msg.BodyHTML), "<br/>", "<br>")
-		if msg.BodyText != text || mailHTMLText(clean, false) != normalizePlainBody(text) || strings.Contains(clean, "<img") {
+		if msg.BodyText != text || mailHTMLText(clean, false) != strings.ReplaceAll(text, "\r\n", "\n") || strings.Contains(clean, "<img") {
 			t.Fatalf("signature changed mail content: %s", clean)
 		}
 		// 报表、引文和签名可同向，单独检查最后一块。
@@ -413,7 +413,7 @@ func TestPlainMailHTMLSignatureBoundaries(t *testing.T) {
 		strings.Repeat("> quote\nreply\n", maxPlainMailBlocks) + "-- \nName",
 	} {
 		body := plainMailHTML(text)
-		if strings.Contains(body, "padding-top:") || strings.Count(body, "<span ") > maxPlainMailBlocks || mailHTMLText(body, false) != normalizePlainBody(text) {
+		if strings.Contains(body, "padding-top:") || strings.Count(body, "<span ") > maxPlainMailBlocks || mailHTMLText(body, false) != text {
 			t.Errorf("unexpected signature formatting: %s", body)
 		}
 	}

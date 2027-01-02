@@ -42,6 +42,10 @@ function summarizeRule(item: MailRule, addresses: ReadonlyMap<string, string>) {
 
 const rulesPerPage = 10
 
+function normalizeRuleSearch(value: string) {
+  return value.toLowerCase().trim().replace(/\s+/g, " ")
+}
+
 export function ProfileRuleList({
   items,
   mailboxes,
@@ -91,7 +95,8 @@ export function ProfileRuleList({
     [mailboxes]
   )
   const scope = addresses.has(mailboxId) ? mailboxId : ""
-  const searching = Boolean(query.trim())
+  const normalizedQuery = normalizeRuleSearch(query)
+  const searching = Boolean(normalizedQuery)
   // 普通浏览只展开当前页的嵌套条件。首次搜索再为全部规则建索引，细化关键词时复用。
   const searchText = React.useMemo(() => {
     if (!searching) return undefined
@@ -100,10 +105,10 @@ export function ProfileRuleList({
       return [item.name, conditions, actions].join("\n").toLowerCase()
     })
   }, [items, summaryFor, searching])
-  const filtering = Boolean(query || status || scope)
+  const filtering = Boolean(normalizedQuery || status || scope)
   const filtered = React.useMemo(() => {
     if (!filtering) return undefined
-    const terms = query.toLowerCase().match(/\S+/g) ?? []
+    const terms = normalizedQuery.split(" ")
     const indices: number[] = []
     items.forEach((item, index) => {
       // 全局规则也会作用于选中的邮箱。保留原序号，避免筛选后误读执行顺序。
@@ -115,7 +120,7 @@ export function ProfileRuleList({
         indices.push(index)
     })
     return indices
-  }, [filtering, items, query, scope, status, searchText])
+  }, [filtering, items, normalizedQuery, scope, status, searchText])
   const count = filtered?.length ?? items.length
   const pages = Math.max(1, Math.ceil(count / rulesPerPage))
   const currentPage = Math.min(page, pages)
@@ -165,8 +170,9 @@ export function ProfileRuleList({
                 placeholder={uiText("搜索名称、邮箱、条件或动作")}
                 value={query}
                 onChange={(e) => {
-                  setQuery(e.target.value)
-                  setPage(1)
+                  const value = e.target.value
+                  setQuery(value)
+                  if (normalizeRuleSearch(value) !== normalizedQuery) setPage(1)
                 }}
               />
               <NativeSelect

@@ -3,9 +3,13 @@ import { Palette } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { Dialog, DialogTrigger } from "@/components/ui/dialog"
 import { uiText, useLanguage } from "@/lib/language"
+import { createDialogModule } from "@/lib/dialog-module"
 import { getThemePreferences, syncThemePreferences, watchAppearance } from "@/lib/theme"
 
-const AppearancePickerContent = React.lazy(() => import("./appearance-picker-content"))
+const AppearancePickerContent = createDialogModule(
+  () => import("./appearance-picker-content"),
+  "主题外观"
+)
 
 export function AppearancePicker({ trigger }: { trigger?: React.ReactElement }) {
   useLanguage()

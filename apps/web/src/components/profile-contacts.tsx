@@ -19,6 +19,7 @@ import { Button } from "@/components/ui/button"
 import { contactProblems } from "@/lib/profile-contact-input"
 import { sameContact } from "@/lib/profile-contact"
 import { contactsToVCard, singleLineContactName } from "@/lib/contact-vcard"
+import { createDialogModule } from "@/lib/dialog-module"
 import { cn } from "@/lib/utils"
 import { PaginationBar } from "@/components/ui/pagination-bar"
 import { Checkbox } from "@/components/ui/checkbox"
@@ -42,7 +43,10 @@ import {
   profileActionIconClassName,
 } from "@/components/profile-fields"
 
-const ContactImport = React.lazy(() => import("@/components/profile-contact-import"))
+const ContactImport = createDialogModule(
+  () => import("@/components/profile-contact-import"),
+  "导入联系人"
+)
 const contactsPerPage = 50
 
 export default function ContactsSection({
@@ -102,15 +106,11 @@ export default function ContactsSection({
   React.useEffect(() => {
     if (!selected.length) setOnlySelected(false)
   }, [selected.length])
-  const selectedMatches = React.useMemo(
-    () =>
-      matches === items
-        ? selected
-        : selected.length
-          ? matches.filter((item) => selectedIds.has(item.id))
-          : [],
-    [matches, items, selected, selectedIds]
-  )
+  const selectedMatches = React.useMemo(() => {
+    if (matches === items) return selected
+    if (selected.length === items.length) return matches
+    return selected.length ? matches.filter((item) => selectedIds.has(item.id)) : []
+  }, [matches, items, selected, selectedIds])
   const visible = reviewing ? selectedMatches : matches
   const pages = Math.max(1, Math.ceil(visible.length / contactsPerPage))
   const currentPage = Math.min(page, pages)
@@ -129,10 +129,31 @@ export default function ContactsSection({
     })
   }, [])
   const selectPageId = React.useId()
+  const selectionList = React.useRef<HTMLDivElement>(null)
+  const selectionFocus = React.useRef<{ source: HTMLElement; nextId?: string } | null>(null)
+  React.useLayoutEffect(() => {
+    const request = selectionFocus.current
+    selectionFocus.current = null
+    if (!request || request.source.isConnected) return
+    if (document.activeElement && document.activeElement !== document.body) return
+    const next = Array.from(
+      selectionList.current?.querySelectorAll<HTMLElement>("[data-contact-id]") ?? []
+    ).find((element) => element.dataset.contactId === request.nextId)
+    const target = next ?? document.getElementById(selectPageId) ?? searchInput.current
+    target?.focus()
+  }, [selectedIds, visible, currentPage, selectPageId])
   const actionsDisabled = loading || failed || pending
   // 删除末页最后一项时回到上一页，后续新增联系人也保留当前页。
   React.useEffect(() => setPage((value) => Math.min(value, pages)), [pages])
   const [editing, setEditing] = React.useState<AddressBookContact | null>(null)
+  const editTrigger = React.useRef<HTMLElement | null>(null)
+  const openContactEditor = React.useCallback(
+    (item: AddressBookContact, trigger: HTMLButtonElement) => {
+      editTrigger.current = trigger
+      setEditing(item)
+    },
+    []
+  )
   const contactsByEmail = React.useMemo(
     () => new Map(items.map((item) => [item.email.toLowerCase(), item])),
     [items]
@@ -156,6 +177,8 @@ export default function ContactsSection({
           .toLowerCase()
       )
       if (existing) {
+        editTrigger.current =
+          document.activeElement instanceof HTMLElement ? document.activeElement : null
         setEditing(existing)
         return
       }
@@ -289,7 +312,25 @@ export default function ContactsSection({
             )}
           </div>
         </CardHeader>
-        <CardContent className="space-y-2">
+        <CardContent
+          ref={selectionList}
+          className="space-y-2"
+          onClickCapture={(event) => {
+            if (!reviewing || !(event.target instanceof Element)) return
+            const source = event.target.closest<HTMLElement>("[data-contact-id]")
+            if (
+              document.activeElement !== source ||
+              source?.getAttribute("aria-checked") !== "true"
+            )
+              return
+            const index = visible.findIndex((item) => item.id === source.dataset.contactId)
+            if (index < 0) return
+            selectionFocus.current = {
+              source,
+              nextId: (visible[index + 1] ?? visible[index - 1])?.id,
+            }
+          }}
+        >
           {failed && (
             <ProfileRetryAlert aria-busy={loading} disabled={loading} onRetry={onRetry}>
               {uiText("联系人加载失败")}
@@ -413,7 +454,7 @@ export default function ContactsSection({
               onSelect={selectContacts}
               pending={actionsDisabled}
               onCopy={onCopy}
-              onEdit={setEditing}
+              onEdit={openContactEditor}
               onRemove={setRemoving}
             />
           ))}
@@ -436,7 +477,19 @@ export default function ContactsSection({
           if (!open && !saving.current) setEditing(null)
         }}
       >
-        <DialogContent closeDisabled={pending} aria-busy={pending} aria-describedby={undefined}>
+        <DialogContent
+          closeDisabled={pending}
+          aria-busy={pending}
+          aria-describedby={undefined}
+          onCloseAutoFocus={(event) => {
+            const trigger = editTrigger.current
+            editTrigger.current = null
+            event.preventDefault()
+            const target =
+              trigger?.isConnected && !trigger.matches(":disabled") ? trigger : searchInput.current
+            target?.focus({ preventScroll: true })
+          }}
+        >
           <DialogHeader>
             <DialogTitle>{uiText("编辑联系人")}</DialogTitle>
           </DialogHeader>
@@ -524,13 +577,14 @@ const ContactRow = React.memo(function ContactRow({
   onSelect: (items: AddressBookContact[], checked: boolean) => void
   pending: boolean
   onCopy: (text: string) => void
-  onEdit: (item: AddressBookContact) => void
+  onEdit: (item: AddressBookContact, trigger: HTMLButtonElement) => void
   onRemove: (item: AddressBookContact) => void
 }) {
   return (
     <div className="flex flex-wrap items-center gap-2 rounded-lg bg-muted/40 p-3 transition-colors has-[[aria-checked=true]]:bg-accent">
       <div className="flex min-w-0 grow basis-40 items-center gap-2">
         <Checkbox
+          data-contact-id={item.id}
           checked={selected}
           disabled={pending}
           aria-label={uiText("选择联系人 {0}", [item.email])}
@@ -561,7 +615,7 @@ const ContactRow = React.memo(function ContactRow({
           className="size-8"
           aria-label={uiText("编辑联系人 {0}", [item.email])}
           disabled={pending}
-          onClick={() => onEdit(item)}
+          onClick={(event) => onEdit(item, event.currentTarget)}
         >
           <PencilLine aria-hidden="true" />
         </Button>

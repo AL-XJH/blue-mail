@@ -36,7 +36,7 @@ export default function MailBodyFind({
   const [result, setResult] = React.useState<ReturnType<BodyFinder>>()
   type FinderCache = { doc: Document; width: number; term: string; find?: BodyFinder }
   const finder = React.useRef<FinderCache | undefined>(undefined)
-  const [followingFragment, setFollowingFragment] = React.useState(false)
+  const [preserveScroll, setPreserveScroll] = React.useState(false)
   const [revision, refresh] = React.useReducer((value) => value + 1, 0)
   const [quotes, setQuotes] = React.useState<"collapsed" | "expanded">()
   const active = result?.ranges[index]
@@ -48,6 +48,9 @@ export default function MailBodyFind({
         range.startContainer === active.startContainer && range.startOffset === active.startOffset
     )
     return Math.max(0, position)
+  })
+  const preservePositionOnToggle = React.useEffectEvent(() => {
+    setPreserveScroll(!!pendingFragment.current || !!active)
   })
   React.useLayoutEffect(() => {
     input.current?.focus({ preventScroll: true })
@@ -84,10 +87,9 @@ export default function MailBodyFind({
     }
     // 多段引用一次展开时会逐个派发 toggle。按同一批 open 属性变更重建一次索引。
     const observer = new MutationObserver(() => {
-      // 目录链接展开正文时仍更新匹配数和高亮，等用户换词或翻到别处再滚动。
-      const destination = pendingFragment.current
-      setFollowingFragment(!!destination)
-      changed(destination?.ownerDocument)
+      // 展开正文时仍更新匹配数和高亮，已有命中或目录目标时保留阅读位置。
+      preservePositionOnToggle()
+      changed(doc)
     })
     function updateQuotes() {
       const history = doc?.querySelectorAll<HTMLDetailsElement>(mailQuoteSelector)
@@ -132,14 +134,14 @@ export default function MailBodyFind({
       frame.contentDocument !== doc
     ) {
       // 清空后在防抖结束前重新输入原词，term 只会短暂变为 undefined。
-      if (!term) setFollowingFragment(false)
+      if (!term) setPreserveScroll(false)
       setIndex(0)
       setResult(undefined)
       return
     }
     const width = frame.clientWidth
     const cached = finder.current
-    if (cached?.term !== term) setFollowingFragment(false)
+    if (cached?.term !== term) setPreserveScroll(false)
     const find = cached?.width === width && cached.find ? cached.find : createMailBodyFinder(doc)
     finder.current = { doc, width, term, find }
     const matches = find(term)
@@ -191,17 +193,42 @@ export default function MailBodyFind({
     }
   }, [active, frameRef])
   React.useEffect(() => {
-    if (!active || followingFragment) return
+    if (!active || preserveScroll) return
     const raf = window.requestAnimationFrame(scrollToActive)
     return () => window.cancelAnimationFrame(raf)
-  }, [active, followingFragment, scrollToActive])
+  }, [active, preserveScroll, scrollToActive])
   const count = result?.ranges.length ?? 0
   const move = (delta: number) => {
-    setFollowingFragment(false)
-    // 唯一命中的索引不会变。退出目录跳转时由上面的 effect 定位一次即可。
-    if (count === 1 && !followingFragment) scrollToActive()
+    setPreserveScroll(false)
+    // 唯一命中的索引不会变。退出保留位置状态时由上面的 effect 定位一次即可。
+    if (count === 1 && !preserveScroll) scrollToActive()
     if (count > 1) setIndex((previous) => (previous + delta + count) % count)
   }
+  const termButtons = React.useMemo(
+    () =>
+      terms && terms.length > 1
+        ? terms.map((item) => (
+            <Button
+              type="button"
+              key={item}
+              variant={item === term ? "secondary" : "ghost"}
+              size="sm"
+              title={item}
+              aria-current={item === term || undefined}
+              className="min-w-0 max-w-[75%] shrink-0 px-2 focus-visible:ring-inset forced-colors:aria-current:border-[ButtonText] forced-colors:aria-current:underline"
+              onClick={() => {
+                setPreserveScroll(false)
+                search.setInput(item, true)
+                setIndex(0)
+                input.current?.focus({ preventScroll: true })
+              }}
+            >
+              <span className="truncate whitespace-pre">{item}</span>
+            </Button>
+          ))
+        : undefined,
+    [terms, term, search]
+  )
   return (
     <div
       ref={barRef}
@@ -335,31 +362,13 @@ export default function MailBodyFind({
           </span>
         </Button>
       )}
-      {terms && terms.length > 1 && (
+      {termButtons && (
         <div
           role="group"
           aria-label={uiText("切换正文搜索词")}
           className="flex min-w-0 basis-full gap-1.5 overflow-x-auto border-t border-border/70 pt-1.5"
         >
-          {terms.map((item) => (
-            <Button
-              type="button"
-              key={item}
-              variant={item === term ? "secondary" : "ghost"}
-              size="sm"
-              title={item}
-              aria-current={item === term || undefined}
-              className="min-w-0 max-w-[75%] shrink-0 px-2 focus-visible:ring-inset forced-colors:aria-current:border-[ButtonText] forced-colors:aria-current:underline"
-              onClick={() => {
-                setFollowingFragment(false)
-                search.setInput(item, true)
-                setIndex(0)
-                input.current?.focus({ preventScroll: true })
-              }}
-            >
-              <span className="truncate whitespace-pre">{item}</span>
-            </Button>
-          ))}
+          {termButtons}
         </div>
       )}
     </div>

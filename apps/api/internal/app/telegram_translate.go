@@ -9,9 +9,6 @@ import (
 )
 
 const (
-	// 推送正文最多翻这么多字：最终正文只有 200 字预算，
-	// 超过的部分不会进 Telegram，翻译到尾巴上没有意义。
-	telegramTranslateMaxRunes = telegramNotificationTextBudget
 	// 翻译最多等这么久；超时就发原文，不能把推送队列堵死。
 	telegramTranslateTimeout = 15 * time.Second
 )
@@ -67,12 +64,10 @@ func (a *App) translateTelegramPayload(ctx context.Context, payload telegramNoti
 	if !cfg.MailTranslateEnabled || !cfg.TelegramTranslateEnabled {
 		return payload
 	}
-	body := strings.TrimSpace(payload.Body)
-	if body == "" {
-		return payload
-	}
-	body, translationTail := splitTelegramRunes(body, telegramTranslateMaxRunes)
-	// 判定必须和实际上送、渲染的前缀一致：完整正文里的长引用会掩盖
+	lines, bodyTruncated := telegramWrapBody(payload.Body, telegramBodyLineMaxColumns, telegramBodyMaxLines)
+	body, bodyTail := takeTelegramChunk(strings.Join(lines, "\n"))
+	bodyTruncated = bodyTruncated || bodyTail != ""
+	// 判定必须和实际上送、渲染的预览一致：完整正文里的长引用会掩盖
 	// 用户真正看到的开头部分，导致该翻的不翻或白送引擎。
 	needBody := telegramNeedsTranslation(body, 40)
 	needSubject := telegramNeedsTranslation(payload.Subject, 8)
@@ -93,7 +88,7 @@ func (a *App) translateTelegramPayload(ctx context.Context, payload telegramNoti
 	}
 	tctx, cancel := context.WithTimeout(ctx, telegramTranslateTimeout)
 	defer cancel()
-	out, _, _, err := a.translateTexts(tctx, texts, "zh-CN")
+	out, _, _, err := a.translateTextsWithCompletion(tctx, texts, "zh-CN", true)
 	if err != nil {
 		// translateTexts 失败时可能已填入部分译文（例如主题命中缓存），
 		// 不能只改一半；按契约整体原样发原文。
@@ -105,7 +100,10 @@ func (a *App) translateTelegramPayload(ctx context.Context, payload telegramNoti
 		changed = true
 	}
 	if bodyIndex >= 0 && len(out) > bodyIndex && strings.TrimSpace(out[bodyIndex]) != "" && out[bodyIndex] != body {
-		payload.Body = out[bodyIndex] + translationTail
+		payload.Body = out[bodyIndex]
+		if bodyTruncated {
+			payload.Body += "\n" + telegramTruncatedHint
+		}
 		changed = true
 	}
 	if !changed {

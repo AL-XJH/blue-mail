@@ -10,6 +10,7 @@ import sys
 import tempfile
 import threading
 import unittest
+from unittest import mock
 
 
 MERGE = Path(__file__).resolve().with_name("merge-sender-logo-sources.py")
@@ -56,6 +57,60 @@ class SenderLogosTest(unittest.TestCase):
         self.assertEqual(result["names"], {"only": "Tiny", "single": "Tiny", "other": "Tiny",
                                            "choice": "Alternative", "brand": "Brand", "github": "GitHub"})
 
+    def test_build_map_keeps_previous_index_on_output_failure(self):
+        (self.assets / "Tiny.svg").touch()
+        index = self.root / "index.csv"
+        index.write_text("name,name_en,slug\nTiny,,tiny\n")
+        sources = self.root / "sources.txt"
+        sources.write_text("### Tiny (tiny)\n- 官方来源链接: https://tiny.example/\n")
+        out = self.root / "map.json"
+        args = [str(BUILD), "--index", str(index), "--llms", str(sources),
+                "--assets", str(self.assets), "--out", str(out)]
+        build = runpy.run_path(str(BUILD))["main"]
+        write_text = Path.write_text
+
+        def interrupted_write(path, text, *args, **kwargs):
+            write_text(path, text[:12], *args, **kwargs)
+            raise OSError("simulated output failure")
+
+        def interrupted_replace(*args, **kwargs):
+            raise OSError("simulated output failure")
+
+        for operation, failure in (("write_text", interrupted_write), ("replace", interrupted_replace)):
+            for exists in (True, False):
+                with self.subTest(operation=operation, exists=exists):
+                    previous = b'{"domains":{"previous.example":"old"},"names":{}}'
+                    out.unlink(missing_ok=True)
+                    if exists:
+                        out.write_bytes(previous)
+                    files = set(self.root.iterdir())
+                    with mock.patch.object(sys, "argv", args), mock.patch.object(Path, operation, failure):
+                        with self.assertRaisesRegex(OSError, "simulated output failure"):
+                            build()
+                    if exists:
+                        self.assertEqual(out.read_bytes(), previous)
+                    else:
+                        self.assertFalse(out.exists())
+                    self.assertEqual(set(self.root.iterdir()), files)
+
+    def test_build_map_publishes_complete_index_for_new_readers(self):
+        (self.assets / "Tiny.svg").touch()
+        index = self.root / "index.csv"
+        index.write_text("name,name_en,slug\nTiny,,tiny\n")
+        sources = self.root / "sources.txt"
+        sources.write_text("### Tiny (tiny)\n- 官方来源链接: https://tiny.example/\n")
+        out = self.root / "map.json"
+        out.write_text('{"previous":true}')
+        with out.open() as reader:
+            subprocess.run([sys.executable, "-B", BUILD, "--index", str(index), "--llms", str(sources),
+                            "--assets", str(self.assets), "--out", str(out)], check=True,
+                           stdout=subprocess.PIPE, timeout=10)
+            self.assertEqual(reader.read(), '{"previous":true}')
+        result = json.loads(out.read_text())
+        self.assertEqual(result["domains"], {"tiny.example": "Tiny"})
+        self.assertEqual(result["names"], {"tiny": "Tiny"})
+        self.assertEqual(list(self.root.glob(".logo-*.tmp")), [])
+
     def test_manual_slug_precedence_and_boundaries(self):
         targets = runpy.run_path(str(MERGE))["manual_asset_targets"]
         plan = {name: Path(name) for name in (
@@ -64,6 +119,33 @@ class SenderLogosTest(unittest.TestCase):
         self.assertEqual(targets(plan, {"trip-com", "brand", "new-co", "org", "rip-com"}), {
             "trip-com": "first-trip-com", "brand": "brand", "new-co": "new-co-icon",
         })
+
+    def test_manual_prefixed_exact_brand_precedes_partial_name_matches(self):
+        targets = runpy.run_path(str(MERGE))["manual_asset_targets"]
+        for prefix in ["gb", "vlz", "lg", "sv", "tsvg", "svgl", "si"]:
+            for reverse in [False, True]:
+                with self.subTest(prefix=prefix, reverse=reverse):
+                    names = [prefix + "-parcel-box", prefix + "-box"]
+                    if reverse:
+                        names.reverse()
+                    plan = {name: Path(name) for name in names}
+                    self.assertEqual(targets(plan, {"box"}), {"box": prefix + "-box"})
+                    plan["box"] = Path("box")
+                    self.assertEqual(targets(plan, {"box"}), {"box": "box"})
+
+    def test_manual_domain_keeps_exact_prefixed_brand_in_both_source_orders(self):
+        for name in ["parcel-box", "box"]:
+            (self.logos / (name + ".svg")).write_text('<svg viewBox="0 0 32 32"/>')
+        brands = [
+            {"name": "Parcel Box", "shortname": "parcel-box", "url": "https://parcel-box.test"},
+            {"name": "Box", "shortname": "box", "url": "https://box.com"},
+        ]
+        for reverse in [False, True]:
+            with self.subTest(reverse=reverse):
+                result = self.merge(list(reversed(brands)) if reverse else brands)
+                self.assertEqual(result["domains"]["box.com"], "gb-box")
+                self.assertEqual(result["domains"]["parcel-box.test"], "gb-parcel-box")
+                self.assertTrue((self.assets / "gb-box.svg").is_file())
 
     def test_download_limit_rejects_oversized_svg_without_truncating_it(self):
         module = runpy.run_path(str(MERGE))
@@ -641,6 +723,77 @@ class SenderLogosTest(unittest.TestCase):
                 self.assertCountEqual(requests, [] if reverse else ["/current/mark.svg"])
                 self.assertEqual(stats["svgl"]["covered_by_base"], 1)
                 self.assertEqual(stats["svgl"]["cached"], int(reverse))
+
+    def test_logotyp_missing_assets_do_not_block_usable_brand_candidates(self):
+        svg = b'<svg viewBox="0 0 32 32"><path d="M0 0h1v1z"/></svg>'
+        remote, requests = self.serve_svg_sources({
+            "/one.svg": svg, "/two.svg": svg, "/three.svg": svg, "/four.svg": svg,
+        })
+        candidates = {
+            "sampleone.test": [
+                {"slug": "sampleone-empty", "brand": "SampleOne", "svg": ""},
+                {"slug": "sampleone-icon", "brand": "SampleOne", "svg": remote + "/one.svg"},
+            ],
+            "sampletwo.test": [
+                {"slug": "sampletwo-empty", "brand": "SampleTwo"},
+                {"slug": "sampletwo-icon", "brand": "SampleTwo", "svg": remote + "/two.svg"},
+            ],
+            "samplethree.test": [
+                {"slug": "samplethree-empty", "brand": "SampleThree", "svg": None},
+                {"slug": "samplethree-icon", "brand": "SampleThree", "svg": remote + "/three.svg"},
+            ],
+            "samplefour.test": [
+                {"slug": "air-arabia", "brand": "SampleFour", "svg": remote + "/excluded.svg"},
+                {"slug": "samplefour-icon", "brand": "SampleFourTools", "svg": remote + "/four.svg"},
+            ],
+            "samplefive.test": [
+                {"slug": "samplefive-empty", "brand": "SampleFive", "svg": ""},
+                {"slug": "other", "brand": "Unrelated", "svg": remote + "/unrelated.svg"},
+            ],
+            "sampleempty.test": [{"slug": "sampleempty", "brand": "SampleEmpty", "svg": ""}],
+        }
+        for reverse in [False, True]:
+            with self.subTest(reverse=reverse):
+                requests.clear()
+                rows = {dom: list(reversed(values)) if reverse else values
+                        for dom, values in candidates.items()}
+                (self.root / "logotyp.json").write_text(json.dumps({"cands": rows}))
+                result = self.merge([], "--logotyp-json", "logotyp.json", "--report", "report.json")
+                for name in ["one", "two", "three", "four"]:
+                    slug = "lg-sample" + name + "-icon"
+                    self.assertEqual(result["domains"].get("sample" + name + ".test"), slug)
+                    self.assertEqual((self.assets / (slug + ".svg")).read_bytes(), svg)
+                for domain in ["samplefive.test", "sampleempty.test"]:
+                    self.assertNotIn(domain, result["domains"])
+                self.assertCountEqual(requests, ["/one.svg", "/two.svg", "/three.svg", "/four.svg"])
+                stats = json.loads((self.root / "report.json").read_text())["sources"]["logotyp"]
+                self.assertEqual(stats["picked"], 4)
+                self.assertEqual(stats["downloaded"], 4)
+                self.assertEqual(stats["unrelated_brand"], 2)
+                self.assertEqual(stats["failed"], 0)
+
+    def test_logotyp_ties_keep_the_same_asset_after_candidate_order_changes(self):
+        first = b'<svg viewBox="0 0 32 32" id="first"/>'
+        second = b'<svg viewBox="0 0 32 32" id="second"/>'
+        remote, requests = self.serve_svg_sources({"/first.svg": first, "/second.svg": second})
+        for exact_second in [False, True]:
+            candidates = [
+                {"slug": "sample-a", "brand": "SampleTools" if exact_second else "Sample",
+                 "svg": remote + "/first.svg"},
+                {"slug": "sample-b", "brand": "Sample", "svg": remote + "/second.svg"},
+            ]
+            expected_slug = "lg-sample-b" if exact_second else "lg-sample-a"
+            expected_bytes = second if exact_second else first
+            expected_path = "/second.svg" if exact_second else "/first.svg"
+            for reverse in [False, True]:
+                with self.subTest(exact_second=exact_second, reverse=reverse):
+                    requests.clear()
+                    rows = list(reversed(candidates)) if reverse else candidates
+                    (self.root / "logotyp.json").write_text(json.dumps({"cands": {"sample.test": rows}}))
+                    result = self.merge([], "--logotyp-json", "logotyp.json")
+                    self.assertEqual(result["domains"].get("sample.test"), expected_slug)
+                    self.assertEqual((self.assets / (expected_slug + ".svg")).read_bytes(), expected_bytes)
+                    self.assertEqual(requests, [expected_path])
 
     def test_reuse_installed_downloads_and_refresh_misses_only(self):
         requests = []

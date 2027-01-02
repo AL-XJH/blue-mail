@@ -45,6 +45,7 @@ export const MailListSearch = React.memo(function MailListSearch({
   inputRef,
   search,
   pending,
+  localSearch = false,
   filter = "all",
   onFilterChange,
   attachmentsStoredLocally = false,
@@ -54,6 +55,7 @@ export const MailListSearch = React.memo(function MailListSearch({
   inputRef: React.RefObject<HTMLInputElement | null>
   search: ReturnType<typeof createMailSearch>
   pending: boolean
+  localSearch?: boolean
 } & (
   | {
       taskFilter: React.ReactElement
@@ -138,7 +140,7 @@ export const MailListSearch = React.memo(function MailListSearch({
               !event.metaKey &&
               !event.shiftKey
             ) {
-              if (pending || search.getListInput() === undefined) return
+              if (pending || (!localSearch && search.getListInput() === undefined)) return
               const row = event.currentTarget
                 .closest("[data-mail-list]")
                 ?.querySelector<HTMLElement>("[data-mail-row-id]")

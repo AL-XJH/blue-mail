@@ -42,6 +42,7 @@ func main() {
 		WriteTimeout: 30 * time.Minute,
 		IdleTimeout:  2 * time.Minute,
 	}
+	server.RegisterOnShutdown(svc.StopEventStreams)
 	submissionServers := &app.SubmissionServers{}
 	var submissionTLSConfig *tls.Config
 	if strings.TrimSpace(cfg.SubmissionAddr) != "" || strings.TrimSpace(cfg.SubmissionTLSAddr) != "" {
@@ -123,10 +124,15 @@ func main() {
 	shutdownWG.Wait()
 	if httpShutdownErr != nil {
 		logger.Error("server shutdown failed", "error", httpShutdownErr)
-		os.Exit(1)
+		_ = server.Close()
 	}
 	if submissionShutdownErr != nil {
 		logger.Error("smtp submission shutdown failed", "error", submissionShutdownErr)
+	}
+	if httpShutdownErr != nil || submissionShutdownErr != nil {
+		if err := svc.Close(); err != nil {
+			logger.Error("app shutdown failed", "error", err)
+		}
 		os.Exit(1)
 	}
 	logger.Info("server stopped")

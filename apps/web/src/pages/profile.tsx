@@ -8,6 +8,7 @@ import { uiMessage, uiText, useLanguage as useUiLanguage } from "@/lib/language"
 import { ApiError, errorMessage } from "@/lib/ui-errors"
 import { SELECTED_MAILBOX_STORAGE_KEY } from "@/lib/mail-storage"
 import { copyToClipboard } from "@/lib/clipboard"
+import { cn } from "@/lib/utils"
 import * as React from "react"
 import { useSectionQuery } from "@/hooks/use-section-query"
 import { useIsMutating, useMutation, useQueryClient } from "@tanstack/react-query"
@@ -128,6 +129,11 @@ function saveSelectedMailboxId(id: string) {
   } catch {
     // 存储不可用时只保留内存中的选择，不能让整个页面挂载失败。
   }
+}
+
+async function copy(text: string) {
+  const ok = await copyToClipboard(text)
+  toast({ title: uiText(ok ? "已复制" : "复制失败，请手动选择文本") })
 }
 
 export function ProfilePage() {
@@ -411,7 +417,7 @@ export function ProfilePage() {
     retry: false,
     onMutate: authSessionGeneration,
     mutationFn: api.cleanupMail,
-    onSettled: (res, error, { mailboxId }, generation) => {
+    onSettled: (res, error, { mailboxId, target }, generation) => {
       if (generation !== authSessionGeneration()) return
       // 逐封清理可能只完成了一部分，回执丢失也要丢弃旧列表与统计。
       if (
@@ -419,8 +425,10 @@ export function ProfilePage() {
         !(error instanceof ApiError) ||
         [0, 408].includes(error.status) ||
         error.status >= 500
-      )
+      ) {
         resetMailAfterBulkWrite(qc, mailboxId)
+        if (target !== "archive-read-inbox") void refreshAfterWrite(qc, ["admin", "overview"])
+      }
       if (res) toast({ title: uiMessage("已处理 {0} 封邮件", [res.affected]) })
       else
         toast({
@@ -547,10 +555,6 @@ export function ProfilePage() {
     )
   }, [location, navigate, params, qc])
 
-  async function copy(text: string) {
-    const ok = await copyToClipboard(text)
-    toast({ title: uiText(ok ? "已复制" : "复制失败，请手动选择文本") })
-  }
   function setTab(next: Tab) {
     const visibleNext = visibleTabKeys.includes(next) ? next : "profile"
     setParams(visibleNext === "profile" ? {} : { tab: visibleNext })
@@ -633,51 +637,54 @@ export function ProfilePage() {
   return (
     <div className="h-svh overflow-hidden bg-background">
       <SidebarProvider className="h-full min-h-0 w-full" onShortcutToggle={toggleSidebar}>
-        {isMobile ? (
-          <div className="flex h-full w-full min-w-0 max-w-full flex-col">
-            <header className="flex h-14 shrink-0 items-center gap-2 border-b border-border/70 bg-card px-3">
-              <Sheet open={mobileSidebarOpen} onOpenChange={setMobileSidebarOpen}>
-                <SheetTrigger asChild>
-                  <Button size="icon" variant="ghost" aria-label={uiText("打开导航")}>
-                    <PanelLeftOpen className="h-4 w-4" />
-                  </Button>
-                </SheetTrigger>
-                <SidebarSheetContent>
-                  <SheetTitle className="sr-only">{uiText("个人中心导航")}</SheetTitle>
-                  {sidebarContent}
-                </SidebarSheetContent>
-              </Sheet>
-              <div className="min-w-0 flex-1 truncate text-lg font-semibold tracking-tight">
-                {uiText(tabs[tab].label)}
-              </div>
-              <Button
-                type="button"
-                variant="ghost"
-                size="icon"
-                onClick={() => navigate("/")}
-                aria-label={uiText("返回邮箱")}
-              >
-                <ArrowLeft className="h-4 w-4" />
-              </Button>
-            </header>
-            <ScrollArea className="min-h-0 min-w-0 flex-1">
-              <main className="w-full min-w-0 max-w-full overflow-x-hidden p-4 pt-6">
-                {renderTab()}
-              </main>
-            </ScrollArea>
-          </div>
-        ) : (
-          <div className="flex h-full min-h-0 w-full">
+        <div className="flex h-full min-h-0 w-full min-w-0 max-w-full">
+          {!isMobile && (
             <DesktopSidebar collapsed={sidebarCollapsed} onCollapseChange={setDesktopCollapsed}>
               {sidebarContent}
             </DesktopSidebar>
-            <section className="flex h-full min-h-0 min-w-0 flex-1 flex-col">
-              <ScrollArea className="min-h-0 flex-1">
-                <main className="mx-auto w-full max-w-4xl p-6 pt-8">{renderTab()}</main>
-              </ScrollArea>
-            </section>
-          </div>
-        )}
+          )}
+          <section className="flex h-full min-h-0 min-w-0 flex-1 flex-col">
+            {isMobile && (
+              <header className="flex h-14 shrink-0 items-center gap-2 border-b border-border/70 bg-card px-3">
+                <Sheet open={mobileSidebarOpen} onOpenChange={setMobileSidebarOpen}>
+                  <SheetTrigger asChild>
+                    <Button size="icon" variant="ghost" aria-label={uiText("打开导航")}>
+                      <PanelLeftOpen className="h-4 w-4" />
+                    </Button>
+                  </SheetTrigger>
+                  <SidebarSheetContent>
+                    <SheetTitle className="sr-only">{uiText("个人中心导航")}</SheetTitle>
+                    {sidebarContent}
+                  </SidebarSheetContent>
+                </Sheet>
+                <div className="min-w-0 flex-1 truncate text-lg font-semibold tracking-tight">
+                  {uiText(tabs[tab].label)}
+                </div>
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="icon"
+                  onClick={() => navigate("/")}
+                  aria-label={uiText("返回邮箱")}
+                >
+                  <ArrowLeft className="h-4 w-4" />
+                </Button>
+              </header>
+            )}
+            <ScrollArea key={tab} className="min-h-0 min-w-0 flex-1">
+              <main
+                className={cn(
+                  "w-full",
+                  isMobile
+                    ? "min-w-0 max-w-full overflow-x-hidden p-4 pt-6"
+                    : "mx-auto max-w-4xl p-6 pt-8"
+                )}
+              >
+                {renderTab()}
+              </main>
+            </ScrollArea>
+          </section>
+        </div>
       </SidebarProvider>
     </div>
   )
@@ -909,8 +916,9 @@ export function ProfilePage() {
         user={user!}
         profile={{
           isPending: namePending,
-          mutate: (form) => {
-            if (!qc.isMutating(nameWrites)) profile.mutate(form)
+          mutate: (form, onSuccess) => {
+            if (!qc.isMutating(nameWrites))
+              profile.mutate(form, { onSuccess: ({ user: saved }) => onSuccess(saved.displayName) })
           },
         }}
         password={{ mutate: submitPassword, isPending: passwordPending }}

@@ -1,4 +1,5 @@
 import { getInitialLanguage, type Language } from "@/lib/language"
+import { dateFormat } from "@/lib/date-format"
 import { type ClassValue, clsx } from "clsx"
 import { twMerge } from "tailwind-merge"
 
@@ -11,19 +12,7 @@ export function isComposing(event: KeyboardEvent) {
   return event.isComposing || event.keyCode === 229
 }
 
-// 固定格式各自按语言惰性缓存。翻页时不必为每一行重新创建和序列化选项。
-function dateFormat(options: Intl.DateTimeFormatOptions) {
-  const formatters = new Map<Language, Intl.DateTimeFormat>()
-  return (date: Date, language: Language) => {
-    let formatter = formatters.get(language)
-    if (!formatter) {
-      formatter = new Intl.DateTimeFormat(language, options)
-      formatters.set(language, formatter)
-    }
-    return formatter.format(date)
-  }
-}
-
+// 固定格式各自按语言和当前时区惰性缓存，列表仍复用同一格式化器。
 const monthDay = { month: "2-digit", day: "2-digit" } as const
 const yearMonthDay = { year: "numeric", ...monthDay } as const
 const hourMinute = { hour: "2-digit", minute: "2-digit" } as const
@@ -111,6 +100,7 @@ const charsetAliases: Record<string, string> = {
   cp932: "shift_jis",
   cp950: "big5",
   cp65001: "utf-8",
+  cp866: "ibm866",
   "x-gbk": "gbk",
   "euc-cn": "gbk",
   "shift-jis": "shift_jis",
@@ -124,17 +114,72 @@ const charsetAliases: Record<string, string> = {
 
 // 仅以浏览器认可的标准编码名复用解码器，不保留来自邮件的任意标签、原文或结果。
 const headerDecoders = new Map<string, TextDecoder>()
+let headerUtf8AliasSupported = false
 
-function decodeHeaderBytes(charset: string, decoded: string) {
-  let decoder = headerDecoders.get(charset)
+function decodeHeaderBytes(charset: string, decoded: string | Uint8Array<ArrayBuffer>) {
+  const key = charset === "utf8" && headerUtf8AliasSupported ? "utf-8" : charset
+  let decoder = headerDecoders.get(key)
   if (!decoder) {
     decoder = new TextDecoder(charset, { fatal: true })
     headerDecoders.set(decoder.encoding, decoder)
+    if (charset === "utf8" && decoder.encoding === "utf-8") headerUtf8AliasSupported = true
   }
-  const bytes = new Uint8Array(decoded.length)
-  for (let i = 0; i < decoded.length; i++) bytes[i] = decoded.charCodeAt(i)
+  let bytes: Uint8Array<ArrayBuffer>
+  if (typeof decoded === "string") {
+    bytes = new Uint8Array(decoded.length)
+    for (let i = 0; i < decoded.length; i++) bytes[i] = decoded.charCodeAt(i)
+  } else {
+    bytes = decoded
+  }
   // 每个编码词独立解码，不在相邻词或不同邮件间续接多字节字符。
   return decoder.decode(bytes)
+}
+
+function decodeHeaderBase64(encoded: string) {
+  const sanitized = encoded.replace(/\s+/g, "")
+  const padded = sanitized + "=".repeat((4 - (sanitized.length % 4)) % 4)
+  const fromBase64 = (
+    Uint8Array as Uint8ArrayConstructor & {
+      fromBase64?: (value: string) => Uint8Array<ArrayBuffer>
+    }
+  ).fromBase64
+  if (
+    typeof fromBase64 === "function" &&
+    /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(padded)
+  ) {
+    try {
+      return fromBase64.call(Uint8Array, padded)
+    } catch {
+      // 直接转换不可用时沿用原转换规则。
+    }
+  }
+  return atob(padded)
+}
+
+function headerHexNibble(code: number) {
+  return code <= 57 ? code - 48 : (code | 32) - 87
+}
+
+// 调用方已检查完整载荷。短 Q 编码词直接写字节，避免解码串再逐字节复制。
+function decodeHeaderQuotedPrintable(encoded: string) {
+  if (encoded.length > 75 || !encoded.includes("=")) {
+    return encoded
+      .replace(/_/g, " ")
+      .replace(/=([0-9a-f]{2})/gi, (_, hex) => String.fromCharCode(parseInt(hex, 16)))
+  }
+  const bytes = new Uint8Array(encoded.length)
+  let length = 0
+  for (let index = 0; index < encoded.length; index++) {
+    const code = encoded.charCodeAt(index)
+    if (code === 61) {
+      const high = headerHexNibble(encoded.charCodeAt(++index))
+      const low = headerHexNibble(encoded.charCodeAt(++index))
+      bytes[length++] = (high << 4) | low
+    } else {
+      bytes[length++] = code === 95 ? 32 : code
+    }
+  }
+  return bytes.subarray(0, length)
 }
 
 /**
@@ -165,15 +210,12 @@ export function decodeMimeHeader(value: string): string {
     const [word, charset, encoding, encoded] = match
     let text: string
     try {
-      let decoded: string
+      let decoded: string | Uint8Array<ArrayBuffer>
       if (encoding.toLowerCase() === "b") {
-        const sanitized = encoded.replace(/\s+/g, "")
-        decoded = atob(sanitized + "=".repeat((4 - (sanitized.length % 4)) % 4))
+        decoded = decodeHeaderBase64(encoded)
       } else {
         if (/=(?![0-9a-f]{2})|[^\x20-\x7e]/i.test(encoded)) continue
-        decoded = encoded
-          .replace(/_/g, " ")
-          .replace(/=([0-9a-f]{2})/gi, (_, hex) => String.fromCharCode(parseInt(hex, 16)))
+        decoded = decodeHeaderQuotedPrintable(encoded)
       }
       const normalized = normalizeCharset(charset)
       if (normalized === "hz-gb-2312") continue

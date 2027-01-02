@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"strings"
+	"unicode"
 	"unicode/utf8"
 )
 
@@ -38,9 +39,10 @@ type contactImportEntry struct {
 }
 
 type contactImportBatch struct {
-	result      contactUploadResult
-	entries     []contactImportEntry
-	memberships int
+	result         contactUploadResult
+	entries        []contactImportEntry
+	memberships    int
+	membershipKeys map[[2]string]struct{}
 }
 
 // Count each address (or one failure for a record without an address). Never
@@ -67,10 +69,6 @@ func (b *contactImportBatch) add(row int, entry contactImportEntry, problem stri
 		case len(entry.note) > 2000*utf8.UTFMax || validateDisplayText(entry.note, 2000, true) != nil:
 			problem = "invalid note"
 		default:
-			b.memberships += len(entry.groups)
-			if b.memberships > maxContactMemberships {
-				return errContactImportLimit
-			}
 			for _, group := range entry.groups {
 				if len(group) > 80*utf8.UTFMax || !validContactGroupName(group) {
 					problem = "invalid group name"
@@ -80,6 +78,20 @@ func (b *contactImportBatch) add(row int, entry contactImportEntry, problem stri
 		}
 	}
 	if problem == "" {
+		for _, group := range entry.groups {
+			key := [2]string{entry.email, contactGroupNameKey(group)}
+			if _, exists := b.membershipKeys[key]; exists {
+				continue
+			}
+			if b.memberships >= maxContactMemberships {
+				return errContactImportLimit
+			}
+			if b.membershipKeys == nil {
+				b.membershipKeys = make(map[[2]string]struct{})
+			}
+			b.membershipKeys[key] = struct{}{}
+			b.memberships++
+		}
 		b.entries = append(b.entries, entry)
 		return nil
 	}
@@ -107,13 +119,24 @@ var contactCSVUnescape = strings.NewReplacer("\\\\", "\\", "\\;", ";")
 
 // Split before unescaping, so group names containing the delimiter survive
 // a round trip. CSV uses semicolons, vCard CATEGORIES uses commas.
-func splitContactValues(value string, sep byte, vcard bool) []string {
-	var values []string
+func appendContactGroupValues(values []string, value string, sep byte, vcard bool) []string {
+	seen := make(map[string]bool, len(values))
+	for _, name := range values {
+		seen[contactGroupNameKey(name)] = true
+	}
 	decode := func(part string) string {
 		if vcard {
 			return strings.TrimSpace(contactCardUnescape.Replace(part))
 		}
 		return strings.TrimSpace(contactCSVUnescape.Replace(part))
+	}
+	add := func(part string) {
+		name := decode(part)
+		key := contactGroupNameKey(name)
+		if !seen[key] {
+			values = append(values, name)
+			seen[key] = true
+		}
 	}
 	start := 0
 	for i := 0; i < len(value); i++ {
@@ -122,14 +145,27 @@ func splitContactValues(value string, sep byte, vcard bool) []string {
 			continue
 		}
 		if value[i] == sep {
-			values = append(values, decode(value[start:i]))
+			add(value[start:i])
 			if len(values) > maxContactGroups {
 				return values
 			}
 			start = i + 1
 		}
 	}
-	return append(values, decode(value[start:]))
+	add(value[start:])
+	return values
+}
+
+// Match the EqualFold comparison used for saved group names, including
+// Unicode folds such as S/long S and the two lowercase Greek sigmas.
+func contactGroupNameKey(name string) string {
+	return strings.Map(func(r rune) rune {
+		key := r
+		for next := unicode.SimpleFold(r); next != r; next = unicode.SimpleFold(next) {
+			key = min(key, next)
+		}
+		return key
+	}, name)
 }
 
 func contactCSVField(value string) string {
@@ -220,7 +256,7 @@ func parseContactUploadCSV(data string, b *contactImportBatch) error {
 		}
 		entry := contactImportEntry{name: strings.TrimSpace(name), note: strings.TrimSpace(get("note"))}
 		if groups := strings.TrimSpace(get("groups")); groups != "" {
-			entry.groups = splitContactValues(groups, ';', false)
+			entry.groups = appendContactGroupValues(nil, groups, ';', false)
 		}
 		found := false
 		for _, i := range emails {

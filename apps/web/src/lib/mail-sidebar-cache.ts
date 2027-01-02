@@ -17,6 +17,56 @@ export function reorderMailLabels(items: readonly MailLabel[], labelIds: readonl
   return [...ordered, ...remaining.values()]
 }
 
+export function rollbackMailLabelOrder(
+  items: MailLabel[],
+  before: MailLabel[],
+  optimistic: MailLabel[]
+) {
+  const originals = new Map(before.map((item) => [item.id, item]))
+  const existing = new Map(
+    items.filter((item) => originals.has(item.id)).map((item) => [item.id, item])
+  )
+  const expected = optimistic.filter((item) => existing.has(item.id))
+  let offset = 0
+  for (const item of items) {
+    const original = originals.get(item.id)
+    if (!original) continue
+    const staged = expected[offset++]
+    if (
+      item.id !== staged?.id ||
+      (item.sortOrder !== staged.sortOrder && item.sortOrder !== original.sortOrder)
+    )
+      return items
+  }
+  const restored = before.flatMap((original) => {
+    const item = existing.get(original.id)
+    if (!item) return []
+    return [
+      item.sortOrder === original.sortOrder ? item : { ...item, sortOrder: original.sortOrder },
+    ]
+  })
+  // 新标签保留当前插入位置，旧标签恢复顺序且沿用最新名称、颜色和计数。
+  let index = 0
+  const next = items.map((item) => (originals.has(item.id) ? restored[index++] : item))
+  return next.some((item, i) => item !== items[i]) ? next : items
+}
+
+// 已确认的回执应合并到保留数据，同时保留目录回查的错误和重试状态。
+export function confirmMailSidebar<T>(
+  client: QueryClient,
+  key: readonly ["folders" | "labels", string],
+  update: (items: T[]) => T[]
+) {
+  void client.cancelQueries({ queryKey: key, exact: true })
+  const query = client.getQueryCache().find<ListResponse<T>>({ queryKey: key, exact: true })
+  const before = query?.state
+  if (!query || !before?.data?.items) return
+  query.setState({
+    data: { ...before.data, items: update(before.data.items) },
+    dataUpdateCount: before.dataUpdateCount + 1,
+  })
+}
+
 // 侧栏的 ID 直接用于打开、排序和删除。创建接口也可能返回同名的已有标签。
 export function confirmMailLabel(
   client: QueryClient,
@@ -34,23 +84,22 @@ export function confirmMailLabel(
     !label.name.trim()
   )
     throw new Error("无法确认标签操作结果，请刷新后核对。")
-  const key = ["labels", mailboxId] as const
-  void client.cancelQueries({ queryKey: key, exact: true })
-  patchMailSidebar<MailLabel>(client, key, (items) => {
+  confirmMailSidebar<MailLabel>(client, ["labels", mailboxId], (items) => {
     const index = items.findIndex((item) => item.id === label.id)
-    if (index < 0) return [...items, label]
     const next = items.slice()
-    next[index] = { ...next[index], ...label }
+    if (index < 0) next.push(label)
+    else next[index] = { ...next[index], ...label }
     return next
   })
 }
 
 // 回滚只恢复本次写入的数据。目录刷新期间的请求状态变化不影响回滚，
-// 但新数据、其他编辑和重新创建的缓存必须保留。
+// 但新数据、其他编辑和重新创建的缓存必须保留。逐项策略只合并后续本地写入。
 export function patchMailSidebar<T>(
   client: QueryClient,
   key: readonly ["folders" | "labels", string] | readonly ["mail-external-accounts"],
-  update: (items: T[]) => T[]
+  update: (items: T[]) => T[],
+  rollbackItems?: (items: T[], before: T[], optimistic: T[]) => T[]
 ) {
   const cache = client.getQueryCache()
   const query = cache.find<ListResponse<T>>({ queryKey: key, exact: true })
@@ -66,16 +115,37 @@ export function patchMailSidebar<T>(
     }
   )
   const patched = query.state
-  return () => {
+  let replacedByFetch = false
+  const dispose = rollbackItems
+    ? cache.subscribe((event) => {
+        if (
+          event.type === "updated" &&
+          event.query === query &&
+          event.action.type === "success" &&
+          !event.action.manual
+        )
+          replacedByFetch = true
+      })
+    : undefined
+  const rollback = () => {
+    dispose?.()
     const current = query.state
-    if (
-      cache.get(query.queryHash) !== query ||
-      current.dataUpdateCount !== patched.dataUpdateCount ||
-      current.data !== patched.data
-    )
+    if (cache.get(query.queryHash) !== query || replacedByFetch) return
+    if (rollbackItems) {
+      if (!current.data?.items || !patched.data?.items) return
+      const items = rollbackItems(current.data.items, original.items, patched.data.items)
+      if (items !== current.data.items) {
+        query.setState({
+          data: { ...current.data, items },
+          dataUpdateCount: current.dataUpdateCount + 1,
+        })
+      }
       return
+    }
+    if (current.dataUpdateCount !== patched.dataUpdateCount || current.data !== patched.data) return
     client.setQueryData(key, original, { updatedAt: before.dataUpdatedAt })
   }
+  return Object.assign(rollback, { dispose })
 }
 
 // 新建/重命名后立即切换目录时，导航校验必须已能在原邮箱中找到新名称。
@@ -95,9 +165,7 @@ export function confirmMailFolder(
     !folder.name.trim()
   )
     throw new Error("无法确认文件夹操作结果，请刷新后核对。")
-  const key = ["folders", mailboxId] as const
-  void client.cancelQueries({ queryKey: key, exact: true })
-  patchMailSidebar<MailFolder>(client, key, (items) => {
+  confirmMailSidebar<MailFolder>(client, ["folders", mailboxId], (items) => {
     const index = items.findIndex((item) => item.id === folder.id)
     if (index < 0) return [...items, folder]
     const next = items.slice()

@@ -55,11 +55,41 @@ interface ButtonProps
   asChild?: boolean
 }
 
+// 图标工具按钮的类名组合重复度高，保留少量最近使用的最终样式。
+const ghostIconClassCache = new Map<string, string>()
+
+function resolveButtonClassName({
+  variant,
+  size,
+  className,
+}: Pick<ButtonProps, "variant" | "size" | "className">) {
+  if (
+    variant !== "ghost" ||
+    size !== "icon" ||
+    typeof className !== "string" ||
+    className.length > 256
+  )
+    return cn(buttonVariants({ variant, size, className }))
+  const cached = ghostIconClassCache.get(className)
+  if (cached !== undefined) {
+    ghostIconClassCache.delete(className)
+    ghostIconClassCache.set(className, cached)
+    return cached
+  }
+  const resolved = cn(buttonVariants({ variant, size, className }))
+  ghostIconClassCache.set(className, resolved)
+  if (ghostIconClassCache.size > 8) {
+    const oldest = ghostIconClassCache.keys().next().value
+    if (oldest !== undefined) ghostIconClassCache.delete(oldest)
+  }
+  return resolved
+}
+
 const Button = React.forwardRef<HTMLButtonElement, ButtonProps>(
   ({ className, variant, size, asChild = false, ...props }, ref) => {
     const Comp = asChild ? Slot : "button"
     return (
-      <Comp className={cn(buttonVariants({ variant, size, className }))} ref={ref} {...props} />
+      <Comp className={resolveButtonClassName({ variant, size, className })} ref={ref} {...props} />
     )
   }
 )

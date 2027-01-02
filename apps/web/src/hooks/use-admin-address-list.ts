@@ -1,4 +1,5 @@
 import { dnsStatusLabel } from "@/lib/diagnostic-messages"
+import { searchCaseFold } from "@/lib/text-matcher"
 import * as React from "react"
 import type { Alias, Domain, Mailbox as MailboxType } from "@/lib/api"
 import { paginateSlice } from "@/components/admin-config"
@@ -29,7 +30,7 @@ export function useAddressList<T extends MailboxType | Alias | Domain>(
           : "source" in item
             ? [item.source, item.destination, domainNames?.get(item.domainId) || item.domainId]
             : [item.name, item.dkimSelector, item.dnsStatus, dnsStatusLabel(item.dnsStatus)]
-      return fields.join("\n").toLowerCase()
+      return searchCaseFold(fields.join("\n"))
     })
   }, [items, searching, domainNames])
   const filtered = React.useMemo(() => {

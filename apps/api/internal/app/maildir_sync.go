@@ -243,6 +243,7 @@ func (a *App) maildirWorker(ctx context.Context) {
 		if workerRunDue(lastRun, a.maildirScanInterval(), time.Now()) {
 			counts, err := a.syncMaildirOnceTracked(ctx, a.maildirScanInterval())
 			lastRun = time.Now()
+			a.maildirHealth.markWorkerWaiting(lastRun)
 			if err != nil {
 				a.log.Warn("maildir sync failed", "error", err)
 			} else if n := counts.total(); n > 0 {
@@ -312,6 +313,7 @@ func (a *App) syncMaildirOnceDetailed(ctx context.Context) (maildirSyncCounts, e
 	unchanged := make(map[maildirCheck]bool)
 	unscannedDirs := make(map[string]struct{})
 	counts := maildirSyncCounts{}
+	var directoryErr error
 	for _, target := range targets {
 		select {
 		case <-ctx.Done():
@@ -324,9 +326,11 @@ func (a *App) syncMaildirOnceDetailed(ctx context.Context) (maildirSyncCounts, e
 			directorySnapshots[target.Mailbox.ID][target.Directory] = signature
 		}
 		if err != nil {
-			// 单个目录 stat 失败（用户被删、权限、NFS 抖动）不应该让整轮同步失败：
-			// 以前这里直接 return，一个坏目录会让所有邮箱此后每 5 秒都同步不了。
+			// 单个目录 stat 失败后继续检查其他邮箱，最后报告本轮不完整。
 			a.log.Warn("maildir directory stat failed", "dir", target.Directory, "error", err)
+			if directoryErr == nil {
+				directoryErr = fmt.Errorf("stat maildir directory %s: %w", target.Directory, err)
+			}
 			// 目录 stat 失败时也不能让本轮的 cleanup 动它：文件 stat 可能报
 			// ErrNotExist 而父目录仍可见，那样会把活邮件当成已删除。
 			unscannedDirs[target.Directory] = struct{}{}
@@ -352,7 +356,6 @@ func (a *App) syncMaildirOnceDetailed(ctx context.Context) (maildirSyncCounts, e
 	for _, item := range pending {
 		delete(a.maildirDirs, item.target.Directory)
 	}
-	counts.DirectoriesScanned = len(pending)
 
 	knownFiles := map[string]knownMaildirFile{}
 	if len(pending) > 0 {
@@ -431,8 +434,12 @@ func (a *App) syncMaildirOnceDetailed(ctx context.Context) (maildirSyncCounts, e
 			unscannedDirs[dir] = struct{}{}
 			delete(a.maildirDirs, dir)
 			a.log.Warn("skip unreadable maildir directory", "dir", dir, "error", err)
+			if directoryErr == nil {
+				directoryErr = fmt.Errorf("read maildir directory %s: %w", dir, err)
+			}
 			continue
 		}
+		counts.DirectoriesScanned++
 		retryMove := false
 		for _, entry := range entries {
 			if err := ctx.Err(); err != nil {
@@ -450,11 +457,10 @@ func (a *App) syncMaildirOnceDetailed(ctx context.Context) (maildirSyncCounts, e
 				if err := ctx.Err(); err != nil {
 					return counts, err
 				}
-				counts.FileErrors++
 				if stored != "" {
 					retryMove = true
 				}
-				counts.fileErrorDetails = append(counts.fileErrorDetails, fmt.Sprintf("%s: %v", path, err))
+				counts.recordFileError(fmt.Sprintf("%s: %v", path, err))
 				a.log.Warn("maildir state sync failed", "path", path, "error", err)
 				continue
 			}
@@ -473,8 +479,7 @@ func (a *App) syncMaildirOnceDetailed(ctx context.Context) (maildirSyncCounts, e
 					if err := ctx.Err(); err != nil {
 						return counts, err
 					}
-					counts.FileErrors++
-					counts.fileErrorDetails = append(counts.fileErrorDetails, fmt.Sprintf("%s: %v", path, err))
+					counts.recordFileError(fmt.Sprintf("%s: %v", path, err))
 					a.log.Warn("unregistered maildir file import failed", "path", path, "error", err)
 					continue
 				}
@@ -491,8 +496,7 @@ func (a *App) syncMaildirOnceDetailed(ctx context.Context) (maildirSyncCounts, e
 				if err := ctx.Err(); err != nil {
 					return counts, err
 				}
-				counts.FileErrors++
-				counts.fileErrorDetails = append(counts.fileErrorDetails, fmt.Sprintf("%s: %v", path, err))
+				counts.recordFileError(fmt.Sprintf("%s: %v", path, err))
 				// 新文件已找到，认领失败时不能把消失的旧路径当成外部删除。
 				// 只保护相关候选，并强制下一轮重扫目标目录，否则源目录
 				// 会先因缺文件而重扫，目标目录却因签名未变被跳过。
@@ -573,9 +577,8 @@ func (a *App) syncMaildirOnceDetailed(ctx context.Context) (maildirSyncCounts, e
 		a.log.Warn("maildir backfill stopped early", "error", backfillErr, "backfilled", backfilled)
 	}
 	counts.Backfilled += backfilled
-	counts.FileErrors += len(backfillErrors)
 	for _, detail := range backfillErrors {
-		counts.fileErrorDetails = append(counts.fileErrorDetails, detail)
+		counts.recordFileError(detail)
 	}
 	cleaned, cleanedMailboxIDs, err := a.cleanupMissingMaildirMessages(ctx, seenFiles, scannedDirs, unscannedDirs, fullScan, directorySnapshots)
 	// cleanup 可能已经提交了部分 DELETE 才报错，这些删除同样要计数并通知
@@ -584,13 +587,7 @@ func (a *App) syncMaildirOnceDetailed(ctx context.Context) (maildirSyncCounts, e
 	for _, mailboxID := range cleanedMailboxIDs {
 		counts.markMailbox(mailboxID)
 	}
-	if err != nil {
-		return counts, err
-	}
-	if backfillErr != nil {
-		return counts, backfillErr
-	}
-	return counts, nil
+	return counts, errors.Join(directoryErr, err, backfillErr)
 }
 
 // legacyExternalMirrorFolderPattern matches mirror names written before .134:
@@ -1023,6 +1020,10 @@ func (a *App) checkMaildirFiles(ctx context.Context, unchanged map[maildirCheck]
 }
 
 func (a *App) maildirMailboxes(ctx context.Context) ([]maildirMailbox, error) {
+	// Keep only a bounded count from the previous successful read. Returned
+	// rows always have their own storage, and an empty result allocates none.
+	const maxCapacityHint = 16 * 1024
+	capacityHint := int(a.maildirMailboxCount.Load())
 	rows, err := a.db.QueryContext(ctx, `SELECT m.id,m.address,m.local_part,d.name FROM mailboxes m JOIN domains d ON d.id=m.domain_id WHERE m.status='active' AND d.status='active' ORDER BY m.address`)
 	if err != nil {
 		return nil, err
@@ -1033,6 +1034,9 @@ func (a *App) maildirMailboxes(ctx context.Context) ([]maildirMailbox, error) {
 		var mb maildirMailbox
 		if err := rows.Scan(&mb.ID, &mb.Address, &mb.LocalPart, &mb.Domain); err != nil {
 			return nil, err
+		}
+		if out == nil && capacityHint > 0 {
+			out = make([]maildirMailbox, 0, capacityHint)
 		}
 		out = append(out, mb)
 	}
@@ -1050,6 +1054,9 @@ func (a *App) maildirMailboxes(ctx context.Context) ([]maildirMailbox, error) {
 			if err := domainRows.Scan(&domain); err != nil {
 				return nil, err
 			}
+			if out == nil && capacityHint > 0 {
+				out = make([]maildirMailbox, 0, capacityHint)
+			}
 			out = append(out, maildirMailbox{
 				Address:         "__unregistered__@" + domain,
 				LocalPart:       "__unregistered__",
@@ -1062,6 +1069,7 @@ func (a *App) maildirMailboxes(ctx context.Context) ([]maildirMailbox, error) {
 			return nil, err
 		}
 	}
+	a.maildirMailboxCount.Store(int64(min(len(out), maxCapacityHint)))
 	return out, nil
 }
 
@@ -2020,7 +2028,9 @@ func messageHeaderSubject(header netmail.Header) string {
 func maildirMessageBodies(text, html string) (string, string) {
 	// 无纯文本或误将 CSS 填进 text/plain 时，从清洗后的 HTML 提取可见文字。
 	if strings.TrimSpace(text) == "" || (strings.TrimSpace(html) != "" && looksLikeStyleSheet(text)) {
-		text = mailHTMLText(html, false)
+		if visible := mailHTMLText(html, false); visible != "" || strings.TrimSpace(text) == "" {
+			text = visible
+		}
 	}
 	if strings.TrimSpace(html) == "" && strings.TrimSpace(text) != "" {
 		html = plainMailHTML(text)
@@ -2540,6 +2550,15 @@ func decodeMIMEBody(body []byte, charset, mediaType string) string {
 	if err != nil {
 		return string(body)
 	}
+	if len(body) >= 32<<10 {
+		// 大正文直接积累为字符串，避免转码完再复制整份字节切片。
+		var decoded strings.Builder
+		decoded.Grow(min(len(body), 1<<20))
+		if _, err := io.Copy(&decoded, reader); err != nil {
+			return string(body)
+		}
+		return decoded.String()
+	}
 	decoded, err := io.ReadAll(reader)
 	if err != nil {
 		return string(body)
@@ -2750,6 +2769,9 @@ func normalizeContentID(value string) string {
 		value = fields[0]
 	}
 	value = strings.TrimSpace(value)
+	if len(value) <= 512 {
+		return value
+	}
 	if runes := []rune(value); len(runes) > 512 {
 		value = string(runes[:512])
 	}

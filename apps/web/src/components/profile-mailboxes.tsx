@@ -45,6 +45,7 @@ import {
   externalFolderChanges,
   externalFolderLimit,
   isExternalInbox,
+  rebaseExternalFolderDraft,
   sameFolderNames,
 } from "@/lib/external-folder-changes"
 import { createTextMatcher } from "@/lib/text-matcher"
@@ -303,7 +304,6 @@ export function MailboxManagement({
         )}
         {mailboxes?.length ? (
           <OwnedMailboxList
-            key={selectedMailbox?.id}
             mailboxes={mailboxes}
             selectedMailbox={selectedMailbox}
             onCopy={onCopy}
@@ -616,8 +616,29 @@ function OwnedMailboxList({
 }) {
   const [search, setSearch] = React.useState("")
   const [page, setPage] = React.useState(1)
+  const [selectedId, setSelectedId] = React.useState(selectedMailbox?.id)
+  if (selectedId !== selectedMailbox?.id) {
+    setSelectedId(selectedMailbox?.id)
+    setSearch("")
+    setPage(1)
+  }
   const input = React.useRef<HTMLInputElement>(null)
   const list = React.useRef<HTMLDivElement>(null)
+  const pendingFocus = React.useRef<{ id: string; trigger: HTMLButtonElement } | null>(null)
+  React.useLayoutEffect(() => {
+    const pending = pendingFocus.current
+    pendingFocus.current = null
+    if (!pending || pending.id !== selectedMailbox?.id) return
+    if (
+      document.activeElement !== pending.trigger &&
+      (pending.trigger.isConnected || document.activeElement !== document.body)
+    )
+      return
+    const card = Array.from(
+      list.current?.querySelectorAll<HTMLElement>("[data-mailbox-id]") ?? []
+    ).find((item) => item.dataset.mailboxId === pending.id)
+    card?.querySelector<HTMLButtonElement>("[data-mailbox-copy]")?.focus({ preventScroll: true })
+  }, [selectedMailbox?.id])
   const matches = React.useMemo(() => {
     const match = createTextMatcher(search)
     const filtered = mailboxes.filter((item) => match(item.address, item.displayName))
@@ -725,7 +746,9 @@ function OwnedMailboxList({
                       variant="outline"
                       size="sm"
                       className={cn("min-w-0 max-w-full", profileActionIconClassName)}
-                      onClick={() => {
+                      onClick={(event) => {
+                        pendingFocus.current =
+                          event.detail === 0 ? { id: m.id, trigger: event.currentTarget } : null
                         list.current?.scrollIntoView({ block: "start" })
                         onSelect(m.id)
                       }}
@@ -734,6 +757,7 @@ function OwnedMailboxList({
                     </Button>
                   )}
                   <Button
+                    data-mailbox-copy
                     variant="outline"
                     size="sm"
                     className={cn("min-w-0 max-w-full", profileActionIconClassName)}
@@ -1339,7 +1363,14 @@ function ExternalFolderVisibilityDialog({
       generation: number
       baseline: ExternalImapFolder[]
     }) => {
-      function checkTarget() {
+      async function checkTarget() {
+        // 正常目录轮询不代表配置变化。等当前读取完成后，再核对同一份配置与基线。
+        await Promise.all(
+          [["external-imap-accounts"], queryKey].map((key) => {
+            const query = qc.getQueryCache().find({ queryKey: key, exact: true })
+            return query?.state.fetchStatus === "fetching" ? query.promise : undefined
+          })
+        )
         const state = qc.getQueryState<{ items: ExternalImapFolder[] }>(queryKey)
         if (
           generation !== authSessionGeneration() ||
@@ -1351,14 +1382,14 @@ function ExternalFolderVisibilityDialog({
         )
           throw new ApiError(409, "邮箱配置已变化，请关闭窗口重新打开后重试")
       }
-      checkTarget()
+      await checkTarget()
       if (order) {
         const result = await api.setExternalFolderOrder(account.id, order)
         if (result?.ok !== true || !sameFolderNames(result.folders, order))
           throw new ApiError(0, "无法确认文件夹顺序是否已保存")
       }
       if (hidden) {
-        if (order) checkTarget()
+        if (order) await checkTarget()
         const result = await api.setExternalHiddenFolders(account.id, hidden)
         if (result?.ok !== true || !sameFolderNames(result.hiddenFolders, hidden))
           throw new ApiError(0, "无法确认文件夹显示设置是否已保存")
@@ -1376,7 +1407,6 @@ function ExternalFolderVisibilityDialog({
         description: errorMessage(err, err instanceof ApiError ? err.status : undefined),
         variant: "destructive",
       })
-      setDraft(null)
     },
     onSettled: async (_, _error, { generation }) => {
       if (generation !== authSessionGeneration()) return
@@ -1389,8 +1419,14 @@ function ExternalFolderVisibilityDialog({
   // 重新打开时等待本次读取成功，不能用上次缓存初始化草稿。
   const loading = folders.fetchStatus !== "idle" || folders.isPending
   const original = folders.data?.items
+  const draftBaseline = React.useRef<ExternalImapFolder[] | undefined>(undefined)
   React.useEffect(() => {
-    setDraft(null)
+    if (!original) return
+    const previous = draftBaseline.current
+    draftBaseline.current = original
+    setDraft((current) =>
+      current && previous ? rebaseExternalFolderDraft(previous, current, original) : null
+    )
     setDragging("")
     setDropTarget("")
   }, [original])

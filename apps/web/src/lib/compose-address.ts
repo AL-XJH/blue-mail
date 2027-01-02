@@ -124,6 +124,7 @@ export function isPlausibleRecipient(raw: string): boolean {
 }
 
 export function utf8ByteLength(value: string): number {
+  if (!/[\u0080-\uffff]/.test(value)) return value.length
   let bytes = 0
   for (const ch of value) {
     const code = ch.codePointAt(0) || 0

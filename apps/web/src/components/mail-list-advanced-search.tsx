@@ -42,8 +42,14 @@ export function MailListAdvancedSearch({
   onClose: () => void
   returnFocus: React.RefObject<HTMLInputElement | null>
 }) {
-  const [draft, setDraft] = React.useState(() => parseMailSearchDraft(initial))
-  const result = buildMailSearchQuery(draft)
+  const [source] = React.useState(() => ({
+    query: initial,
+    draft: parseMailSearchDraft(initial),
+  }))
+  const [draft, setDraft] = React.useState(source.draft)
+  const built = buildMailSearchQuery(draft)
+  const unchanged = fields.every(([field]) => draft[field] === source.draft[field])
+  const result = unchanged && !("error" in built) ? { query: source.query } : built
   const id = React.useId()
   const composing = React.useRef(false)
   return (

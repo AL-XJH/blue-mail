@@ -12,6 +12,7 @@ import {
 } from "@/lib/compose-recipients"
 
 type RecipientInputProps = {
+  id?: string
   name?: string
   value: string
   onChange: (value: string) => void
@@ -27,6 +28,7 @@ type RecipientInputProps = {
 // 换成「姓名 <地址>」并保留其他收件人。输入法组合期间的 Enter 归输入法，
 // 不能拿来选中建议（中文/日文姓名几乎都会碰到）。
 export function RecipientInput({
+  id,
   name,
   value,
   onChange,
@@ -59,12 +61,13 @@ export function RecipientInput({
     [selection, value]
   )
   // 只在列表可见且存在查询词时订阅通讯录。收起后仍可用方向键从缓存重新打开。
-  const searching = open && !!segment?.text.trim()
+  const contactQuery = open ? segment?.text.trim() : undefined
+  const searching = !!contactQuery
   React.useEffect(() => {
-    if (!searching || !onSearchChange) return
+    if (!contactQuery || !onSearchChange) return
     onSearchChange(true)
     return () => onSearchChange(false)
-  }, [searching, onSearchChange])
+  }, [contactQuery, onSearchChange])
   const suggestions = React.useMemo(
     () =>
       searching && segment && contacts.length
@@ -136,6 +139,7 @@ export function RecipientInput({
     >
       <Input
         ref={inputRef}
+        id={id}
         name={name}
         placeholder={placeholder}
         aria-label={ariaLabel}

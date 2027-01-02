@@ -7,8 +7,9 @@ import type { ListResponse, MailMessage } from "@/lib/api-types"
 import { uiText, useLanguage as useUiLanguage } from "@/lib/language"
 import { errorMessage } from "@/lib/ui-errors"
 import { MESSAGE_DETAIL_QUERY_KEY } from "@/lib/query-cache"
-import { cn, decodeMimeHeader, formatBytes, formatDate } from "@/lib/utils"
+import { cn, decodeMimeHeader, formatBytes, formatDate, formatDateTime } from "@/lib/utils"
 import { useIsMobile } from "@/hooks/use-mobile"
+import { useLocalDateContext } from "@/hooks/use-local-date-context"
 import { ActionLabel } from "@/components/action-label"
 import { adminActionIconClassName, AdminRetryButton } from "@/components/admin-fields"
 import { Button } from "@/components/ui/button"
@@ -49,6 +50,7 @@ export function AdminMessagesSection({
   canDownload: boolean
 }) {
   useUiLanguage()
+  const dateContext = useLocalDateContext()
 
   const [query, setQuery] = React.useState("")
   const {
@@ -60,6 +62,12 @@ export function AdminMessagesSection({
     selectCategory,
   } = useAdminActivityFilters(query.trim())
   const [selectedId, setSelectedId] = React.useState<string | null>(null)
+  const detailTrigger = React.useRef<HTMLButtonElement>(null)
+  const searchInput = React.useRef<HTMLInputElement>(null)
+  const showDetail = React.useCallback((id: string, trigger: HTMLButtonElement) => {
+    detailTrigger.current = trigger
+    setSelectedId(id)
+  }, [])
   const messages = useInfiniteQuery({
     queryKey: ["admin", "messages", mailboxId, folder, debouncedQuery],
     queryFn: ({ pageParam, signal }) =>
@@ -73,7 +81,10 @@ export function AdminMessagesSection({
         signal
       ),
     initialPageParam: "",
-    getNextPageParam: (lastPage) => lastPage.nextCursor || undefined,
+    getNextPageParam: (lastPage, _pages, _pageParam, pageParams) => {
+      const next = lastPage.nextCursor
+      return next && !pageParams.includes(next) ? next : undefined
+    },
   })
   const detail = useQuery({
     // 共用正文排除前缀，避免管理员查看的正文被持久化到 sessionStorage。
@@ -96,6 +107,7 @@ export function AdminMessagesSection({
                 className="pointer-events-none absolute left-3 top-1/2 size-4 -translate-y-1/2 text-icon-muted transition-colors group-hover/search:text-icon-hover group-focus-within/search:text-icon-hover"
               />
               <Input
+                ref={searchInput}
                 value={query}
                 onChange={(event) => setQuery(event.target.value)}
                 placeholder={uiText("搜索主题、发件人或邮箱")}
@@ -123,7 +135,12 @@ export function AdminMessagesSection({
             </Select>
           </div>
         </div>
-        <AdminMessagesList pages={pages} canRead={canRead} onView={setSelectedId} />
+        <AdminMessagesList
+          pages={pages}
+          dateContext={dateContext}
+          canRead={canRead}
+          onView={showDetail}
+        />
         <ActivityFooter
           pending={pending}
           query={messages}
@@ -141,6 +158,15 @@ export function AdminMessagesSection({
         onOpenChange={(open) => {
           if (!open) setSelectedId(null)
         }}
+        onCloseAutoFocus={(event) => {
+          const target = detailTrigger.current?.isConnected
+            ? detailTrigger.current
+            : searchInput.current
+          if (target) {
+            event.preventDefault()
+            target.focus()
+          }
+        }}
       />
     </Card>
   )
@@ -149,18 +175,21 @@ export function AdminMessagesSection({
 // 追加游标页时保留旧页的引用和渲染结果。刷新、权限或布局变化仍会更新对应页。
 const AdminMessagesList = React.memo(function AdminMessagesList({
   pages,
+  dateContext,
   canRead,
   onView,
 }: {
   pages?: ListResponse<MailMessage>[]
+  dateContext: string
   canRead: boolean
-  onView: (id: string) => void
+  onView: (id: string, trigger: HTMLButtonElement) => void
 }) {
   const isMobile = useIsMobile()
   const rows = pages?.map((page, index) => (
     <AdminMessagesPage
       key={index}
       items={page.items}
+      dateContext={dateContext}
       isMobile={isMobile}
       canRead={canRead}
       onView={onView}
@@ -185,6 +214,7 @@ const AdminMessagesList = React.memo(function AdminMessagesList({
   )
 })
 
+// 日期上下文参与 memo 比较，让旧游标页也按当前时区重新格式化。
 const AdminMessagesPage = React.memo(function AdminMessagesPage({
   items,
   isMobile,
@@ -192,9 +222,10 @@ const AdminMessagesPage = React.memo(function AdminMessagesPage({
   onView,
 }: {
   items: MailMessage[]
+  dateContext: string
   isMobile: boolean
   canRead: boolean
-  onView: (id: string) => void
+  onView: (id: string, trigger: HTMLButtonElement) => void
 }) {
   if (!items?.length) return null
   return items.map((message) => {
@@ -211,7 +242,7 @@ const AdminMessagesPage = React.memo(function AdminMessagesPage({
               variant="ghost"
               size="sm"
               className={cn("min-w-0 max-w-full", adminActionIconClassName)}
-              onClick={() => onView(message.id)}
+              onClick={(event) => onView(message.id, event.currentTarget)}
             >
               <ActionLabel icon={Eye}>{uiText("查看")}</ActionLabel>
             </Button>
@@ -233,7 +264,10 @@ const AdminMessagesPage = React.memo(function AdminMessagesPage({
         </div>
         <div className="mt-3 flex items-center gap-2">
           <Badge variant="secondary">{folderName(message.folder)}</Badge>
-          <span className="text-xs tabular-nums text-muted-foreground">
+          <span
+            className="text-xs tabular-nums text-muted-foreground"
+            title={formatDateTime(message.receivedAt)}
+          >
             {formatDate(message.receivedAt)}
           </span>
         </div>
@@ -267,7 +301,10 @@ const AdminMessagesPage = React.memo(function AdminMessagesPage({
             <span className="min-w-0 truncate">{folderName(message.folder)}</span>
           </Badge>
         </TableCell>
-        <TableCell className="tabular-nums text-muted-foreground">
+        <TableCell
+          className="tabular-nums text-muted-foreground"
+          title={formatDateTime(message.receivedAt)}
+        >
           {formatDate(message.receivedAt)}
         </TableCell>
         <TableCell className="text-right">
@@ -276,7 +313,7 @@ const AdminMessagesPage = React.memo(function AdminMessagesPage({
               variant="ghost"
               size="sm"
               className={cn("min-w-0 max-w-full", adminActionIconClassName)}
-              onClick={() => onView(message.id)}
+              onClick={(event) => onView(message.id, event.currentTarget)}
             >
               <ActionLabel icon={Eye}>{uiText("查看")}</ActionLabel>
             </Button>
@@ -298,6 +335,7 @@ function AdminMessageDialog({
   loading,
   open,
   onOpenChange,
+  onCloseAutoFocus,
 }: {
   message?: MailMessage
   canDownload: boolean
@@ -306,11 +344,15 @@ function AdminMessageDialog({
   loading: boolean
   open: boolean
   onOpenChange: (open: boolean) => void
+  onCloseAutoFocus: React.ComponentProps<typeof DialogContent>["onCloseAutoFocus"]
 }) {
   useUiLanguage()
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="max-h-[86vh] overflow-y-auto sm:max-w-4xl">
+      <DialogContent
+        className="max-h-[86vh] overflow-y-auto sm:max-w-4xl"
+        onCloseAutoFocus={onCloseAutoFocus}
+      >
         <DialogHeader>
           <DialogTitle>
             {loading ? uiText("加载中...") : message?.subject || uiText("邮件详情")}
@@ -336,7 +378,7 @@ function AdminMessageDialog({
                 value={message.recipientAddress || message.to?.join(", ") || ""}
               />
               <MessageMeta label={uiText("文件夹")} value={folderName(message.folder)} />
-              <MessageMeta label={uiText("时间")} value={formatDate(message.receivedAt)} />
+              <MessageMeta label={uiText("时间")} value={formatDateTime(message.receivedAt)} />
             </div>
             <div className="overflow-hidden rounded-lg border">
               <React.Suspense fallback={<p role="status">{uiText("加载中...")}</p>}>
@@ -381,7 +423,7 @@ function MessageMeta({ label, value }: { label: string; value: string }) {
   return (
     <div className="min-w-0">
       <div className="text-xs text-muted-foreground">{uiText(label)}</div>
-      <div className="truncate font-medium">{value || "-"}</div>
+      <div className="font-medium whitespace-pre-wrap wrap-anywhere">{value || "-"}</div>
     </div>
   )
 }
@@ -400,7 +442,7 @@ function folderName(folder: string) {
 }
 
 function adminSenderDisplayName(message: MailMessage) {
-  const fromName = decodeMimeHeader(message.fromName?.trim() || "")
+  const fromName = decodeMimeHeader(message.fromName?.trim() || "").trim()
   if (fromName) return fromName
   const text = decodeMimeHeader(message.from.trim())
   const namedAddress = text.match(/^"?([^"<]+?)"?\s*<[^>]+>$/)
@@ -425,7 +467,7 @@ function adminMessageRecipientSummary(message: MailMessage): {
 }
 
 function adminSenderTitle(message: MailMessage) {
-  const name = decodeMimeHeader(message.fromName?.trim() || "")
+  const name = decodeMimeHeader(message.fromName?.trim() || "").trim()
   const from = decodeMimeHeader(message.from)
   return name ? `${name} <${from}>` : from
 }

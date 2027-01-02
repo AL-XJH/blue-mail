@@ -789,10 +789,14 @@ func (a *App) telegramSummarize(ctx context.Context, body string) (string, error
 		return "", fmt.Errorf("summary http %d", resp.StatusCode)
 	}
 	var parsed translateAIChatResponse
-	if err := json.Unmarshal(raw, &parsed); err != nil || len(parsed.Choices) == 0 {
+	if err := json.Unmarshal(raw, &parsed); err != nil || parsed.Error != nil || len(parsed.Choices) == 0 {
 		return "", errors.New("summary response is invalid")
 	}
-	out := strings.TrimSpace(parsed.Choices[0].Message.Content)
+	choice := parsed.Choices[0]
+	if choice.FinishReason != "" && choice.FinishReason != "stop" {
+		return "", errors.New("summary is incomplete")
+	}
+	out := strings.TrimSpace(choice.Message.Content)
 	if out == "" {
 		return "", errors.New("summary is empty")
 	}
@@ -805,14 +809,16 @@ func (payload telegramNotificationPayload) hasTelegramCardHeader() bool {
 
 func telegramPreviewPage(payload telegramNotificationPayload, page int) (string, int) {
 	legacy := !payload.hasTelegramCardHeader()
-	body := normalizePlainBody(payload.Body)
+	body := payload.Body
+	takeChunk := takeTelegramFullChunk
 	if legacy {
-		body = strings.TrimSpace(strings.TrimSpace(payload.Text) + "\n\n" + body)
+		body = strings.TrimSpace(strings.TrimSpace(payload.Text) + "\n\n" + normalizePlainBody(body))
+		takeChunk = takeTelegramChunk
 	}
 	var text string
 	pages := 0
 	for {
-		chunk, rest := takeTelegramChunk(body)
+		chunk, rest := takeChunk(body)
 		pages++
 		if pages == page {
 			text = chunk

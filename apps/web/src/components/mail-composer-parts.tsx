@@ -32,7 +32,7 @@ import { Skeleton } from "@/components/ui/skeleton"
 import { toast } from "@/hooks/use-toast"
 import { uiText, useLanguage as useUiLanguage } from "@/lib/language"
 import { draftFilenameError, filenameStemEnd } from "@/lib/draft-file-name"
-import { cn, formatBytes } from "@/lib/utils"
+import { cn, formatBytes, isComposing } from "@/lib/utils"
 import { MAX_TOTAL_ATTACHMENT_BYTES } from "@/lib/mail-size"
 import { composeAttachmentProblem } from "@/lib/compose-attachment-intake"
 import {
@@ -49,12 +49,28 @@ export const RejectedAttachments = React.memo(function RejectedAttachments({
   onResolve,
 }: {
   files: File[]
-  rejected: { file: File }[]
+  rejected: { id: number; file: File }[]
   maxFileBytes: number
-  onResolve: (index: number | "all", retry: boolean) => void
+  onResolve: (index: number | "all", retry: boolean) => number | undefined
 }) {
   const [visible, setVisible] = React.useState(20)
+  const group = React.useRef<HTMLDivElement>(null)
   const remaining = MAX_TOTAL_ATTACHMENT_BYTES - files.reduce((sum, file) => sum + file.size, 0)
+  function resolve(
+    event: React.MouseEvent<HTMLButtonElement>,
+    index: number | "all",
+    retry: boolean
+  ) {
+    const source = event.currentTarget
+    const focused = document.activeElement === source
+    const count = onResolve(index, retry)
+    if (count === undefined || !focused) return
+    const target = count > 0 ? group.current : source.closest<HTMLElement>('[role="dialog"]')
+    target?.focus({ preventScroll: true })
+  }
+  function handleActionKeyDown(event: React.KeyboardEvent<HTMLButtonElement>) {
+    if (event.key === "Enter" && event.repeat) event.preventDefault()
+  }
   function reason(file: File) {
     switch (composeAttachmentProblem(file.size, maxFileBytes, files.length, remaining)) {
       case "file-size":
@@ -67,7 +83,9 @@ export const RejectedAttachments = React.memo(function RejectedAttachments({
   }
   return (
     <div
+      ref={group}
       role="group"
+      tabIndex={-1}
       aria-label={uiText("未添加的文件")}
       className="min-w-0 shrink-0 border-t border-border/70 bg-card px-3 py-3 sm:px-6"
     >
@@ -86,18 +104,19 @@ export const RejectedAttachments = React.memo(function RejectedAttachments({
               variant="ghost"
               size="sm"
               className={cn("ml-auto min-w-0 max-w-full px-2", toolbarIconClass)}
-              onClick={() => onResolve("all", false)}
+              onKeyDown={handleActionKeyDown}
+              onClick={(event) => resolve(event, "all", false)}
             >
               <ActionLabel icon={X}>{uiText("全部忽略")}</ActionLabel>
             </Button>
           )}
         </div>
         <div className="max-h-40 divide-y divide-border/70 overflow-y-auto">
-          {rejected.slice(0, visible).map(({ file }, index) => {
+          {rejected.slice(0, visible).map(({ id, file }, index) => {
             const problem = reason(file)
             return (
               <div
-                key={index}
+                key={id}
                 className="flex flex-wrap items-center gap-x-3 gap-y-1 px-2.5 py-2 sm:px-3"
               >
                 <div className="min-w-0 flex-1 basis-40 wrap-anywhere">
@@ -115,7 +134,8 @@ export const RejectedAttachments = React.memo(function RejectedAttachments({
                       variant="outline"
                       className={cn("min-w-0 max-w-full px-2", toolbarIconClass)}
                       aria-label={uiText("重试添加 {0}", [file.name])}
-                      onClick={() => onResolve(index, true)}
+                      onKeyDown={handleActionKeyDown}
+                      onClick={(event) => resolve(event, index, true)}
                     >
                       <ActionLabel icon={RotateCcw}>{uiText("重试添加")}</ActionLabel>
                     </Button>
@@ -126,7 +146,8 @@ export const RejectedAttachments = React.memo(function RejectedAttachments({
                     variant="ghost"
                     className={cn("min-w-0 max-w-full px-2", toolbarIconClass)}
                     aria-label={uiText("忽略 {0}", [file.name])}
-                    onClick={() => onResolve(index, false)}
+                    onKeyDown={handleActionKeyDown}
+                    onClick={(event) => resolve(event, index, false)}
                   >
                     <ActionLabel icon={X}>{uiText("忽略")}</ActionLabel>
                   </Button>
@@ -177,10 +198,12 @@ export function ComposerSkeleton() {
 
 export function ComposeField({
   label,
+  htmlFor,
   children,
   action,
 }: {
   label: string
+  htmlFor: string
   children: React.ReactNode
   action?: React.ReactNode
 }) {
@@ -188,7 +211,10 @@ export function ComposeField({
 
   return (
     <div className="group flex min-w-0 shrink-0 items-start gap-2 border-b border-border/70 bg-card px-3 py-2 transition-colors focus-within:border-brand/45 sm:px-6">
-      <Label className="flex h-9 w-14 shrink-0 items-center text-[13px] text-muted-foreground transition-colors group-focus-within:text-brand-strong sm:w-16 sm:text-sm">
+      <Label
+        htmlFor={htmlFor}
+        className="flex h-9 w-14 shrink-0 items-center text-[13px] text-muted-foreground transition-colors group-focus-within:text-brand-strong sm:w-16 sm:text-sm"
+      >
         {uiText(label)}
       </Label>
       <div className="flex min-w-0 flex-1 flex-col gap-1 sm:flex-row sm:items-center sm:gap-2 max-sm:[&_[role=listbox]]:-left-16">
@@ -809,9 +835,11 @@ export function InsertContentDialog({
   const [url, setUrl] = React.useState("")
   const [text, setText] = React.useState("")
   const [alt, setAlt] = React.useState("")
+  const composing = React.useRef(false)
 
   React.useEffect(() => {
     if (!state) return
+    composing.current = false
     setUrl(state.url || "")
     setText(state.kind === "link" ? state.selectedText : "")
     setAlt(state.alt || "")
@@ -836,7 +864,18 @@ export function InsertContentDialog({
 
   return (
     <Dialog open={!!state} onOpenChange={onOpenChange}>
-      <DialogContent className="w-[min(94vw,28rem)] bg-card p-4 sm:p-5">
+      <DialogContent
+        className="w-[min(94vw,28rem)] bg-card p-4 sm:p-5"
+        onCompositionStartCapture={() => {
+          composing.current = true
+        }}
+        onCompositionEndCapture={() => {
+          composing.current = false
+        }}
+        onEscapeKeyDown={(event) => {
+          if (composing.current || isComposing(event)) event.preventDefault()
+        }}
+      >
         <form className="grid min-w-0 gap-4" onSubmit={submit}>
           <ComposerDialogHeading icon={kind === "link" ? <Link /> : <Image />}>
             {kind === "link"

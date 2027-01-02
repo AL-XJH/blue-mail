@@ -37,7 +37,10 @@ function constrainDeclaration(css: string) {
 }
 
 export function constrainMobilePadding(css: string, inline = false) {
-  if (!/padding/i.test(css)) return css
+  const padding = inline ? /padding/i : /padding(?!-(?:top|bottom))/i
+  if (!padding.test(css)) return css
+  // 只处理可能改写的长样式表；其他属性或注释中的疑似长度仍交给原解析。
+  if (!inline && css.length >= 1024 && !/[.\d](?:px|pt|pc|in|cm|mm|q)/i.test(css)) return css
   const boundary =
     /\/\*[\s\S]*?(?:\*\/|$)|"(?:\\[\s\S]|[^"\\\r\n\f])*"?|'(?:\\[\s\S]|[^'\\\r\n\f])*'?|\\[\s\S]|[{};()[\]]/g
   let depth = inline ? 1 : 0
@@ -46,11 +49,23 @@ export function constrainMobilePadding(css: string, inline = false) {
   let start = 0
   let lastChange = 0
   let result = ""
+  let lastDeclaration = ""
+  let lastRewrite = ""
   const rewrite = (end: number) => {
     if (!depth) return
+    if (inline && start < end) {
+      const first = css.charCodeAt(start) | 32
+      // 属性名前允许空白或注释；直接以其他 ASCII 字母开头的声明不可能是 padding。
+      if (first >= 97 && first <= 122 && first !== 112) return
+    }
     const raw = css.slice(start, end)
-    const next = constrainDeclaration(raw)
+    const reusable = !inline && raw.length <= 256
+    const next = reusable && raw === lastDeclaration ? lastRewrite : constrainDeclaration(raw)
     if (next === raw) return
+    if (reusable) {
+      lastDeclaration = raw
+      lastRewrite = next
+    }
     result += css.slice(lastChange, start) + next
     lastChange = end
   }

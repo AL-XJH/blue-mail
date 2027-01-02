@@ -1,5 +1,6 @@
 import { uiText, useLanguage as useUiLanguage } from "@/lib/language"
 import * as React from "react"
+import { isComposing } from "@/lib/utils"
 import { ShieldCheck, Trash2 } from "lucide-react"
 import type { ForwardAddress, MailRule, Mailbox, TelegramSettings } from "@/lib/api"
 import { Button } from "@/components/ui/button"
@@ -80,6 +81,11 @@ export function RulesSection({
 }) {
   useUiLanguage()
 
+  const composing = React.useRef(false)
+  React.useEffect(() => {
+    composing.current = false
+  }, [open])
+
   const telegramReady =
     canNotify &&
     !telegramPending &&
@@ -118,6 +124,15 @@ export function RulesSection({
         <DialogContent
           closeDisabled={creating}
           aria-describedby={undefined}
+          onCompositionStartCapture={() => {
+            composing.current = true
+          }}
+          onCompositionEndCapture={() => {
+            composing.current = false
+          }}
+          onEscapeKeyDown={(event) => {
+            if (composing.current || isComposing(event)) event.preventDefault()
+          }}
           className="flex h-dvh max-h-none w-screen max-w-none flex-col gap-0 overflow-hidden rounded-none bg-card p-0 sm:h-auto sm:max-h-[92dvh] sm:w-[min(94vw,64rem)] sm:rounded-lg"
         >
           <DialogHeader className="shrink-0 border-b px-4 py-4 pr-12 text-left sm:px-6 sm:pr-16">

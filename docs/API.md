@@ -440,6 +440,10 @@ Authorization: Bearer lq_xxx
 
 **分页：** `limit` 默认 `50`（最大 `100`）；把响应里的 `nextCursor` 原样作为 `cursor` 传回获取下一页。结果按地址排序。
 
+`q` matches the mailbox address, display name, or owner email before pagination. Display-name matching uses Unicode lowercase conversion on SQLite, so `Équipe` and `équipe` match the same names. `%`, `_`, and `!` in `q` are treated literally. The same matching applies to the management mailbox list.
+
+`q` 在分页前匹配邮箱地址、显示名或所属用户邮箱。SQLite 的显示名与查询词使用相同的 Unicode 小写转换，`Équipe` 和 `équipe` 可匹配同名邮箱；`%`、`_`、`!` 按字面匹配。管理端邮箱列表沿用相同规则。
+
 ### Create mailbox
 
 The management UI's **Add mailbox** action (`POST /api/admin/mailboxes`) only attaches a mailbox to an active, existing `userId` and inherits that user's password. Create login users separately in **User Management** (`POST /api/admin/users`). It does not create users or change their password or role; legacy `password`, `role`, and `ownerEmail` fields are ignored. The public OpenAPI endpoint below retains its existing owner-resolution and password behavior.
@@ -868,6 +872,8 @@ The target must be a public HTTPS URL by default. Redirects, URL credentials, lo
 恢复优先使用原文件夹，其次使用同一邮箱的本地 Inbox。当前文件夹、外部 IMAP 镜像、草稿箱、垃圾箱和垃圾邮件目录均不可作为目标。没有可用目标时，手动恢复返回 HTTP 409，保留提醒和已有重试时间。后台到期扫描会在一分钟后重试，原提醒时间不变。
 
 ## Webmail Message Threads / Webmail 邮件会话
+
+Webmail 的邮件列表、星标及聚合列表、导入邮件列表和会话列表在相对日期搜索中，以首屏请求时间为计算基准；后续页原样回传游标并保持筛选条件，跨 UTC 午夜仍沿用同一时间基准。删除游标发起新查询时使用当前时间。旧游标及数字偏移量继续兼容，其缺失的基准时间在本次请求确定，并随下一页游标传递。客户端无需解析游标。
 
 两个接口均使用登录会话及 `mail.read` 权限。共享邮件按可见范围过滤，外部账号导入邮件不进入这些会话视图。
 

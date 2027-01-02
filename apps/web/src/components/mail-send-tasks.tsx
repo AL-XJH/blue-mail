@@ -31,7 +31,7 @@ import { ActionLabel } from "@/components/action-label"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { MailListSearch } from "@/components/mail-list-search"
-import { mailPageSelections, toggleMailSelection } from "@/lib/mail-selection"
+import { mailPageSelections, toggleMailSelection, type MailSelection } from "@/lib/mail-selection"
 import { canRunDeliveryTask } from "@/lib/mail-delivery-tasks"
 import {
   Dialog,
@@ -63,6 +63,7 @@ import { cn, formatDateTime } from "@/lib/utils"
 type ScheduledStatusFilter = "all" | ScheduledSend["status"]
 
 type DeliveryTask = ScheduledSend | SendQueueItem
+type TaskSelectionAnchor = React.RefObject<MailSelection>
 type PausedFetch = "initial" | "refresh"
 type TaskMailRow<T extends DeliveryTask> = { id: string; message: MessageRowData; raw: T }
 const noDrafts = new Set<string>()
@@ -117,7 +118,8 @@ const scheduledRow = taskRowMapper<ScheduledSend>((item) => {
     cc: [],
     sentAt: item.sendAt,
     receivedAt: item.sendAt || item.updatedAt,
-    snippet: failure || item.snippet || `计划发送：${formatDateTime(item.sendAt)}`,
+    snippet: failure || item.snippet || "",
+    scheduledSnippetAt: !failure && !item.snippet ? item.sendAt : undefined,
     isRead: item.status !== "failed",
     isStarred: false,
     hasAttachments: false,
@@ -197,6 +199,7 @@ export function ScheduledSendView(props: {
   onSelectedTaskChange: (id: string | null) => void
   checkedTaskIds: string[]
   onCheckedTaskIdsChange: React.Dispatch<React.SetStateAction<string[]>>
+  selectionAnchor: TaskSelectionAnchor
   items: ScheduledSend[]
   total: number
   loading: boolean
@@ -347,6 +350,7 @@ export function ScheduledSendView(props: {
       onSelectedTaskChange={props.onSelectedTaskChange}
       checkedTaskIds={props.checkedTaskIds}
       onCheckedTaskIdsChange={props.onCheckedTaskIdsChange}
+      selectionAnchor={props.selectionAnchor}
       pendingIds={props.pendingIds}
       title={uiText("定时发送")}
       items={props.loadError ? emptyTaskItems : props.items}
@@ -358,6 +362,7 @@ export function ScheduledSendView(props: {
       loadError={props.loadError}
       query={props.query}
       search={props.search}
+      localSearch
       inputRef={props.inputRef}
       onClearFilters={() => props.onStatusFilterChange("all")}
       filterActive={props.statusFilter !== "all"}
@@ -479,10 +484,12 @@ const queueRow = taskRowMapper<SendQueueItem>((item) => {
 
 export function SendQueueView({
   part,
+  filterKey,
   selectedTaskId,
   onSelectedTaskChange,
   checkedTaskIds,
   onCheckedTaskIdsChange,
+  selectionAnchor,
   items,
   total,
   nextCursor,
@@ -522,10 +529,12 @@ export function SendQueueView({
   onPageSizeChange,
 }: {
   part?: "left" | "right" | "both"
+  filterKey: string
   selectedTaskId: string | null
   onSelectedTaskChange: (id: string | null) => void
   checkedTaskIds: string[]
   onCheckedTaskIdsChange: React.Dispatch<React.SetStateAction<string[]>>
+  selectionAnchor: TaskSelectionAnchor
   items: SendQueueItem[]
   total?: number
   nextCursor: string
@@ -566,8 +575,10 @@ export function SendQueueView({
 }) {
   useUiLanguage()
 
+  const filterId = React.useId()
   const [filterDialogOpen, setFilterDialogOpen] = React.useState(false)
-  const filterActive = status !== "all" || !!messageId || !!recipient || !!from || !!to
+  const filterActive =
+    status !== "all" || !!messageId.trim() || !!recipient.trim() || !!from || !!to
   const filtered = filterActive || !!searchQuery.trim()
   // 活动任务数不含投递历史。只有未筛选的结果才能确认整个邮箱没有可清理的记录。
   const queueEmpty =
@@ -576,7 +587,7 @@ export function SendQueueView({
     (total === 0 || (total === undefined && pageIndex === 0 && !items.length && !nextCursor))
 
   const renderDetail = (item: SendQueueItem, onClose: () => void) => {
-    const canRetry = item.status === "failed" && item.retryable !== false
+    const canRetry = canRunDeliveryTask(item, "retry")
     const retryScheduled = item.status === "failed" && item.retryState === "scheduled"
     const canCancel = item.status === "queued" || item.status === "failed"
     const failure = item.lastError || item.error || item.failureReason || ""
@@ -669,6 +680,11 @@ export function SendQueueView({
               {uiText(sendQueueSourceLabel(item.source))}
             </span>
           </div>
+          {item.status === "failed" && item.payloadAvailable === false && (
+            <p className="text-sm text-muted-foreground">
+              {uiText("原始报文")}：{uiText("已清理，无法重试")}
+            </p>
+          )}
           <div className="rounded-xl border border-border/70 p-4 text-sm">
             <div className="space-y-3">
               <div className="flex justify-between gap-4">
@@ -730,8 +746,10 @@ export function SendQueueView({
               </div>
               {item.status === "failed" && (
                 <div className="mt-2 text-muted-foreground">
-                  {retryScheduled && item.nextAttemptAt
-                    ? uiText("将于 {0} 自动重试", [formatDateTime(item.nextAttemptAt)])
+                  {retryScheduled
+                    ? item.nextAttemptAt
+                      ? uiText("将于 {0} 自动重试", [formatDateTime(item.nextAttemptAt)])
+                      : uiText("等待自动重试，具体时间待定")
                     : uiText("已停止自动重试")}
                 </div>
               )}
@@ -769,9 +787,11 @@ export function SendQueueView({
         onSelectedTaskChange={onSelectedTaskChange}
         checkedTaskIds={checkedTaskIds}
         onCheckedTaskIdsChange={onCheckedTaskIdsChange}
+        selectionAnchor={selectionAnchor}
         pendingIds={pendingIds}
         clearing={clearing}
         title={uiText("发送队列")}
+        filterKey={filterKey}
         items={loading || loadError ? emptyTaskItems : items}
         mapRow={queueRow}
         total={total}
@@ -827,18 +847,28 @@ export function SendQueueView({
           </DialogHeader>
           <div className="space-y-3">
             <div className="space-y-1.5">
-              <label className="text-xs font-medium text-muted-foreground">Message-ID</label>
+              <label
+                htmlFor={`${filterId}-message-id`}
+                className="text-xs font-medium text-muted-foreground"
+              >
+                Message-ID
+              </label>
               <Input
+                id={`${filterId}-message-id`}
                 value={messageId}
                 onChange={(e) => onMessageIdChange(e.target.value)}
                 placeholder={uiText("精确匹配 Message-ID")}
               />
             </div>
             <div className="space-y-1.5">
-              <label className="text-xs font-medium text-muted-foreground">
+              <label
+                htmlFor={`${filterId}-recipient`}
+                className="text-xs font-medium text-muted-foreground"
+              >
                 {uiText("收件人")}
               </label>
               <Input
+                id={`${filterId}-recipient`}
                 value={recipient}
                 onChange={(e) => onRecipientChange(e.target.value)}
                 placeholder={uiText("按收件人地址筛选")}
@@ -846,20 +876,28 @@ export function SendQueueView({
             </div>
             <div className="grid grid-cols-2 gap-2">
               <div className="space-y-1.5">
-                <label className="text-xs font-medium text-muted-foreground">
+                <label
+                  htmlFor={`${filterId}-from`}
+                  className="text-xs font-medium text-muted-foreground"
+                >
                   {uiText("开始时间")}
                 </label>
                 <Input
+                  id={`${filterId}-from`}
                   type="datetime-local"
                   value={from}
                   onChange={(e) => onFromChange(e.target.value)}
                 />
               </div>
               <div className="space-y-1.5">
-                <label className="text-xs font-medium text-muted-foreground">
+                <label
+                  htmlFor={`${filterId}-to`}
+                  className="text-xs font-medium text-muted-foreground"
+                >
                   {uiText("结束时间")}
                 </label>
                 <Input
+                  id={`${filterId}-to`}
                   type="datetime-local"
                   value={to}
                   onChange={(e) => onToChange(e.target.value)}
@@ -898,6 +936,7 @@ function MailboxStyleListView<T extends DeliveryTask>({
   onSelectedTaskChange,
   checkedTaskIds,
   onCheckedTaskIdsChange,
+  selectionAnchor: anchor,
   title,
   items,
   mapRow,
@@ -908,8 +947,10 @@ function MailboxStyleListView<T extends DeliveryTask>({
   loadError,
   query,
   search,
+  localSearch = false,
   inputRef,
   filterActive,
+  filterKey,
   filterLabel,
   filterOptions,
   onFilterSelect,
@@ -936,6 +977,7 @@ function MailboxStyleListView<T extends DeliveryTask>({
   onSelectedTaskChange: (id: string | null) => void
   checkedTaskIds: string[]
   onCheckedTaskIdsChange: React.Dispatch<React.SetStateAction<string[]>>
+  selectionAnchor: TaskSelectionAnchor
   title: string
   items: T[]
   mapRow: (item: T) => TaskMailRow<T>
@@ -946,8 +988,10 @@ function MailboxStyleListView<T extends DeliveryTask>({
   loadError?: string
   query: string
   search: TaskSearch["search"]
+  localSearch?: boolean
   inputRef: TaskSearch["inputRef"]
   filterActive: boolean
+  filterKey?: string
   filterLabel: string
   filterOptions: { value: string; label: string }[]
   onFilterSelect: (value: string) => void
@@ -984,9 +1028,20 @@ function MailboxStyleListView<T extends DeliveryTask>({
     if (!checkedIds.length) return
     const visibleIds = new Set(rows.map((row) => row.id))
     if (checkedIds.some((id) => !visibleIds.has(id))) {
-      setCheckedIds((prev) => prev.filter((id) => visibleIds.has(id)))
+      const remaining = checkedIds.filter((id) => visibleIds.has(id))
+      if (anchor.current.ids === checkedIds) {
+        anchor.current = {
+          ids: remaining,
+          anchor:
+            anchor.current.anchor && visibleIds.has(anchor.current.anchor)
+              ? anchor.current.anchor
+              : undefined,
+        }
+      }
+      // 清理只属于本次可见页快照，期间用户的新选择交给下一次渲染核对。
+      setCheckedIds((prev) => (prev === checkedIds ? remaining : prev))
     }
-  }, [rows, pending, loadError, checkedIds, setCheckedIds])
+  }, [rows, pending, loadError, checkedIds, setCheckedIds, anchor])
 
   const canOrganize = !loadError && !!onBatchCancel
   const checked = new Set(checkedIds)
@@ -1010,7 +1065,6 @@ function MailboxStyleListView<T extends DeliveryTask>({
       "可重试的任务",
       rows.filter((row) => canRunDeliveryTask(row.raw, "retry")).map((row) => row.id),
     ])
-  const anchor = React.useRef<{ ids: string[]; anchor?: string }>({ ids: [] })
   const toggle = (id: string, value: boolean, extend: boolean) => {
     if (!canOrganize || clearing || pending) return
     const next = toggleMailSelection(
@@ -1137,6 +1191,7 @@ function MailboxStyleListView<T extends DeliveryTask>({
       search={search}
       inputRef={inputRef}
       pending={loading}
+      localSearch={localSearch}
       taskFilter={filterMenu}
     />
   )
@@ -1184,7 +1239,7 @@ function MailboxStyleListView<T extends DeliveryTask>({
 
   const listContent = (
     <MailListScrollArea
-      scope={JSON.stringify([pageSize, filterLabel, query])}
+      scope={filterKey ?? JSON.stringify([pageSize, filterLabel, query])}
       page={pageIndex}
       pending={loading && !loadError}
     >
@@ -1365,6 +1420,7 @@ function TaskLoadError({
 
 export function SendQueueAuditDialog({
   open,
+  subject,
   loading,
   pausedFetch,
   loadError,
@@ -1373,6 +1429,7 @@ export function SendQueueAuditDialog({
   onOpenChange,
 }: {
   open: boolean
+  subject?: string
   loading: boolean
   pausedFetch?: PausedFetch
   loadError?: string
@@ -1387,7 +1444,10 @@ export function SendQueueAuditDialog({
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent className="w-[min(92vw,42rem)] max-w-none">
         <DialogHeader>
-          <DialogTitle>{uiText("投递时间线")}</DialogTitle>
+          <DialogTitle className="wrap-anywhere">
+            {uiText("投递时间线")}
+            {subject && ` · ${subject}`}
+          </DialogTitle>
         </DialogHeader>
         <div className="max-h-[60vh] overflow-auto pr-1">
           {loadError && <TaskLoadError message={loadError} retrying={loading} onRetry={onRetry} />}

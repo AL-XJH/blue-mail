@@ -2,10 +2,13 @@ import * as React from "react"
 
 // 文本和日期编辑共用防抖窗口。选择邮箱、文件夹或事件时立即一起提交，
 // 避免先发送上一次的搜索条件，再用当前内容请求一遍。
-export function useAdminActivityFilters<T extends string | object>(draft: T) {
-  const [filters, setFilters] = React.useState(draft)
-  const [mailboxId, setMailboxId] = React.useState("all")
-  const [category, setCategory] = React.useState("all")
+export function useAdminActivityFilters<T extends string | object>(
+  draft: T,
+  initial?: { filters: T; mailboxId: string; category: string }
+) {
+  const [filters, setFilters] = React.useState(initial?.filters ?? draft)
+  const [mailboxId, setMailboxId] = React.useState(initial?.mailboxId ?? "all")
+  const [category, setCategory] = React.useState(initial?.category ?? "all")
   React.useEffect(() => {
     if (filters === draft) return
     const timer = window.setTimeout(() => setFilters(draft), 300)

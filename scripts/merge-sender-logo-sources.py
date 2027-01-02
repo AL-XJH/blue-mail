@@ -369,8 +369,12 @@ def svg_ratio(path: Path) -> float | None:
 
 
 def manual_asset_targets(asset_plan: dict[str, Path], wanted: set[str]) -> dict[str, str]:
-    """Prefer exact stems, then the first hyphen-delimited prefix or suffix in source order."""
+    """Prefer exact brands with or without a source prefix before partial names."""
     targets = {slug: slug for slug in wanted if slug in asset_plan}
+    for stem in asset_plan:
+        source, separator, brand = stem.partition("-")
+        if separator and source in ("vlz", "gb", "lg", "sv", "tsvg", "svgl", "si") and brand in wanted:
+            targets.setdefault(brand, stem)
     for stem in asset_plan:
         for i, char in enumerate(stem):
             if char == "-":
@@ -585,8 +589,10 @@ def merge(args: argparse.Namespace, incoming: Path) -> None:
         root; when nothing does, leave the domain to the favicon pass.
         """
         root = re.sub(r"[^a-z0-9]", "", dom.split(".")[0])
-        best, best_score = None, 0
+        best, best_score, best_key = None, 0, None
         for c in cands:
+            if not c.get("svg") or c["slug"] in LG_DROP_SLUGS:
+                continue
             brand = re.sub(r"[^a-z0-9]", "", norm(c.get("brand") or ""))
             slug = re.sub(r"[^a-z0-9]", "", c["slug"])
             score = 0
@@ -598,8 +604,11 @@ def merge(args: argparse.Namespace, incoming: Path) -> None:
                 score = 2
             elif slug == root:
                 score = 2
-            if score > best_score:
-                best, best_score = c, score
+            # Resume checkpoints can append an earlier sitemap page last.
+            # Resolve equal scores independently of checkpoint insertion order.
+            key = (c["slug"], c["svg"], c.get("brand") or "")
+            if score > best_score or (score == best_score and (best_key is None or key < best_key)):
+                best, best_score, best_key = c, score, key
         return best if best_score >= 2 else None
 
     if args.logotyp_json:

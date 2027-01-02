@@ -493,7 +493,8 @@ export function MessageContextMenu({
     onMoveToFolder(message, folderName)
     onClose()
   }
-  const hasLabel = canManageLabels && labels.length ? mailLabelMembership(message.labels) : null
+  const hasLabel =
+    canManageLabels && labels.length ? mailLabelMembership(message.labels, false) : null
   // 外部导入件的整理动作由后端按镜像角色解析；「移动到」会按实际角色过滤目标。
   const movableFolders = folders.filter((folder) => {
     if (folder.name === message.folder || folder.name === "Drafts") return false

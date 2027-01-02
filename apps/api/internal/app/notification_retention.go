@@ -78,40 +78,61 @@ func (a *App) notificationRetentionWorker(ctx context.Context) {
 
 func (a *App) cleanupNotificationOutboxes(ctx context.Context) error {
 	var cleanupErr error
-	for _, target := range notificationRetentionTargets(a.config().DBDriver, a.now()) {
-		if err := ctx.Err(); err != nil {
-			return errors.Join(cleanupErr, err)
+	started := time.Now()
+	targets := notificationRetentionTargets(a.config().DBDriver, a.now())
+	for len(targets) > 0 {
+		remaining := targets[:0]
+		for _, target := range targets {
+			if err := ctx.Err(); err != nil {
+				return errors.Join(cleanupErr, err)
+			}
+			if time.Since(started) >= notificationRetentionTimeout {
+				return cleanupErr
+			}
+			deleted, full, err := a.cleanupNotificationOutboxBatch(ctx, target)
+			if err != nil {
+				cleanupErr = errors.Join(cleanupErr, fmt.Errorf("%s: %w", target.table, err))
+				continue
+			}
+			// Rotate between tables after releasing each batch's connection.
+			// Changed candidates may reduce the delete count in a full batch.
+			if full && deleted > 0 {
+				remaining = append(remaining, target)
+			}
 		}
-		if _, err := a.cleanupNotificationOutbox(ctx, target); err != nil {
-			cleanupErr = errors.Join(cleanupErr, fmt.Errorf("%s: %w", target.table, err))
-		}
+		targets = remaining
 	}
 	return cleanupErr
 }
 
 func (a *App) cleanupNotificationOutbox(ctx context.Context, target notificationRetentionTarget) (int64, error) {
+	deleted, _, err := a.cleanupNotificationOutboxBatch(ctx, target)
+	return deleted, err
+}
+
+func (a *App) cleanupNotificationOutboxBatch(ctx context.Context, target notificationRetentionTarget) (int64, bool, error) {
 	rows, err := a.db.QueryContext(ctx, target.selectSQL(a.config().DBDriver), target.args...)
 	if err != nil {
-		return 0, err
+		return 0, false, err
 	}
 	ids := make([]any, 0, notificationRetentionBatchSize)
 	for rows.Next() {
 		var id string
 		if err := rows.Scan(&id); err != nil {
 			rows.Close()
-			return 0, err
+			return 0, false, err
 		}
 		ids = append(ids, id)
 	}
 	if err := rows.Err(); err != nil {
 		rows.Close()
-		return 0, err
+		return 0, false, err
 	}
 	if err := rows.Close(); err != nil {
-		return 0, err
+		return 0, false, err
 	}
 	if len(ids) == 0 {
-		return 0, nil
+		return 0, false, nil
 	}
 	// Release the candidate rows before writing on SQLite's single connection.
 	// Recheck the retention predicate in case a selected notification changed.
@@ -120,7 +141,8 @@ func (a *App) cleanupNotificationOutbox(ctx context.Context, target notification
 	args := append(append([]any(nil), target.args...), ids...)
 	result, err := a.db.ExecContext(ctx, query, args...)
 	if err != nil {
-		return 0, err
+		return 0, false, err
 	}
-	return result.RowsAffected()
+	deleted, err := result.RowsAffected()
+	return deleted, len(ids) == notificationRetentionBatchSize, err
 }

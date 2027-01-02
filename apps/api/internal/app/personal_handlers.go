@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
 	"encoding/hex"
 	"encoding/json"
@@ -221,7 +222,9 @@ type contactView struct {
 // Bind revisions to the owner, identity and visible fields, even if the
 // database clock does not advance between two edits.
 func contactRevision(item Contact) string {
-	return hashToken(jsonEncode(item))
+	data, _ := json.Marshal(item)
+	sum := sha256.Sum256(data)
+	return hex.EncodeToString(sum[:])
 }
 
 func validContactRevision(value string) bool {
@@ -254,7 +257,7 @@ func (a *App) handleListContacts(w http.ResponseWriter, r *http.Request) {
 	args := []any{user.ID}
 	if q != "" {
 		like := "%" + strings.NewReplacer("!", "!!", "%", "!%", "_", "!_").Replace(q) + "%"
-		query += ` AND (LOWER(name) LIKE LOWER(?) ESCAPE '!' OR LOWER(email) LIKE LOWER(?) ESCAPE '!' OR LOWER(note) LIKE LOWER(?) ESCAPE '!')`
+		query += " AND " + contactSearchPredicate(a.config().DBDriver)
 		args = append(args, like, like, like)
 	}
 	switch page.values.Get("hasNote") {
@@ -1683,7 +1686,14 @@ func scanRule(row messageSummaryScanner) (MailRule, error) {
 	var actions []MailRuleAction
 	valid := decodeStoredRuleList(conditionsJSON, &conditions) && decodeStoredRuleList(actionsJSON, &actions) &&
 		validRuleMatchMode(item.MatchMode) && validateRuleConditionInputs(conditions) == nil
-	conditions, droppedConditions := normalizeRuleConditionsCount(conditions, item.FromContains, item.SubjectContains)
+	var droppedConditions int
+	if valid && len(conditions) > 0 {
+		// JSON decoding gave this row its own top-level array. Each input
+		// produces at most one output, so normalization can reuse its storage.
+		conditions, droppedConditions = normalizeRuleConditionsInto(conditions[:0], conditions, "", "")
+	} else {
+		conditions, droppedConditions = normalizeRuleConditionsCount(conditions, item.FromContains, item.SubjectContains)
+	}
 	actions, droppedActions := normalizeRuleActionsCount(actions, item.Action)
 	if !valid || len(conditions) == 0 || len(actions) == 0 || droppedConditions > 0 || droppedActions > 0 || validateRuleMoveTargets(actions) != nil {
 		// Keep the row visible and deletable, but never present a partial plan.
@@ -2136,6 +2146,12 @@ func normalizeRuleConditions(items []MailRuleCondition, legacyFrom, legacySubjec
 }
 
 func normalizeRuleConditionsCount(items []MailRuleCondition, legacyFrom, legacySubject string) ([]MailRuleCondition, int) {
+	return normalizeRuleConditionsInto([]MailRuleCondition{}, items, legacyFrom, legacySubject)
+}
+
+// Only callers that own items may reuse its backing array as out. Nested
+// condition groups continue to allocate independent normalized slices.
+func normalizeRuleConditionsInto(out, items []MailRuleCondition, legacyFrom, legacySubject string) ([]MailRuleCondition, int) {
 	if len(items) == 0 {
 		if strings.TrimSpace(legacyFrom) != "" {
 			items = append(items, MailRuleCondition{Field: "from", Operator: "contains", Value: legacyFrom})
@@ -2144,7 +2160,6 @@ func normalizeRuleConditionsCount(items []MailRuleCondition, legacyFrom, legacyS
 			items = append(items, MailRuleCondition{Field: "subject", Operator: "contains", Value: legacySubject})
 		}
 	}
-	out := []MailRuleCondition{}
 	dropped := 0
 	for _, item := range items {
 		normalized, ok, childDropped := normalizeRuleConditionCount(item)
@@ -2439,7 +2454,7 @@ func ruleConditionMatches(condition MailRuleCondition, msg ruleMessage) bool {
 			}
 		}
 	case "attachment":
-		source = msg.AttachmentNames
+		return ruleAddressMatches(msg.AttachmentValues, operator, condition.Value)
 	case "size":
 		return ruleNumericConditionMatches(condition, msg.SizeBytes)
 	case "date":
@@ -2489,6 +2504,8 @@ func ruleAddressMatches(candidates []string, operator, value string) bool {
 		}
 		var hit bool
 		switch operator {
+		case "", "contains", "not-contains":
+			hit = strings.Contains(candidate, value)
 		case "equals", "not-equals":
 			hit = candidate == value
 		case "starts-with":
@@ -2501,7 +2518,7 @@ func ruleAddressMatches(candidates []string, operator, value string) bool {
 			break
 		}
 	}
-	if operator == "not-equals" {
+	if operator == "not-equals" || operator == "not-contains" {
 		return !matched
 	}
 	return matched
@@ -3096,7 +3113,7 @@ func (a *App) ruleFolderReferences(ctx context.Context, userID, mailboxID, folde
 			continue
 		}
 		for _, action := range decodeRuleActions(actionsJSON, legacyAction) {
-			if action.Type == "move" && strings.EqualFold(strings.TrimSpace(action.Value), target) {
+			if action.Type == "move" && strings.EqualFold(ruleTargetFolder(action.Value), target) {
 				names = append(names, name)
 				break
 			}

@@ -25,6 +25,75 @@ func appendExternalIMAPSearchMessage(t *testing.T, client *imapclient.Client, bo
 	return uint32(data.UID)
 }
 
+func TestExternalIMAPPhraseSearchEscapedText(t *testing.T) {
+	for _, tc := range []struct {
+		name, query, body string
+		decoy             string
+	}{
+		{"quoted-phrase", `"Please click \"Confirm\""`, `Please click "Confirm"`, `Please click \"Confirm\"`},
+		{"ungrouped-quotes", `say\"yes\"`, `say"yes"`, `sayyes`},
+		{"backslashes", `"C:\\Reports\\2027"`, `C:\Reports\2027`, `C:\\Reports\\2027`},
+		{"trailing-backslash", `"C:\\Reports\\"`, `C:\Reports\`, `C:Reports`},
+		{"mixed-escapes", `"C:\\\"Team\""`, `C:\"Team"`, `C:"Team"`},
+		{"unknown-escapes", `"C:\Reports\2027"`, `C:\Reports\2027`, `C:Reports2027`},
+		{"phrase-whitespace", `"Review  \"Team Alpha\""`, `Review  "Team Alpha"`, `Review "Team Alpha"`},
+		{"quoted-field-name", `"from:\"Team\""`, `from:"Team"`, `from:Team`},
+		{"unicode-phrase", `"请点\"确认\"按钮"`, `请点"确认"按钮`, `请点确认按钮`},
+		{"legacy-whole-phrase", `quarterly report`, `quarterly report`, `quarterly detailed report`},
+		{"legacy-whitespace", `quarterly  report`, `quarterly  report`, `quarterly report`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client := newDeliveryIMAPClient(t, nil)
+			wantUID := appendExternalIMAPSearchMessage(t, client, tc.body, imap.FlagFlagged)
+			appendExternalIMAPSearchMessage(t, client, tc.decoy, imap.FlagFlagged)
+			remote := &goExternalIMAPClient{client: client}
+			items, next, total, err := remote.FetchSummaries(t.Context(), "INBOX", tc.query, "", 20, "starred")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if total != 1 || len(items) != 1 || next != "" {
+				t.Fatalf("query=%q: items=%v next=%q total=%d; want one phrase match", tc.query, items, next, total)
+			}
+			if items[0].UID != wantUID {
+				t.Fatalf("query=%q: UID=%d, want %d", tc.query, items[0].UID, wantUID)
+			}
+		})
+	}
+}
+
+func TestExternalIMAPPhraseSearchEscapedTextPagination(t *testing.T) {
+	client := newDeliveryIMAPClient(t, nil)
+	const body = `Please click "Confirm" in C:\Reports\`
+	var wantUIDs []uint32
+	for range 23 {
+		wantUIDs = append(wantUIDs, appendExternalIMAPSearchMessage(t, client, body, imap.FlagFlagged))
+	}
+	appendExternalIMAPSearchMessage(t, client, `Please click Confirm in C:\Reports\`, imap.FlagFlagged)
+	appendExternalIMAPSearchMessage(t, client, body)
+	remote := &goExternalIMAPClient{client: client}
+	const query = `"Please click \"Confirm\" in C:\\Reports\\"`
+	cursor, seen := "", 0
+	for _, wantSize := range []int{20, 3} {
+		items, next, total, err := remote.FetchSummaries(t.Context(), "INBOX", query, cursor, 20, "starred")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if total != len(wantUIDs) || len(items) != wantSize {
+			t.Fatalf("cursor=%q: items=%d total=%d; want %d/%d", cursor, len(items), total, wantSize, len(wantUIDs))
+		}
+		for _, item := range items {
+			if want := wantUIDs[len(wantUIDs)-1-seen]; item.UID != want || !item.IsStarred {
+				t.Fatalf("item %d=%+v, want UID %d, starred", seen, item, want)
+			}
+			seen++
+		}
+		if (seen < len(wantUIDs)) != (next != "") {
+			t.Fatalf("seen=%d next=%q", seen, next)
+		}
+		cursor = next
+	}
+}
+
 func TestExternalIMAPStructuredSearchEscapedText(t *testing.T) {
 	for _, tc := range []struct {
 		name, term, body string

@@ -8,7 +8,7 @@ const shell = new Map([
   ["/manifest.webmanifest", "sha256-pPV1Z4+gNN9bYmMigMvDizYOAknbv9iqf8AUsaAo4tI="],
   ["/maskable-512.png", "sha256-n0YaAUYqUqupr6B7/8FRLgyIpAjcVsucTDUiQsTnVwA="],
   ["/offline.html", "sha256-0I8c9kqG7sFB+35TypVKwR1oTfEKQqDlwgv7xVZY0Wk="],
-  ["/offline.js", "sha256-8ju38sOuSKWZY4VbbPqhJjz+J3CLs5nEQQaxYkmO9hE="],
+  ["/offline.js", "sha256-04gwfJR9cRTMzORBzmksNBVS2cOwkp82fJ1Dx8SWEPQ="],
   ["/pwa-192.png", "sha256-8JkhdCnwkgioHznuUcMX+JLvBjX/OqGRUwZOtpLWTcU="],
   ["/pwa-512.png", "sha256-Lu6YntZdqrnmwG9BzbeHehZdAeMqzWy6esH7r6ios5M="],
 ])

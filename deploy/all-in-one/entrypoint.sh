@@ -131,21 +131,38 @@ wait "$bootstrap_pid" 2>/dev/null || true
 
 # 等 API 完成建表并退出后再为本机投递和认证建索引，避免与迁移争抢写锁。
 # 索引不可用时沿用原查询，不能因此阻止邮件服务启动。
-if [ "$BLUE_MAIL_DB_DRIVER" = sqlite ] && [ -s "$BLUE_MAIL_DB_PATH" ]; then
-	if ! sqlite3 -bail "$BLUE_MAIL_DB_PATH" < /usr/local/share/blue-mail/mail-lookup-indexes.sql; then
-		echo "warning: failed to prepare Postfix and Dovecot lookup indexes" >&2
+case "$BLUE_MAIL_DB_DRIVER" in
+sqlite|sqlite3)
+	if [ -s "$BLUE_MAIL_DB_PATH" ]; then
+		if ! sqlite3 -bail "$BLUE_MAIL_DB_PATH" < /usr/local/share/blue-mail/mail-lookup-indexes.sql; then
+			echo "warning: failed to prepare Postfix and Dovecot lookup indexes" >&2
+		fi
 	fi
-fi
+	;;
+esac
 
 # 域名可能是在后台保存进 DB 的，重启后 env 仍为空；用 DB 里的值覆盖占位名，
 # 否则重建容器后 Postfix 又退回 localhost.localdomain、nginx 丢 80→443 跳转。
-if [ -f "$BLUE_MAIL_DB_PATH" ]; then
-	DB_PUBLIC_HOSTNAME="$(sqlite3 "$BLUE_MAIL_DB_PATH" "SELECT value FROM system_settings WHERE \"key\"='publicHostname' LIMIT 1;" 2>/dev/null || true)"
-	if [ -n "$DB_PUBLIC_HOSTNAME" ]; then
-		BLUE_MAIL_PUBLIC_HOSTNAME="$DB_PUBLIC_HOSTNAME"
-		export BLUE_MAIL_PUBLIC_HOSTNAME
+case "$BLUE_MAIL_DB_DRIVER" in
+sqlite|sqlite3)
+	if [ -f "$BLUE_MAIL_DB_PATH" ]; then
+		hostname_read_attempt=1
+		while ! DB_PUBLIC_HOSTNAME="$(sqlite3 -cmd '.timeout 5000' "$BLUE_MAIL_DB_PATH" "SELECT value FROM system_settings WHERE \"key\"='publicHostname' LIMIT 1;" 2>/dev/null)"; do
+			if [ "$hostname_read_attempt" -ge 3 ]; then
+				echo "error: failed to read persisted public hostname after 3 attempts" >&2
+				exit 1
+			fi
+			echo "warning: failed to read persisted public hostname; retrying" >&2
+			hostname_read_attempt=$((hostname_read_attempt + 1))
+			sleep 1
+		done
+		if [ -n "$DB_PUBLIC_HOSTNAME" ]; then
+			BLUE_MAIL_PUBLIC_HOSTNAME="$DB_PUBLIC_HOSTNAME"
+			export BLUE_MAIL_PUBLIC_HOSTNAME
+		fi
 	fi
-fi
+	;;
+esac
 
 /usr/local/bin/blue-mail-rspamd-sync-dkim --once || true
 

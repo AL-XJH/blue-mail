@@ -28,26 +28,25 @@ export function labelDotColor(label: { name: string; color?: string | null }): s
   return label.color || generateLabelColor(label.name).backgroundColor
 }
 
-// 聚合邮箱中的同名标签可能有不同 ID。菜单展开后只扫描一次已分配标签。
-export function mailLabelMembership(labels: MailMessage["labels"]) {
+// 聚合展示可匹配同名标签，单封邮件的编辑入口只按 ID 判断。
+export function mailLabelMembership(labels: MailMessage["labels"], matchNames = true) {
   const ids = new Set<string>()
   const names = new Set<string>()
   for (const label of labels || []) {
     ids.add(label.id)
-    names.add(label.name.trim().toLowerCase())
+    if (matchNames) names.add(label.name.trim().toLowerCase())
   }
   return (label: { id: string; name: string }) =>
-    ids.has(label.id) || names.has(label.name.trim().toLowerCase())
+    ids.has(label.id) || (matchNames && names.has(label.name.trim().toLowerCase()))
 }
 
 export function senderDisplayName(message: MailMessage) {
-  const fromName = decodeMimeHeader(message.fromName?.trim() || "")
+  const fromName = decodeMimeHeader(message.fromName?.trim() || "").trim()
   if (fromName) return fromName
   return displayNameFromAddress(message.from)
 }
 
-function displayNameFromAddress(value: string) {
-  const text = decodeMimeHeader(value.trim())
+function displayNameFromAddress(value: string, text = decodeMimeHeader(value.trim())) {
   const namedAddress = text.match(/^"?([^"<]+?)"?\s*<[^>]+>$/)
   const name = namedAddress?.[1]?.trim()
   if (name && !name.includes("@")) return name
@@ -60,9 +59,20 @@ function displayNameFromAddress(value: string) {
 }
 
 export function senderTitle(message: MailMessage) {
-  const name = decodeMimeHeader(message.fromName?.trim() || "")
+  const name = decodeMimeHeader(message.fromName?.trim() || "").trim()
   const from = decodeMimeHeader(message.from)
   return name ? `${name} <${from}>` : from
+}
+
+export function senderPresentation(message: MailMessage) {
+  const name = decodeMimeHeader(message.fromName?.trim() || "").trim()
+  const from = decodeMimeHeader(message.from)
+  return {
+    name:
+      name ||
+      displayNameFromAddress(message.from, message.from === message.from.trim() ? from : undefined),
+    title: name ? `${name} <${from}>` : from,
+  }
 }
 
 // 只筛选邮件自身的附件。异常项单独计数，不能因搜索而隐藏告警或参与命中数。

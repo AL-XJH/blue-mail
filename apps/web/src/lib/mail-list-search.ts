@@ -39,6 +39,7 @@ export function parseMailSearchDraft(query: string): MailSearchDraft {
     end: "",
   }
   const remaining: string[] = []
+  const dates = new Set<number>()
   for (const token of searchTokens(query)) {
     const match = /^([a-z]+):(?:"([^"]+)"|([^"\p{White_Space}]+))$/iu.exec(token)
     if (match) {
@@ -57,21 +58,32 @@ export function parseMailSearchDraft(query: string): MailSearchDraft {
       if (calendarDate(value) && value >= "0001-01-01") {
         if (name === "after" && !draft.start) {
           draft.start = value
+          dates.add(remaining.length)
+          remaining.push(token)
           continue
         }
         if (name === "before" && !draft.end && value > "0001-01-01") {
           draft.end = shiftDay(value, -1)
+          dates.add(remaining.length)
+          remaining.push(token)
           continue
         }
         if (name === "on" && !draft.start && !draft.end) {
           draft.start = draft.end = value
+          dates.add(remaining.length)
+          remaining.push(token)
           continue
         }
       }
     }
     remaining.push(token)
   }
-  draft.keywords = remaining.join(" ")
+  if (draft.end && draft.start > draft.end) {
+    draft.start = draft.end = ""
+    draft.keywords = remaining.join(" ")
+  } else {
+    draft.keywords = remaining.filter((_, index) => !dates.has(index)).join(" ")
+  }
   return draft
 }
 

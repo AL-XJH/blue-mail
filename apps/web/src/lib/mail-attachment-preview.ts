@@ -36,15 +36,15 @@ export async function prepareAttachmentPreview(
   signal.throwIfAborted()
   const { mime, text, maxBytes, previewable, tooLarge } = attachmentPreviewPolicy(source)
   if (!previewable || tooLarge) throw new AttachmentPreviewError("此附件暂不支持预览。")
-  const blob =
+  const { blob, contentType } =
     "href" in source
-      ? (await loadAttachmentBlob(source.href, maxBytes, source.size, signal, request)).blob
-      : source
+      ? await loadAttachmentBlob(source.href, maxBytes, source.size, signal, request)
+      : { blob: source, contentType: source.type }
   signal.throwIfAborted()
   if (text) {
     const bytes = await blob.arrayBuffer()
     signal.throwIfAborted()
-    return { kind: "text" as const, bytes }
+    return { kind: "text" as const, bytes, contentType: contentType ?? source.type }
   }
   // PDF 文件头允许出现在前 1024 字节内。
   const pdf = mime === "application/pdf"

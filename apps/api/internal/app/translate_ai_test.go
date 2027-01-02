@@ -54,7 +54,15 @@ func TestTranslateHTMLAIBudgetPreservesCompletedNodes(t *testing.T) {
 					return nil, err
 				}
 				fallback = append(fallback, r.PostForm["q"]...)
-				body = `[["内置译文","en"]]`
+				values := make([][]string, len(r.PostForm["q"]))
+				for i := range values {
+					values[i] = []string{"内置译文", "en"}
+				}
+				encoded, err := json.Marshal(values)
+				if err != nil {
+					return nil, err
+				}
+				body = string(encoded)
 			}
 			return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(body))}, nil
 		})
@@ -80,13 +88,22 @@ func TestTranslateHTMLAIBudgetPreservesCompletedNodes(t *testing.T) {
 			return result
 		}
 		first := translate()
-		if time.Since(start) >= translateTotalBudget || aiHits.Load() != 25 || !slices.Equal(fallback, []string{"Part25"}) {
+		wantFallback := make([]string, 25)
+		for i := range wantFallback {
+			wantFallback[i] = fmt.Sprintf("Part%02d", i+1)
+		}
+		if time.Since(start) >= translateTotalBudget || aiHits.Load() != 25 || !slices.Equal(fallback, wantFallback) {
 			t.Fatalf("elapsed=%v, AI calls=%d, fallback=%v", time.Since(start), aiHits.Load(), fallback)
 		}
-		if strings.Count(first.TranslatedHTML, "译Part") != 25 || strings.Count(first.TranslatedHTML, "内置译文") != 2 || first.Provider != translateProviderBuiltin {
+		if strings.Contains(first.TranslatedHTML, "译Part") || strings.Count(first.TranslatedHTML, "内置译文") != 27 || first.Provider != translateProviderBuiltin {
 			t.Fatalf("unexpected translation: %+v", first)
 		}
 		scope := app.config().translateAIScope()
+		for _, text := range wantFallback[:24] {
+			if got, ok := translateCacheGet(scope, "zh-CN", text); !ok || got != "译"+text {
+				t.Fatalf("completed AI result %q was lost: %q, cached=%t", text, got, ok)
+			}
+		}
 		if _, ok := translateCacheGet(scope, "zh-CN", "Part25"); ok || translateAIInCooldown(scope, app.now()) {
 			t.Fatal("batch deadline cached an unfinished AI result or triggered cooldown")
 		}
@@ -94,7 +111,7 @@ func TestTranslateHTMLAIBudgetPreservesCompletedNodes(t *testing.T) {
 			t.Fatal("missing builtin cache entry")
 		}
 		second := translate()
-		if aiHits.Load() != 26 || len(fallback) != 1 || strings.Count(second.TranslatedHTML, "译Part") != 27 || second.Provider != translateProviderAI {
+		if aiHits.Load() != 26 || len(fallback) != 25 || strings.Count(second.TranslatedHTML, "译Part") != 27 || second.Provider != translateProviderAI {
 			t.Fatalf("retry: AI calls=%d, fallback=%v, result=%+v", aiHits.Load(), fallback, second)
 		}
 	})

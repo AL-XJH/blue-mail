@@ -86,6 +86,26 @@ export function useAdminAliasWrite(onSuccess: () => void) {
         if (!reviewedAlias(fresh.items, change.alias))
           throw new ApiError(409, "别名或投递目标已变化，请重新核对")
         snapshot = current()
+        const cached = snapshot.before.state?.data
+        if (
+          cached?.nextCursor !== fresh.nextCursor ||
+          cached?.totalCount !== fresh.totalCount ||
+          cached?.items.length !== fresh.items.length ||
+          cached.items.some((item, index) => {
+            const actual = fresh.items[index]
+            return (
+              item.id !== actual.id ||
+              item.domainId !== actual.domainId ||
+              item.source !== actual.source ||
+              item.destination !== actual.destination ||
+              item.enabled !== actual.enabled ||
+              item.createdAt !== actual.createdAt
+            )
+          })
+        ) {
+          // 完整目录已不同，撤掉可就地合并的基线，成功后沿用列表回查。
+          snapshot = { ...snapshot, before: { ...snapshot.before, state: undefined } }
+        }
       }
       const { alias } = snapshot
       if (change.kind === "delete")

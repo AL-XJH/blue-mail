@@ -31,6 +31,18 @@ func (c maildirSyncCounts) total() int {
 	return c.Imported + c.Backfilled + c.Cleaned
 }
 
+// Keep the first error for the run status and the most recent errors for health.
+func (c *maildirSyncCounts) recordFileError(detail string) {
+	c.FileErrors++
+	const keep = maxMaildirRecentErrors + 1
+	if len(c.fileErrorDetails) < keep {
+		c.fileErrorDetails = append(c.fileErrorDetails, detail)
+		return
+	}
+	copy(c.fileErrorDetails[1:], c.fileErrorDetails[2:])
+	c.fileErrorDetails[keep-1] = detail
+}
+
 // clientVisibleChanges counts the changes a connected client could observe.
 //
 // The backfill is excluded on purpose: it copies rows that are already in the database
@@ -87,6 +99,7 @@ type maildirSyncHealthTracker struct {
 	lastRun       *maildirSyncRun
 	lastError     string
 	nextRunAt     *time.Time
+	nextRunBase   *time.Time
 	recentErrors  []string
 	summary       maildirSyncCounts
 }
@@ -103,6 +116,7 @@ func (h *maildirSyncHealthTracker) markWorkerStarted(nextRunAt *time.Time) {
 	defer h.mu.Unlock()
 	h.workerStarted = true
 	h.nextRunAt = cloneTimePtr(nextRunAt)
+	h.nextRunBase = nil
 }
 
 func (h *maildirSyncHealthTracker) markWorkerStopped() {
@@ -113,6 +127,7 @@ func (h *maildirSyncHealthTracker) markWorkerStopped() {
 	defer h.mu.Unlock()
 	h.workerStarted = false
 	h.nextRunAt = nil
+	h.nextRunBase = nil
 	// worker 在 run 中途退出（panic 被 recover）时，running/current 不能在
 	// /health 里永远显示「正在跑」。
 	if h.running {
@@ -132,6 +147,7 @@ func (h *maildirSyncHealthTracker) markRunStarted(startedAt time.Time) {
 	h.running = true
 	h.current = run
 	h.nextRunAt = nil
+	h.nextRunBase = nil
 }
 
 func (h *maildirSyncHealthTracker) markRunFinished(finishedAt time.Time, counts maildirSyncCounts, err error, nextRunAt *time.Time) {
@@ -148,6 +164,7 @@ func (h *maildirSyncHealthTracker) markRunFinished(finishedAt time.Time, counts 
 	run.FinishedAt = &finished
 	run.DurationMs = finished.Sub(run.StartedAt).Milliseconds()
 	run.Counts = counts
+	run.Counts.fileErrorDetails = nil
 	run.Status = "success"
 	run.Error = ""
 	if err != nil {
@@ -161,7 +178,11 @@ func (h *maildirSyncHealthTracker) markRunFinished(finishedAt time.Time, counts 
 			run.Error = counts.fileErrorDetails[0]
 			h.lastError = run.Error
 		}
-		for _, detail := range counts.fileErrorDetails {
+		recent := counts.fileErrorDetails
+		if len(recent) > maxMaildirRecentErrors {
+			recent = recent[len(recent)-maxMaildirRecentErrors:]
+		}
+		for _, detail := range recent {
 			h.pushRecentError(detail)
 		}
 	} else {
@@ -179,6 +200,22 @@ func (h *maildirSyncHealthTracker) markRunFinished(finishedAt time.Time, counts 
 	h.current = nil
 	h.lastRun = cloneMaildirSyncRun(run)
 	h.nextRunAt = cloneTimePtr(nextRunAt)
+	h.nextRunBase = nil
+	if nextRunAt != nil {
+		h.nextRunBase = &finished
+	}
+}
+
+// Use the same completion point as the worker, including event publication.
+func (h *maildirSyncHealthTracker) markWorkerWaiting(finishedAt time.Time) {
+	if h == nil {
+		return
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.nextRunAt != nil {
+		h.nextRunBase = cloneTimePtr(&finishedAt)
+	}
 }
 
 func (h *maildirSyncHealthTracker) snapshot(cfg Config) maildirSyncHealthResponse {
@@ -204,6 +241,10 @@ func (h *maildirSyncHealthTracker) snapshot(cfg Config) maildirSyncHealthRespons
 	out.LastRun = cloneMaildirSyncRun(h.lastRun)
 	out.LastError = h.lastError
 	out.NextRunAt = cloneTimePtr(h.nextRunAt)
+	if h.nextRunBase != nil {
+		next := h.nextRunBase.Add(time.Duration(scanSeconds) * time.Second)
+		out.NextRunAt = &next
+	}
 	out.RecentErrors = append([]string(nil), h.recentErrors...)
 	out.Summary = h.summary
 	return out

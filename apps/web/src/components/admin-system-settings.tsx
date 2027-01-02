@@ -50,9 +50,10 @@ import { hasPermission } from "@/lib/permissions"
 import { Field, SelectField } from "@/components/admin-form-fields"
 import { AdminRetryAlert, Empty } from "@/components/admin-fields"
 import { usePageVisible } from "@/hooks/use-page-visible"
+import { RootErrorBoundary } from "@/components/route-error-page"
 
 const RegistrationInvitesPanel = React.lazy(() => import("@/components/admin-registration-invites"))
-const AboutProjectCard = React.lazy(() => import("@/components/admin-about"))
+const loadAboutProject = () => import("@/components/admin-about")
 const MailTemplatesPanel = React.lazy(() => import("@/components/admin-mail-templates"))
 const MaildirSyncHealthCard = React.lazy(() => import("@/components/admin-maildir-health"))
 const faviconKey = ["admin", "favicon"]
@@ -1381,11 +1382,7 @@ export default function SystemSettingsSection({
         </div>
       )}
 
-      {settingsTab === "about" && (
-        <React.Suspense fallback={<Empty state="loading" text={uiText("加载中...")} />}>
-          <AboutProjectCard />
-        </React.Suspense>
-      )}
+      {settingsTab === "about" && <AboutProjectSection />}
 
       {settingsTab !== "about" && settingsTab !== "templates" && canUpdateSettings && (
         <div className="flex justify-end">
@@ -1401,6 +1398,39 @@ export default function SystemSettingsSection({
         </div>
       )}
     </form>
+  )
+}
+
+function AboutProjectSection() {
+  const [module, setModule] = React.useState(() => ({
+    Content: React.lazy(loadAboutProject),
+    attempt: 0,
+  }))
+  const Content = module.Content
+  return (
+    <RootErrorBoundary
+      resetKey={String(module.attempt)}
+      fallback={
+        <Card>
+          <CardContent className="p-6">
+            <AdminRetryAlert
+              onClick={() =>
+                setModule((current) => ({
+                  Content: React.lazy(loadAboutProject),
+                  attempt: current.attempt + 1,
+                }))
+              }
+            >
+              {uiText("加载失败，请重试。")}
+            </AdminRetryAlert>
+          </CardContent>
+        </Card>
+      }
+    >
+      <React.Suspense fallback={<Empty state="loading" text={uiText("加载中...")} />}>
+        <Content />
+      </React.Suspense>
+    </RootErrorBoundary>
   )
 }
 

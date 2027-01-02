@@ -19,6 +19,7 @@ const aboutActionClassName = cn("min-w-0 max-w-full", adminActionIconClassName)
 
 export default function AboutProjectCard() {
   useUiLanguage()
+  const announcedVersion = React.useRef<string | undefined>(undefined)
 
   const latestRelease = useQuery({
     queryKey: ["github", "latest-release"],
@@ -47,16 +48,22 @@ export default function AboutProjectCard() {
     return isNewerVersion(latestRelease.data.tag_name, projectTag)
   }, [latestRelease.data])
 
+  const releaseVersion = latestRelease.data?.tag_name
   React.useEffect(() => {
-    if (updateAvailable && latestRelease.data) {
-      toast({
-        title: uiText("发现新版本"),
-        description: uiMessage("{0} 已可用，点击版本号查看详情。", [latestRelease.data.tag_name]),
-      })
-    }
-    // Only toast once on mount
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [updateAvailable])
+    if (
+      !updateAvailable ||
+      !latestRelease.isSuccess ||
+      latestRelease.fetchStatus !== "idle" ||
+      !releaseVersion ||
+      announcedVersion.current === releaseVersion
+    )
+      return
+    announcedVersion.current = releaseVersion
+    toast({
+      title: uiText("发现新版本"),
+      description: uiMessage("{0} 已可用，点击版本号查看详情。", [releaseVersion]),
+    })
+  }, [updateAvailable, latestRelease.isSuccess, latestRelease.fetchStatus, releaseVersion])
 
   return (
     <Card>
@@ -93,8 +100,13 @@ export default function AboutProjectCard() {
                   </a>
                 </Button>
               )}
-              {latestRelease.isLoading && (
+              {latestRelease.isFetching && (
                 <span className="text-xs text-muted-foreground">{uiText("检查更新中...")}</span>
+              )}
+              {latestRelease.isError && (
+                <span role="status" className="text-xs text-muted-foreground">
+                  {uiText(latestRelease.data ? "检查更新失败，显示上次结果" : "检查更新失败")}
+                </span>
               )}
             </div>
           ) : (

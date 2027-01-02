@@ -246,7 +246,16 @@
         "summary": "List mailboxes",
         "description": "Requires admin access. Requires one of admin.mailboxes.view, admin.messages.view. List mailboxes. Ordered by address and ID ascending.",
         "security": [{"bearerAuth": ["mailboxes:read"]}],
-        "parameters": [{"$ref": "#/components/parameters/ResourceLimit"}, {"$ref": "#/components/parameters/Cursor"}],
+        "parameters": [
+          {"$ref": "#/components/parameters/ResourceLimit"},
+          {"$ref": "#/components/parameters/Cursor"},
+          {
+            "name": "q",
+            "in": "query",
+            "description": "Literal substring of the mailbox address, display name, or owner email, matched before pagination. SQLite display names use Unicode lowercase conversion. Percent, underscore, and exclamation marks are literal characters.",
+            "schema": {"type": "string"}
+          }
+        ],
         "responses": {
           "200": {
             "description": "List mailboxes",

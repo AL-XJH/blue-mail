@@ -113,14 +113,7 @@ func (c *contactCard) property(line string, prop *contactCardProperty) error {
 	case "FN":
 		c.entry.name, c.namePref = contactVCardPreferredName(c.entry.name, c.namePref, contactCardUnescape.Replace(value), prop.pref)
 	case "N":
-		parts := splitContactValues(value, ';', true)
-		var name []string
-		for _, i := range []int{3, 1, 2, 0, 4} {
-			if i < len(parts) && parts[i] != "" {
-				name = append(name, parts[i])
-			}
-		}
-		c.fallback = strings.Join(name, " ")
+		c.fallback = strings.Join(contactVCardNameParts(value), " ")
 	case "NOTE":
 		if c.noteSeen {
 			c.problem = "multiple NOTE properties"
@@ -135,7 +128,7 @@ func (c *contactCard) property(line string, prop *contactCardProperty) error {
 		c.emails = append(c.emails, contactCardUnescape.Replace(value))
 	case "CATEGORIES":
 		if strings.TrimSpace(value) != "" {
-			c.entry.groups = append(c.entry.groups, splitContactValues(value, ',', true)...)
+			c.entry.groups = appendContactGroupValues(c.entry.groups, value, ',', true)
 		}
 		if len(c.entry.groups) > maxContactGroups {
 			return errContactImportLimit

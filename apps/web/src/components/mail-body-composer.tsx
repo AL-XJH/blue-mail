@@ -8,13 +8,7 @@ import LinkExtension from "@tiptap/extension-link"
 import ImageExtension from "@tiptap/extension-image"
 import TextAlign from "@tiptap/extension-text-align"
 import Placeholder from "@tiptap/extension-placeholder"
-import {
-  BackgroundColor,
-  Color,
-  FontFamily,
-  FontSize,
-  TextStyle,
-} from "@tiptap/extension-text-style"
+import { BackgroundColor, Color, FontFamily, FontSize } from "@tiptap/extension-text-style"
 import {
   CalendarDays,
   ChevronDown,
@@ -35,8 +29,10 @@ import {
   Undo2,
 } from "lucide-react"
 import { uiText, useLanguage as useUiLanguage } from "@/lib/language"
+import { toast } from "@/hooks/use-toast"
 import type { Mailbox } from "@/lib/api"
 import { MAX_ATTACHMENT_COUNT, MAX_TOTAL_ATTACHMENT_BYTES } from "@/lib/mail-size"
+import { originalDraftFile } from "@/lib/draft-file-name"
 import { cn, formatBytes } from "@/lib/utils"
 import { ActionLabel } from "@/components/action-label"
 import { Button } from "@/components/ui/button"
@@ -67,6 +63,7 @@ import {
 } from "@/lib/composer-helpers"
 import { applyComposeLink } from "@/lib/compose-link"
 import { editableQuoteClass } from "@/lib/compose-draft-body"
+import { ComposerTextStyle } from "@/lib/composer-text-style"
 import {
   type InsertDialogState,
   type InsertDialogValue,
@@ -85,6 +82,7 @@ const loadFormat = () => import("@/components/mail-composer-format")
 const loadSchedule = () => import("@/components/mail-composer-schedule")
 const loadTemplate = () => import("@/lib/compose-template-dialog")
 const loadFrame = () => import("@/components/mail-html-frame")
+const loadAttachments = () => import("@/components/mail-attachment")
 
 // 只保留成功加载的模块。失败时留在写信窗口，下次打开工具时重新请求。
 function useComposerModule<T extends object>(
@@ -247,6 +245,12 @@ function HistoryButtons({ editor }: { editor: Editor }) {
   )
 }
 
+type ComposerDialog =
+  | { kind: "template"; target: Pick<Editor["state"], "doc" | "selection"> }
+  | { kind: "schedule"; target: Pick<Editor["state"], "doc" | "selection"> }
+  | { kind: "preview"; html: string }
+  | { kind: "insert"; state: InsertDialogState }
+
 export const MailBodyComposer = React.memo(function MailBodyComposer({
   templateMailbox,
   currentDraftId,
@@ -303,13 +307,18 @@ export const MailBodyComposer = React.memo(function MailBodyComposer({
   const dirtyRef = React.useRef(false)
   // 格式面板按需展开：默认收起，让写作面先于工具存在。
   const [formatOpen, setFormatOpen] = React.useState(false)
-  const [scheduleOpen, setScheduleOpen] = React.useState(false)
   const [emojiOpen, setEmojiOpen] = React.useState(false)
-  const [insertDialog, setInsertDialog] = React.useState<InsertDialogState | null>(null)
-  const [templateTarget, setTemplateTarget] =
-    React.useState<Pick<Editor["state"], "doc" | "selection">>()
-  const [previewHtml, setPreviewHtml] = React.useState<string | null>(null)
+  const emojiInserted = React.useRef(false)
+  const [dialog, setDialog] = React.useState<ComposerDialog | null>(null)
+  const scheduleTarget = dialog?.kind === "schedule" ? dialog.target : undefined
+  const scheduleOpen = !!scheduleTarget
+  const insertDialog = dialog?.kind === "insert" ? dialog.state : null
+  const templateTarget = dialog?.kind === "template" ? dialog.target : undefined
+  const previewHtml = dialog?.kind === "preview" ? dialog.html : null
   const previewOpen = previewHtml !== null
+  function closeDialog(kind: ComposerDialog["kind"]) {
+    setDialog((current) => (current?.kind === kind ? null : current))
+  }
   const [empty, setEmpty] = React.useState(!defaultValue.trim())
   const [failedTool, setFailedTool] = React.useState<string>()
   const FormatToolbar = useComposerModule(loadFormat, formatOpen, () => {
@@ -317,11 +326,11 @@ export const MailBodyComposer = React.memo(function MailBodyComposer({
     setFailedTool("格式")
   })?.default
   const TemplateDialog = useComposerModule(loadTemplate, !!templateTarget, () => {
-    setTemplateTarget(undefined)
+    closeDialog("template")
     setFailedTool("模板")
   })?.default
   const ScheduleDialog = useComposerModule(loadSchedule, scheduleOpen, () => {
-    setScheduleOpen(false)
+    closeDialog("schedule")
     setFailedTool("日程")
   })?.default
   const [frameFailed, setFrameFailed] = React.useState(false)
@@ -362,7 +371,7 @@ export const MailBodyComposer = React.memo(function MailBodyComposer({
     extensions: [
       StarterKit.configure({ link: false }),
       QuoteOrigin,
-      TextStyle,
+      ComposerTextStyle,
       Color,
       BackgroundColor,
       FontFamily,
@@ -459,28 +468,38 @@ export const MailBodyComposer = React.memo(function MailBodyComposer({
         .setContent(initialBody, { emitUpdate: false, parseOptions: { preserveWhitespace: true } })
         .run()
       syncBody(editor)
+      if (previewOpen) {
+        const html = initialDraftBody?.html ?? editor.getHTML()
+        setDialog((current) => (current?.kind === "preview" ? { ...current, html } : current))
+      }
     }
-  }, [editor, initialBody, syncBody])
+  }, [editor, initialBody, initialDraftBody, previewOpen, syncBody])
 
   function openInsertDialog(kind: InsertDialogState["kind"]) {
     if (!editor) return
     if (kind === "link") {
       const attrs = editor.getAttributes("link") as { href?: string }
-      setInsertDialog({
-        kind,
-        selectedText: editorTextSelection(editor),
-        url: attrs.href || "",
-        editing: Boolean(attrs.href),
+      setDialog({
+        kind: "insert",
+        state: {
+          kind,
+          selectedText: editorTextSelection(editor),
+          url: attrs.href || "",
+          editing: Boolean(attrs.href),
+        },
       })
       return
     }
     const imageAttrs = selectedImageAttributes(editor)
-    setInsertDialog({
-      kind,
-      selectedText: "",
-      url: imageAttrs?.src || "",
-      alt: imageAttrs?.alt || "",
-      editing: Boolean(imageAttrs?.src),
+    setDialog({
+      kind: "insert",
+      state: {
+        kind,
+        selectedText: "",
+        url: imageAttrs?.src || "",
+        alt: imageAttrs?.alt || "",
+        editing: Boolean(imageAttrs?.src),
+      },
     })
   }
 
@@ -516,14 +535,28 @@ export const MailBodyComposer = React.memo(function MailBodyComposer({
   }
 
   function insertSchedule(file: File, attrs: Record<string, string>) {
-    if (!editor || editor.isDestroyed) return false
+    if (!editor || editor.isDestroyed || !scheduleTarget) return false
+    const { doc, selection } = scheduleTarget
+    if (doc !== editor.state.doc) {
+      toast({ title: uiText("正文已变化，请关闭日程并重新选择插入位置。") })
+      return false
+    }
     return onPickFiles([file], () =>
-      editor.chain().focus().insertContent({ type: "scheduleCard", attrs }).run()
+      editor
+        .chain()
+        .focus()
+        .command(({ tr }) => {
+          tr.setSelection(selection)
+          return true
+        })
+        .insertContent({ type: "scheduleCard", attrs })
+        .run()
     )
   }
 
   function insertEmoji(emoji: string) {
-    editor?.chain().focus().insertContent(emoji).run()
+    emojiInserted.current =
+      !!editor && !editor.isDestroyed && editor.chain().focus().insertContent(emoji).run()
     setEmojiOpen(false)
   }
 
@@ -641,7 +674,7 @@ export const MailBodyComposer = React.memo(function MailBodyComposer({
           onClick={() => {
             setFailedTool(undefined)
             const { doc, selection } = editor.state
-            setTemplateTarget({ doc, selection })
+            setDialog({ kind: "template", target: { doc, selection } })
           }}
         />
         <ToolbarTextButton
@@ -649,10 +682,17 @@ export const MailBodyComposer = React.memo(function MailBodyComposer({
           icon={<CalendarDays />}
           onClick={() => {
             setFailedTool(undefined)
-            setScheduleOpen(true)
+            const { doc, selection } = editor.state
+            setDialog({ kind: "schedule", target: { doc, selection } })
           }}
         />
-        <DropdownMenu open={emojiOpen} onOpenChange={setEmojiOpen}>
+        <DropdownMenu
+          open={emojiOpen}
+          onOpenChange={(open) => {
+            if (open) emojiInserted.current = false
+            setEmojiOpen(open)
+          }}
+        >
           <DropdownMenuTrigger asChild>
             <Button
               type="button"
@@ -673,19 +713,29 @@ export const MailBodyComposer = React.memo(function MailBodyComposer({
               <span className="hidden truncate @xl/composer:inline">{uiText("表情")}</span>
             </Button>
           </DropdownMenuTrigger>
-          <DropdownMenuContent align="start" className="w-[min(94vw,19rem)] p-2">
+          <DropdownMenuContent
+            align="start"
+            className="w-[min(94vw,19rem)] p-2"
+            onCloseAutoFocus={(event) => {
+              if (!emojiInserted.current) return
+              emojiInserted.current = false
+              if (editor.isDestroyed || !editor.isEditable) return
+              event.preventDefault()
+              editor.commands.focus()
+            }}
+          >
             <div className="grid grid-cols-8 gap-1">
               {composerEmojiOptions.map((emoji) => (
-                <Button
-                  key={emoji}
-                  type="button"
-                  variant="ghost"
-                  size="icon"
-                  className="h-8 w-full min-w-0 p-0 text-lg"
-                  onClick={() => insertEmoji(emoji)}
-                >
-                  {emoji}
-                </Button>
+                <DropdownMenuItem key={emoji} asChild onSelect={() => insertEmoji(emoji)}>
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="icon"
+                    className="h-8 w-full min-w-0 p-0 text-lg"
+                  >
+                    {emoji}
+                  </Button>
+                </DropdownMenuItem>
               ))}
             </div>
           </DropdownMenuContent>
@@ -711,7 +761,7 @@ export const MailBodyComposer = React.memo(function MailBodyComposer({
             onClick={() => {
               setFrameFailed(false)
               const original = dirtyRef.current ? undefined : initialDraftBody
-              setPreviewHtml(original?.html ?? editor.getHTML())
+              setDialog({ kind: "preview", html: original?.html ?? editor.getHTML() })
             }}
           />
           <ToolbarTextButton
@@ -755,7 +805,7 @@ export const MailBodyComposer = React.memo(function MailBodyComposer({
           "[&_.ProseMirror_ul]:list-disc [&_.ProseMirror_ol]:list-decimal [&_.ProseMirror_blockquote]:border-brand/40! [&_.ProseMirror_pre]:border [&_.ProseMirror_pre]:bg-muted/70!",
           // 只覆盖编辑视图，保留日程卡片和高亮在草稿、发信 HTML 中的原始样式。
           "[&_.blue-mail-schedule]:border-brand/25! [&_.blue-mail-schedule]:bg-brand-soft! [&_.blue-mail-schedule]:text-sm [&_.blue-mail-schedule>div:first-child]:text-brand-strong [&_.blue-mail-schedule_span]:text-muted-foreground!",
-          "dark:[&_.ProseMirror_span[style*='background-color']]:text-primary-foreground",
+          "dark:[&_.ProseMirror_.composer-light-highlight]:text-primary-foreground",
           empty && "[&_.ProseMirror]:caret-brand-strong"
         )}
       >
@@ -830,13 +880,13 @@ export const MailBodyComposer = React.memo(function MailBodyComposer({
           currentDraftId={currentDraftId}
           replacing={!templateTarget.selection.empty}
           onInsert={insertTemplate}
-          onClose={() => setTemplateTarget(undefined)}
+          onClose={() => closeDialog("template")}
         />
       )}
       <InsertContentDialog
         state={insertDialog}
         onOpenChange={(open) => {
-          if (!open) setInsertDialog(null)
+          if (!open) closeDialog("insert")
         }}
         onConfirm={confirmInsert}
       />
@@ -844,11 +894,13 @@ export const MailBodyComposer = React.memo(function MailBodyComposer({
       {ScheduleDialog && (
         <ScheduleDialog
           open={scheduleOpen}
-          onOpenChange={setScheduleOpen}
+          onOpenChange={(open) => {
+            if (!open) closeDialog("schedule")
+          }}
           onConfirm={insertSchedule}
         />
       )}
-      <Dialog open={previewOpen} onOpenChange={(open) => !open && setPreviewHtml(null)}>
+      <Dialog open={previewOpen} onOpenChange={(open) => !open && closeDialog("preview")}>
         <DialogContent className="w-[min(94vw,44rem)] max-w-none gap-3 bg-card p-3 sm:p-5">
           <ComposerDialogHeading icon={<Eye />}>{uiText("邮件预览")}</ComposerDialogHeading>
           {/* 预览必须走 iframe：引用进来的恶意邮件可以带 <style>，
@@ -892,11 +944,28 @@ function AttachmentFilename({ file }: { file: File }) {
 }
 
 // 有附件才需要阅读器的预览模块。加载中或加载失败时仍能核对名称、移除和撤销。
-const ComposeAttachmentName = React.lazy(() =>
-  import("@/components/mail-attachment")
-    .then(({ ComposeAttachmentName }) => ({ default: ComposeAttachmentName }))
-    .catch(() => ({ default: AttachmentFilename }))
-)
+function ComposeAttachmentName({ file }: { file: File }) {
+  const [failedFile, setFailedFile] = React.useState<File>()
+  const AttachmentName = useComposerModule(loadAttachments, failedFile !== file, () =>
+    setFailedFile(file)
+  )?.ComposeAttachmentName
+  if (AttachmentName) return <AttachmentName file={file} />
+  if (failedFile !== file) return <AttachmentFilename file={file} />
+  return (
+    <Button
+      type="button"
+      size="sm"
+      variant="outline"
+      className={cn("min-w-0 shrink", toolbarIconClass)}
+      aria-label={uiText("附件预览加载失败，点击重试：{0}", [file.name])}
+      title={uiText("附件预览加载失败，点击重试")}
+      onClick={() => setFailedFile(undefined)}
+    >
+      <RotateCcw aria-hidden="true" />
+      <AttachmentFilename file={file} />
+    </Button>
+  )
+}
 
 const ComposeAttachments = React.memo(function ComposeAttachments({
   maxAttachmentBytes,
@@ -1017,6 +1086,9 @@ const ComposeAttachments = React.memo(function ComposeAttachments({
             variant="outline"
             size="sm"
             className={cn("ml-auto min-w-0 max-w-full", toolbarIconClass)}
+            onKeyDown={(event) => {
+              if (event.key === "Enter" && event.repeat) event.preventDefault()
+            }}
             onClick={() => {
               restoreFocus.current = true
               onUndoFileRemoval()
@@ -1029,7 +1101,7 @@ const ComposeAttachments = React.memo(function ComposeAttachments({
       <div className="@container flex flex-wrap gap-2">
         {files.map((file, index) => (
           <Badge
-            key={`${file.name}-${file.size}-${index}`}
+            key={`${originalDraftFile(file).name}-${file.size}-${index}`}
             variant="outline"
             className="min-h-10 min-w-0 max-w-full gap-1 bg-card pr-1 pl-2.5 font-normal shadow-[var(--control-shadow)] focus-within:border-brand/50 hover:border-brand/30 @max-3xs:flex-wrap"
           >

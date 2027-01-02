@@ -85,6 +85,7 @@ type App struct {
 	health                         *appHealthState
 	maildirHealth                  *maildirSyncHealthTracker
 	maildirSyncMu                  sync.Mutex
+	maildirMailboxCount            atomic.Int64
 	maildirMessageLocksMu          sync.Mutex
 	maildirMessageLocks            map[string]*maildirMessageLock
 	maildirScanRoot                string
@@ -94,6 +95,8 @@ type App struct {
 	syncEventsMu                   sync.Mutex
 	syncEventClients               map[chan struct{}]string
 	sseConnections                 map[string]int
+	eventStreamCtx                 context.Context
+	eventStreamCancel              context.CancelFunc
 	externalIMAP                   externalIMAPClientFactory
 	externalIMAPFolderMu           sync.Mutex
 	externalIMAPSyncLocksMu        sync.Mutex
@@ -326,7 +329,11 @@ func (a *App) startWorker(fn func()) {
 }
 
 func (a *App) Close() error {
-	if a == nil || a.db == nil {
+	if a == nil {
+		return nil
+	}
+	a.StopEventStreams()
+	if a.db == nil {
 		return nil
 	}
 	a.backupRestoreMu.Lock()
@@ -1580,6 +1587,8 @@ func (a *App) rebuildStyleSheetMessageBodies(ctx context.Context) error {
 	}
 	rows, err := a.db.QueryContext(ctx, `SELECT id,body_text,body_html FROM messages
 		WHERE body_html<>'' AND trim(body_text)<>''
+		AND NOT EXISTS (SELECT 1 FROM folders WHERE id=messages.folder_id
+			AND (LOWER(role)='drafts' OR LOWER(name)='drafts'))
 		AND (body_text LIKE '%@media%' OR body_text LIKE '%!important%' OR body_text LIKE '%font-family:%' OR body_text LIKE '%border-collapse%')`)
 	if err != nil {
 		return err

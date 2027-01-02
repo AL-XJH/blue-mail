@@ -188,11 +188,13 @@ const SenderField = React.memo(function SenderField({
   changeSenderMailbox: (id: string) => void
 }) {
   useUiLanguage()
+  const fieldId = React.useId()
   return (
-    <ComposeField label={uiText("发件邮箱")}>
+    <ComposeField label={uiText("发件邮箱")} htmlFor={fieldId}>
       {(composeMailboxes.length > 1 || (!selectedMailbox && composeMailboxes.length > 0)) &&
       !senderLocked ? (
         <NativeSelect
+          id={fieldId}
           value={selectedMailbox?.id || ""}
           onChange={(event) => changeSenderMailbox(event.currentTarget.value)}
           className="bg-background px-2.5 shadow-none hover:border-brand/40 focus-visible:bg-card sm:flex-1"
@@ -211,6 +213,7 @@ const SenderField = React.memo(function SenderField({
         </NativeSelect>
       ) : (
         <Input
+          id={fieldId}
           value={selectedMailbox?.address || uiText("未选择")}
           readOnly
           aria-label={uiText("发件邮箱")}
@@ -285,7 +288,8 @@ function ComposeSession({
   )
   const initialFiles = React.useMemo(() => draft?.files || [], [draft?.files])
   const [files, setFiles] = React.useState<File[]>(initialFiles)
-  const [rejectedFiles, updateRejectedFiles] = React.useState<{ file: File }[]>([])
+  const rejectedFileSequence = React.useRef(0)
+  const [rejectedFiles, updateRejectedFiles] = React.useState<{ id: number; file: File }[]>([])
   const rejectedFilesRef = React.useRef(rejectedFiles)
   const setRejectedFiles = React.useCallback((next: typeof rejectedFiles) => {
     rejectedFilesRef.current = next
@@ -295,6 +299,7 @@ function ComposeSession({
   const filesRef = React.useRef(files)
   const [fileChange, setFileChange] = React.useState<ReturnType<typeof removeDraftFiles>>()
   const formRef = React.useRef<HTMLFormElement>(null)
+  const fieldId = React.useId()
   // 草稿/原邮件里成功下载的附件与用户后来新增的文件要分开：同名附件里坏了一个时，
   // 已成功下载的另一个同名文件不能把缺件告警清掉。新增文件按个数逐个抵消同名缺件。
   const originalFiles = React.useMemo(() => new WeakSet(initialFiles), [initialFiles])
@@ -443,7 +448,17 @@ function ComposeSession({
   // 只在实际编辑地址时读取通讯录。权限撤回后也不能继续展示已有缓存。
   const [editingRecipients, setEditingRecipients] = React.useState(false)
   const [searchingContacts, setSearchingContacts] = React.useState(false)
-  const onSearchChange = editingRecipients && canUseContacts ? setSearchingContacts : undefined
+  const searchContacts = React.useCallback(
+    (active: boolean) => {
+      setSearchingContacts(active)
+      if (!active) return
+      const state = qc.getQueryState(["contacts"])
+      if (state?.status === "error" && state.fetchStatus === "idle")
+        void qc.refetchQueries({ queryKey: ["contacts"], exact: true }, { cancelRefetch: false })
+    },
+    [qc]
+  )
+  const onSearchChange = editingRecipients && canUseContacts ? searchContacts : undefined
   const contactsQuery = useQuery({
     queryKey: ["contacts"],
     queryFn: api.contacts,
@@ -482,6 +497,10 @@ function ComposeSession({
     }
   }, [activeMailboxId, open, canSend, canSchedule, canManageDrafts])
   const maxAttachmentBytes = attachmentLimitBytes(limits)
+  const sendSizeLimitsRef = React.useRef({ maxAttachmentBytes, maxEncodedMessageBytes })
+  React.useLayoutEffect(() => {
+    sendSizeLimitsRef.current = { maxAttachmentBytes, maxEncodedMessageBytes }
+  }, [maxAttachmentBytes, maxEncodedMessageBytes])
   const maxAttachmentText = maxAttachmentBytes > 0 ? formatBytes(maxAttachmentBytes) : "不限"
   const [initialClientToken] = React.useState(newDraftClientToken)
   const draftClientTokenRef = React.useRef(initialClientToken)
@@ -660,6 +679,20 @@ function ComposeSession({
           if (!preparedAttachments) {
             if (composeSessionRef.current !== session) return true
             setDraftStatus(revision.conflicted ? "conflict" : "error")
+            return false
+          }
+          // 新信只有附件时，编码失败后没有可保存的内容。已有草稿仍允许清空字段。
+          if (!submittedId && !preparedAttachments.saved && !draftPayloadHasContent(basePayload)) {
+            setDraftStatus("error")
+            if (!attachmentFailureToastRef.current) {
+              attachmentFailureToastRef.current = true
+              toast({
+                title: uiText("草稿未保存"),
+                description: preparedAttachments.overLimit
+                  ? uiText("附件数量或邮件大小超限，请删减附件后再保存。")
+                  : uiText("无法读取附件，请重新添加附件后再保存。"),
+              })
+            }
             return false
           }
           const mailboxId = basePayload.mailboxId
@@ -1644,8 +1677,13 @@ function ComposeSession({
     setFiles(restored)
   }, [fileChange, markEdited])
   const planFiles = React.useCallback(
-    (currentFiles: File[], nextFiles: File[]) => {
-      const plan = planComposeAttachments(currentFiles, nextFiles, maxAttachmentBytes)
+    (currentFiles: File[], nextFiles: File[], totalLimitBytes = MAX_TOTAL_ATTACHMENT_BYTES) => {
+      const plan = planComposeAttachments(
+        currentFiles,
+        nextFiles,
+        maxAttachmentBytes,
+        totalLimitBytes
+      )
       if (plan.problems.has("file-size")) {
         toast({
           title: uiText("附件超过权限组上限"),
@@ -1676,11 +1714,20 @@ function ComposeSession({
     (index: number, replacement: File) => {
       if (preparingRef.current || sendStartedRef.current || filesRef.current !== files) return false
       const change = replaceDraftFile(files, index, replacement)
+      if (!change) return false
+      // 已超额的原附件可逐个缩小；新增附件及发送前仍使用既有总量上限。
+      const totalLimitBytes =
+        replacement.size < files[index].size
+          ? Math.max(
+              MAX_TOTAL_ATTACHMENT_BYTES,
+              files.reduce((sum, file) => sum + file.size, 0)
+            )
+          : MAX_TOTAL_ATTACHMENT_BYTES
       if (
-        !change ||
         planFiles(
           files.filter((_, i) => i !== index),
-          [replacement]
+          [replacement],
+          totalLimitBytes
         ).rejected.length > 0
       )
         return false
@@ -1701,7 +1748,11 @@ function ComposeSession({
       const { files: planned, rejected } = planFiles(currentFiles, nextFiles)
       // 日程失败时仍由日程表单重试，不能单独补加一份与正文卡片脱节的文件。
       if (!insertCard && !retry && rejected.length) {
-        setRejectedFiles(rejectedFilesRef.current.concat(rejected.map((file) => ({ file }))))
+        setRejectedFiles(
+          rejectedFilesRef.current.concat(
+            rejected.map((file) => ({ id: ++rejectedFileSequence.current, file }))
+          )
+        )
       }
       if (planned.length === currentFiles.length) return false
       // 日程卡和附件一起添加。额度不足时保留表单，卡片插入失败也不留下孤立文件。
@@ -1717,12 +1768,17 @@ function ComposeSession({
   const resolveRejected = React.useCallback(
     (index: number | "all", retry: boolean) => {
       if (preparingRef.current || sendStartedRef.current) return
-      if (index === "all") return setRejectedFiles([])
+      if (index === "all") {
+        setRejectedFiles([])
+        return 0
+      }
       // The row index belongs to the rendered list. A second click can arrive before it rerenders.
       const entry = rejectedFiles[index]
       const current = rejectedFilesRef.current
       if (!current.includes(entry) || (retry && !addFiles([entry.file], undefined, true))) return
-      setRejectedFiles(current.filter((item) => item !== entry))
+      const next = current.filter((item) => item !== entry)
+      setRejectedFiles(next)
+      return next.length
     },
     [addFiles, rejectedFiles, setRejectedFiles]
   )
@@ -1750,6 +1806,7 @@ function ComposeSession({
   }, [open, files, composed, maxAttachmentBytes, maxEncodedMessageBytes])
 
   function attachmentsWithinLimit() {
+    const { maxAttachmentBytes, maxEncodedMessageBytes } = sendSizeLimitsRef.current
     const issue = composeSizeProblem(files, composed, maxAttachmentBytes, maxEncodedMessageBytes)
     if (!issue) return true
     const message = sizeProblemMessage(issue, maxAttachmentBytes, maxEncodedMessageBytes)
@@ -1872,6 +1929,10 @@ function ComposeSession({
     try {
       if (reportDeliveryBlock(deliveryBlock(seq, mailboxId, sendAt))) return
       if (sendAt && reportInvalidScheduleTime(sendAt)) return
+      if (!attachmentsWithinLimit()) {
+        setPreparingSend(false)
+        return
+      }
       // 预填内容在打开时只作为编辑器基线。用户确认发送后，即使从未输入，
       // 编码或投递失败也要补存新信，无草稿权限时至少保留离页保护。
       if (!draftIdRef.current && latestDraftRef.current?.hasContent) {
@@ -1948,6 +2009,10 @@ function ComposeSession({
   }
 
   function submitDelivery(payload: SendPayload, sendAt?: string) {
+    if (!attachmentsWithinLimit()) {
+      setPreparingSend(false)
+      return
+    }
     if (sendAt && reportInvalidScheduleTime(sendAt)) {
       void flushDraft({ delivery: { files, attachments: payload.attachments } })
       return
@@ -2080,6 +2145,7 @@ function ComposeSession({
       <>
         <ComposeField
           label={uiText("收件人")}
+          htmlFor={`${fieldId}-to`}
           action={
             <div className="flex shrink-0 flex-wrap items-center justify-start gap-1 text-sm sm:justify-end sm:gap-2">
               <Button
@@ -2135,6 +2201,7 @@ function ComposeSession({
           }
         >
           <MemoRecipientInput
+            id={`${fieldId}-to`}
             name="to"
             placeholder={uiText("邮箱地址，多个用逗号分隔")}
             ariaLabel={uiText("收件人")}
@@ -2146,8 +2213,9 @@ function ComposeSession({
           />
         </ComposeField>
         {showCc && (
-          <ComposeField label={uiText("抄送")}>
+          <ComposeField label={uiText("抄送")} htmlFor={`${fieldId}-cc`}>
             <MemoRecipientInput
+              id={`${fieldId}-cc`}
               name="cc"
               ariaLabel={uiText("抄送")}
               placeholder="cc@example.com"
@@ -2160,8 +2228,9 @@ function ComposeSession({
           </ComposeField>
         )}
         {showBcc && (
-          <ComposeField label={uiText("密送")}>
+          <ComposeField label={uiText("密送")} htmlFor={`${fieldId}-bcc`}>
             <MemoRecipientInput
+              id={`${fieldId}-bcc`}
               name="bcc"
               ariaLabel={uiText("密送")}
               placeholder="bcc@example.com"
@@ -2182,6 +2251,7 @@ function ComposeSession({
       ccValue,
       contactList,
       editRecipients,
+      fieldId,
       onSearchChange,
       sendSeparately,
       showBcc,
@@ -2496,6 +2566,9 @@ function ComposeSession({
                   variant="outline"
                   size="sm"
                   className={cn("min-w-0 max-w-full", composeActionClassName)}
+                  onKeyDown={(event) => {
+                    if (event.key === "Enter" && event.repeat) event.preventDefault()
+                  }}
                   onClick={undoRecipientChange}
                 >
                   <ActionLabel icon={Undo2}>{uiText("撤销收件人调整")}</ActionLabel>
@@ -2546,8 +2619,9 @@ function ComposeSession({
                 )}
               </div>
             )}
-            <ComposeField label={uiText("主题")}>
+            <ComposeField label={uiText("主题")} htmlFor={`${fieldId}-subject`}>
               <Input
+                id={`${fieldId}-subject`}
                 name="subject"
                 aria-label={uiText("主题")}
                 placeholder={uiText("输入主题")}
