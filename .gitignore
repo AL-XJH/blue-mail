@@ -78,3 +78,7 @@ CLAUDE.md
 # Python caches
 __pycache__/
 *.pyc
+
+# Local farm logs (must stay local, never commit)
+/前端优化.md
+/后端优化.md
