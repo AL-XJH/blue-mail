@@ -10,11 +10,12 @@ export function createDialogModule<Props extends object>(
   load: () => Promise<{ default: React.ComponentType<Props> }>,
   title: string
 ) {
+  const InitialContent = React.lazy(load)
   return class DialogModule extends React.Component<
     Props,
     { Content: React.LazyExoticComponent<React.ComponentType<Props>>; failed: boolean }
   > {
-    state = { Content: React.lazy(load), failed: false }
+    state = { Content: InitialContent, failed: false }
 
     static getDerivedStateFromError() {
       return { failed: true }
