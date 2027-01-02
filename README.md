@@ -285,8 +285,7 @@ docker build -f deploy/all-in-one/Dockerfile -t blue-mail:test .
 
 ## 许可与致谢
 
-LapisMail 派生自 [LanQin996/LanQin-Email](https://github.com/LanQin996/LanQin-Email)，原项目版权归 LanQin996 所有。本仓库的修改同样按 [GNU GPL v3 only](LICENSE) 发布。第三方组件保留各自的许可证与版权声明。
-
+LapisMail 派生自 [LanQin996/LanQin-Email](https://github.com/LanQin996/LanQin-Email)
 <p align="center">
   <a href="#快速开始">快速开始 ↑</a>　·　<a href="assets/brand/lapismail-logo.svg">查看 LapisMail 标志</a>
 </p>
