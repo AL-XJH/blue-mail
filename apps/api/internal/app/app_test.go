@@ -2396,9 +2396,9 @@ func TestHTMLPolicyPreservesEmailLayoutStyles(t *testing.T) {
 			t.Fatalf("sanitized html missing %q: %s", want, out)
 		}
 	}
-	blockedOut := policy.Sanitize(`<style>.bad{background:url(https://tracker.example/x);color:red}</style><p>ok</p>`)
-	if strings.Contains(blockedOut, "<style") {
-		t.Fatalf("unsafe css block should be removed: %s", blockedOut)
+	resourceOut := policy.Sanitize(`<style>.image{background:url(https://example.test/x);color:red}</style><p>ok</p>`)
+	if !strings.Contains(resourceOut, `<style type="text/css">.image{background:url(https://example.test/x);color:red}</style>`) {
+		t.Fatalf("standard css block should be preserved: %s", resourceOut)
 	}
 	for _, blocked := range []string{"onclick", "onerror", "javascript:", "<script"} {
 		if strings.Contains(strings.ToLower(out), blocked) {

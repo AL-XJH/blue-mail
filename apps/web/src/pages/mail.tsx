@@ -528,11 +528,13 @@ function reorderByDrop<T extends { id: string }>(
   if (targetIndex < 0) return null
   const next = [...withoutDragged]
   next.splice(target.edge === "before" ? targetIndex : targetIndex + 1, 0, dragged)
+  if (next.every((item, index) => item.id === items[index].id)) return null
   return next
 }
 
 type ReorderableDragConfig<TItem, TTarget extends { edge: string }> = {
   draggingId: string
+  disabled: boolean
   setDraggingId: (id: string) => void
   setDropTarget: React.Dispatch<React.SetStateAction<TTarget | null>>
   canStart: (item: TItem) => boolean
@@ -548,6 +550,7 @@ function useReorderableDrag<TItem, TTarget extends { edge: string }>(
 ) {
   const {
     draggingId,
+    disabled,
     setDraggingId,
     setDropTarget,
     canStart,
@@ -558,7 +561,10 @@ function useReorderableDrag<TItem, TTarget extends { edge: string }>(
     onDrop,
   } = config
   const start = (event: React.DragEvent, item: TItem) => {
-    if (!canStart(item)) return
+    if (disabled || !canStart(item)) {
+      event.preventDefault()
+      return
+    }
     const id = getItemId(item)
     if (!id) return
     event.dataTransfer.effectAllowed = "move"
@@ -566,6 +572,10 @@ function useReorderableDrag<TItem, TTarget extends { edge: string }>(
     setDraggingId(id)
   }
   const over = (event: React.DragEvent, item: TItem) => {
+    if (disabled) {
+      setDropTarget(null)
+      return
+    }
     const targetId = getTargetId(item)
     if (!draggingId || targetId === draggingId) return
     event.preventDefault()
@@ -582,7 +592,7 @@ function useReorderableDrag<TItem, TTarget extends { edge: string }>(
     const edge = dragEdgeAt(event)
     setDraggingId("")
     setDropTarget(null)
-    onDrop(draggedId, makeTarget(getTargetId(item), edge))
+    if (!disabled) onDrop(draggedId, makeTarget(getTargetId(item), edge))
   }
   return { start, over, drop }
 }
@@ -860,6 +870,26 @@ export function MailPage() {
     source?: MailReaderSelection
     subject?: string
   } | null>(null)
+  const sendQueueAuditFocus = React.useRef<{
+    source: HTMLElement | null
+    closing: boolean
+  } | null>(null)
+  function changeSendQueueAuditOpen(open: boolean) {
+    if (open) return
+    if (sendQueueAuditFocus.current) sendQueueAuditFocus.current.closing = true
+    setSendQueueAuditTarget(null)
+  }
+  function restoreSendQueueAuditFocus(event: Event) {
+    const request = sendQueueAuditFocus.current
+    // 加载失败后的模块替换也会卸载 Dialog，只在用户明确关闭后交还焦点。
+    if (!request?.closing) return
+    event.preventDefault()
+    sendQueueAuditFocus.current = null
+    const source = request.source
+    const target =
+      source?.isConnected && !source.matches(":disabled") ? source : searchInput.current
+    target?.focus({ preventScroll: true })
+  }
   const sendQueueAuditId =
     sendQueueAuditTarget &&
     (!sendQueueAuditTarget.source || sendQueueAuditTarget.source === readerSelection)
@@ -2175,6 +2205,9 @@ export function MailPage() {
     // 409/500 前可能已经把部分邮件移回收件箱，失败时同样要校正列表、正文和计数。
     onSettled: () => refreshSyncedMail(qc),
     onSuccess: (result, { item, mailboxId }) => {
+      confirmMailSidebar<MailFolder>(qc, ["folders", mailboxId], (items) =>
+        items.filter((folder) => folder.id !== item.folderId)
+      )
       setPendingConfirm(null)
       if (activeMailboxId === mailboxId && mailView === "folder" && folder === item.folderName) {
         setFolder("Inbox")
@@ -2459,7 +2492,7 @@ export function MailPage() {
           () => api.readAllFolder(target.mailboxId, target.folder),
           100
         )
-        return { ...result, folder: true }
+        return { ...result, folder: true, missing: 0 }
       }
       const result = await markMailPageRead(
         target.ids,
@@ -2471,17 +2504,21 @@ export function MailPage() {
     onSettled: (_, _error, target) =>
       "folder" in target
         ? refreshMailBatch(qc, "read", undefined, target.mailboxId)
-        : refreshMailBatch(qc, "read", new Set(target.ids)),
-    onSuccess: ({ count, remaining, folder: wholeFolder }) => {
+        : refreshMailBatch(qc, "read", new Set(target.ids), target.mailboxId),
+    onSuccess: ({ count, remaining, missing, folder: wholeFolder }) => {
       toast({
         title:
           remaining > 0
             ? wholeFolder
               ? uiMessage("已标记 {0} 封，{1} 封未处理，请稍后重试", [count, remaining])
               : uiMessage("已标记 {0} 封，{1} 封标记失败，请稍后重试", [count, remaining])
-            : count > 0
+            : count > 0 || missing > 0
               ? uiMessage("已标记 {0} 封邮件为已读", [count])
               : "当前没有未读邮件",
+        description:
+          missing > 0
+            ? uiMessage("另有 {0} 封已不存在，可能已在其它客户端删除", [missing])
+            : undefined,
       })
     },
     onError: (error) =>
@@ -2766,6 +2803,7 @@ export function MailPage() {
       setSelectedLabelId("")
       setMailView("folder")
       setFolder("Inbox")
+      setMobileSidebarOpen(false)
       // 由详情的自动已读逻辑检查最新权限，避免只读共享邮箱发出写请求。
       setSelectedId(first.id)
     }
@@ -3638,18 +3676,31 @@ export function MailPage() {
   // 结构化搜索和筛选使用同一套失效条件。标志变更后当前行可能从新结果中消失。
   const listTracksRead = refreshList && mailListUsesFlag(refreshList.queryKey, "read")
   function selectReaderMessage(id: string) {
+    // 进入紧凑阅读器后仍允许下一页填充缓存，但不能改写打开邮件时的列表页码。
+    if (compactLayout) nextPageRequest.current += 1
     // 当前搜索结果里主动打开的邮件可能在回查后移到下一页，不能按新首页清理。
     if (!searchPending) selectionQueryRef.current = debouncedQuery
     setReaderExternalScope(externalScope)
     // 再次点击已选中的邮件不会改变 selectedId，也应取消尚未打开的草稿或回复。
     composeOpenIntentRef.current?.abort()
-    setReaderAnchor(
-      !messageList.isPlaceholderData &&
-        refreshList &&
-        (listTracksRead || mailListUsesFlag(refreshList.queryKey, "starred"))
-        ? { scope: readerPageScope, id, order: displayedMessages.map((row) => row.id) }
-        : undefined
-    )
+    setReaderAnchor((current) => {
+      if (
+        messageList.isPlaceholderData ||
+        !refreshList ||
+        !(listTracksRead || mailListUsesFlag(refreshList.queryKey, "starred"))
+      )
+        return undefined
+      const order = displayedMessages.map((row) => row.id)
+      // 自动已读等过滤会移除当前行，再次打开同一邮件仍沿用包含它的原行序。
+      if (
+        !order.includes(id) &&
+        current?.scope === readerPageScope &&
+        current.id === id &&
+        current.order.includes(id)
+      )
+        return current
+      return { scope: readerPageScope, id, order }
+    })
     setSelectedId(id)
   }
   // 菜单坐标属于打开它的布局，列表切换单双栏后原位置已失效。
@@ -3671,11 +3722,12 @@ export function MailPage() {
   // 请求途中断网时，重试仍可填充缓存，但不能在重连后替用户翻页或清空新勾选。
   // 单独记录翻页请求，避免勾选变化影响批量操作和右键菜单的作用域。
   const nextPageRequest = React.useRef(0)
+  const compactReaderSelection = compactLayout ? readerSelection : null
   React.useLayoutEffect(() => {
     return () => {
       nextPageRequest.current += 1
     }
-  }, [pageRequestScope, selection, messageList.isPaused])
+  }, [pageRequestScope, selection, messageList.isPaused, compactReaderSelection, compactLayout])
 
   function toggleCompactSelect(messageId: string, checked: boolean, extend: boolean) {
     if (!canOrganizeCurrentView || selectionDisabled) return
@@ -4326,7 +4378,7 @@ export function MailPage() {
     let insertIndex = menuWithoutDragged.length
     if (target.edge !== "end") {
       const targetIndex = menuWithoutDragged.findIndex((item) => item.key === target.key)
-      if (targetIndex < 0) return
+      if (targetIndex < 0 || !isCustomMenuFolder(menuWithoutDragged[targetIndex])) return
       insertIndex = target.edge === "before" ? targetIndex : targetIndex + 1
     }
     const draggedMenuItem: MailMenuItem = {
@@ -4343,6 +4395,8 @@ export function MailPage() {
     const nextMenu = [...menuWithoutDragged]
     nextMenu.splice(insertIndex, 0, draggedMenuItem)
     const nextFolders = assignCustomFolderOrders(nextMenu)
+    const previousFolders = mailMenuItems.filter(isCustomMenuFolder)
+    if (nextFolders.every((item, index) => item.id === previousFolders[index]?.folderId)) return
     reorderFolders.mutate({ mailboxId: activeMailboxId, items: nextFolders })
   }
   function reorderLabel(draggedId: string, target: LabelDropTarget) {
@@ -4380,6 +4434,7 @@ export function MailPage() {
     drop: handleFolderDrop,
   } = useReorderableDrag<MailMenuItem, FolderDropTarget>({
     draggingId: draggingFolderId,
+    disabled: reorderFolders.isPending,
     setDraggingId: setDraggingFolderId,
     setDropTarget: setFolderDropTarget,
     canStart: (item) =>
@@ -4403,6 +4458,7 @@ export function MailPage() {
     drop: handleLabelDrop,
   } = useReorderableDrag<MailLabel, LabelDropTarget>({
     draggingId: draggingLabelId,
+    disabled: reorderLabels.isPending,
     setDraggingId: setDraggingLabelId,
     setDropTarget: setLabelDropTarget,
     canStart: () => canManageSelectedLabels && !sidebarCollapsed,
@@ -4431,6 +4487,7 @@ export function MailPage() {
     drop: handleExternalAccountDrop,
   } = useReorderableDrag<ExternalImapAccount, { id: string; edge: DragEdge }>({
     draggingId: draggingExternalAccountId,
+    disabled: reorderExternalAccounts.isPending,
     setDraggingId: setDraggingExternalAccountId,
     setDropTarget: setExternalAccountDropTarget,
     canStart: () => !sidebarCollapsed && externalAccountItems.length >= 2,
@@ -4524,6 +4581,13 @@ export function MailPage() {
     }
     if ((kind === "label" || kind === "label-group") && !canManageSelectedLabels) return
     if (kind === "folder-group" && !canEditFolders) return
+    const sorting =
+      kind === "folder"
+        ? reorderFolders.isPending
+        : kind === "label"
+          ? reorderLabels.isPending
+          : kind === "external" && reorderExternalAccounts.isPending
+    canDrag &&= !sorting
     clearTouchGesture()
     const touch = event.touches[0]
     const gesture = {
@@ -4584,13 +4648,20 @@ export function MailPage() {
       if (distance > 12) clearTouchGesture()
       return
     }
+    if (distance <= 14) {
+      gesture.drop = undefined
+      if (gesture.kind === "folder") setFolderDropTarget(null)
+      if (gesture.kind === "label") setLabelDropTarget(null)
+      if (gesture.kind === "external") setExternalAccountDropTarget(null)
+      return
+    }
     // 滚动拦截由 beginTouchGesture 里挂的原生非 passive touchmove 完成；
     // React 的 touchmove 是 passive 的，这里再 preventDefault 只会刷控制台警告。
     gesture.moved = true
     const target = document.elementFromPoint(touch.clientX, touch.clientY) as Element | null
     const selector =
       gesture.kind === "folder"
-        ? "[data-touch-folder]"
+        ? "[data-touch-folder-sort]"
         : gesture.kind === "label"
           ? "[data-touch-label]"
           : "[data-touch-external]"
@@ -4784,6 +4855,10 @@ export function MailPage() {
   }
   function openMessageSendTimeline(message: MailMessage) {
     if (!canViewAudit || !message.sendQueueId || readerSelection?.id !== message.id) return
+    sendQueueAuditFocus.current = {
+      source: document.activeElement instanceof HTMLElement ? document.activeElement : null,
+      closing: false,
+    }
     setSendQueueAuditTarget({
       id: message.sendQueueId,
       source: readerSelection,
@@ -4813,13 +4888,16 @@ export function MailPage() {
     selectReaderMessage(messageId)
   }
   async function refreshMail() {
+    return refreshMailView(true)
+  }
+  async function refreshMailView(syncExternal: boolean) {
     if (refreshing || autoRefreshing) return
     setRefreshing(true)
     try {
       // 在外部邮箱里点刷新 = 立刻同步一次，不用等后台 5 分钟轮询。
       // 远端直连模式没有本地库，同步接口会直接报错，所以只对 local 模式调。
       const externalAccount =
-        mailView === "external"
+        syncExternal && mailView === "external"
           ? externalAccountItems.find((item) => item.id === selectedExternalAccountId)
           : undefined
       if (externalAccount && externalAccount.storageMode === "local") {
@@ -4881,15 +4959,26 @@ export function MailPage() {
         key={item.key}
         className="select-none [-webkit-touch-callout:none]"
         data-touch-folder={item.key}
+        data-touch-folder-sort={isCustomMenuFolder(item) ? "" : undefined}
         draggable={
-          !isMobile && item.type === "folder" && item.custom && canEditFolders && !sidebarCollapsed
+          !isMobile &&
+          item.type === "folder" &&
+          item.custom &&
+          canEditFolders &&
+          !reorderFolders.isPending &&
+          !sidebarCollapsed
         }
         onDragStart={(event) => sidebarHandlers.current.handleFolderDragStart(event, item)}
-        onDragOver={(event) => sidebarHandlers.current.handleFolderDragOver(event, item)}
+        onDragOver={(event) => {
+          if (isCustomMenuFolder(item)) sidebarHandlers.current.handleFolderDragOver(event, item)
+          else setFolderDropTarget(null)
+        }}
         onDragLeave={() => {
           if (folderDropTarget?.key === item.key) setFolderDropTarget(null)
         }}
-        onDrop={(event) => sidebarHandlers.current.handleFolderDrop(event, item)}
+        onDrop={(event) => {
+          if (isCustomMenuFolder(item)) sidebarHandlers.current.handleFolderDrop(event, item)
+        }}
         onDragEnd={() => sidebarHandlers.current.clearFolderDragState()}
         onContextMenu={(event) => sidebarHandlers.current.openSidebarContextMenu(event, item)}
         onKeyDown={(event) => sidebarHandlers.current.handleFolderContextMenuKeyDown(event, item)}
@@ -4922,6 +5011,7 @@ export function MailPage() {
             item.type === "folder" &&
               item.custom &&
               canEditFolders &&
+              !reorderFolders.isPending &&
               !sidebarCollapsed &&
               "cursor-grab active:cursor-grabbing",
             item.type === "folder" &&
@@ -4956,6 +5046,7 @@ export function MailPage() {
     mailMenuItems,
     isMobile,
     canEditFolders,
+    reorderFolders.isPending,
     sidebarCollapsed,
     folderDropTarget,
     draggingFolderId,
@@ -4972,7 +5063,9 @@ export function MailPage() {
           key={label.id}
           className="select-none [-webkit-touch-callout:none]"
           data-touch-label={label.id}
-          draggable={!isMobile && canManageSelectedLabels && !sidebarCollapsed}
+          draggable={
+            !isMobile && canManageSelectedLabels && !reorderLabels.isPending && !sidebarCollapsed
+          }
           onDragStart={(event) => sidebarHandlers.current.handleLabelDragStart(event, label)}
           onDragOver={(event) => sidebarHandlers.current.handleLabelDragOver(event, label)}
           onDragLeave={() => {
@@ -4994,7 +5087,10 @@ export function MailPage() {
             label={label.name}
             isActive={activeLabelId === label.id}
             className={cn(
-              canManageSelectedLabels && !sidebarCollapsed && "cursor-grab active:cursor-grabbing",
+              canManageSelectedLabels &&
+                !reorderLabels.isPending &&
+                !sidebarCollapsed &&
+                "cursor-grab active:cursor-grabbing",
               draggingLabelId === label.id && "opacity-50",
               labelDropTarget?.id === label.id && "bg-brand-soft/60",
               labelDropTarget?.id === label.id &&
@@ -5023,6 +5119,7 @@ export function MailPage() {
     labelItems,
     isMobile,
     canManageSelectedLabels,
+    reorderLabels.isPending,
     sidebarCollapsed,
     labelDropTarget,
     draggingLabelId,
@@ -5045,7 +5142,7 @@ export function MailPage() {
           }}
           onRefresh={() => {
             closeSidebarContextMenu()
-            void refreshMail()
+            void refreshMailView(false)
           }}
           onRename={(item) => {
             closeSidebarContextMenu()
@@ -5190,7 +5287,9 @@ export function MailPage() {
                 label={uiText("外部邮箱")}
                 collapsed={externalCollapsed}
                 onClick={() => setExternalCollapsed((value) => !value)}
-              />
+              >
+                {reorderExternalAccounts.isPending && <SidebarSortStatus />}
+              </MailSidebarGroupHeading>
             )}
             <SidebarGroupContent>
               {!externalCollapsed && (
@@ -5219,7 +5318,10 @@ export function MailPage() {
                             isActive={activeAccount && activeFolder === undefined}
                             aria-expanded={sidebarCollapsed ? undefined : expanded}
                             draggable={
-                              !isMobile && !sidebarCollapsed && externalAccountItems.length > 1
+                              !isMobile &&
+                              !sidebarCollapsed &&
+                              !reorderExternalAccounts.isPending &&
+                              externalAccountItems.length > 1
                             }
                             onDragStart={(event) => handleExternalAccountDragStart(event, account)}
                             onDragOver={(event) => handleExternalAccountDragOver(event, account)}
@@ -5227,6 +5329,7 @@ export function MailPage() {
                             onDragEnd={clearExternalAccountDragState}
                             className={cn(
                               !sidebarCollapsed &&
+                                !reorderExternalAccounts.isPending &&
                                 externalAccountItems.length > 1 &&
                                 "cursor-grab active:cursor-grabbing",
                               draggingExternalAccountId === account.id && "opacity-50",
@@ -5364,6 +5467,7 @@ export function MailPage() {
                   onClick={() => setFolderDialog({ mailboxId: activeMailboxId })}
                 />
               )}
+              {reorderFolders.isPending && <SidebarSortStatus />}
             </MailSidebarGroupHeading>
           )}
           <SidebarGroupContent>
@@ -5396,6 +5500,7 @@ export function MailPage() {
                 onTouchEnd={endTouchGesture}
                 onTouchCancel={clearTouchGesture}
               >
+                {reorderLabels.isPending && <SidebarSortStatus />}
                 {canManageSelectedLabels && (
                   <SidebarCreateButton
                     kind="label"
@@ -5458,7 +5563,7 @@ export function MailPage() {
             }}
             onRefresh={() => {
               closeLabelContextMenu()
-              void refreshMail()
+              void refreshMailView(false)
             }}
             onRename={(label) => {
               closeLabelContextMenu()
@@ -5941,7 +6046,10 @@ export function MailPage() {
         onCancel={(item) => submitDeliveryTasks([item], "cancel")}
         onBatchCancel={(items) => submitDeliveryTasks(items, "cancel", true)}
         onBatchRetry={(items) => submitDeliveryTasks(items, "retry", true)}
-        onAudit={(item) => setSendQueueAuditTarget({ id: item.id })}
+        onAudit={(item, trigger) => {
+          sendQueueAuditFocus.current = { source: trigger, closing: false }
+          setSendQueueAuditTarget({ id: item.id })
+        }}
         onClearQueue={confirmClearSendQueue}
         clearing={clearingQueue}
         activeCount={sendQueueCount}
@@ -6268,8 +6376,8 @@ export function MailPage() {
         <RootErrorBoundary
           resetKey={`${sendTaskModules.attempt}:${sendQueueAuditId}`}
           fallback={
-            <Dialog open onOpenChange={(open) => !open && setSendQueueAuditTarget(null)}>
-              <DialogContent>
+            <Dialog open onOpenChange={changeSendQueueAuditOpen}>
+              <DialogContent onCloseAutoFocus={restoreSendQueueAuditFocus}>
                 <DialogHeader>
                   <DialogTitle className="wrap-anywhere">
                     {uiText("投递时间线")}
@@ -6292,9 +6400,8 @@ export function MailPage() {
               loadError={sendQueueAudit.isError ? errorMessage(sendQueueAudit.error) : undefined}
               onRetry={() => void sendQueueAudit.refetch()}
               events={sendQueueAudit.data?.items || []}
-              onOpenChange={(open) => {
-                if (!open) setSendQueueAuditTarget(null)
-              }}
+              onOpenChange={changeSendQueueAuditOpen}
+              onCloseAutoFocus={restoreSendQueueAuditFocus}
             />
           </React.Suspense>
         </RootErrorBoundary>
@@ -7006,6 +7113,16 @@ function MailSidebarGroupHeading({
   )
 }
 
+function SidebarSortStatus() {
+  return (
+    <LoaderCircle
+      role="status"
+      aria-label={uiText("正在保存顺序...")}
+      className="size-4 shrink-0 text-icon-muted motion-safe:animate-spin"
+    />
+  )
+}
+
 function SidebarCreateButton({ kind, onClick }: { kind: "folder" | "label"; onClick: () => void }) {
   const label = uiText(kind === "folder" ? "新建文件夹" : "新建标签")
   return (
@@ -7269,8 +7386,19 @@ function CompactMailView({
     next?: string
     previous?: string
   } | null>(null)
+  const selectedOnPage = !!selectedId && messages.some((message) => message.id === selectedId)
   React.useLayoutEffect(() => {
     if (selectedId) {
+      const saved = returnTo.current
+      // 页外会话成员没有列表行；保留本页最近可返回的行及其邻居。
+      if (
+        saved?.scope === mailListScope &&
+        saved.page === pageIndex &&
+        !selectedOnPage &&
+        !nextMessage?.id &&
+        !previousMessage?.id
+      )
+        return
       returnTo.current = {
         scope: mailListScope,
         page: pageIndex,
@@ -7294,7 +7422,7 @@ function CompactMailView({
       target.scrollIntoView({ block: "nearest" })
       break
     }
-  }, [selectedId, mailListScope, pageIndex, nextMessage?.id, previousMessage?.id])
+  }, [selectedId, mailListScope, pageIndex, selectedOnPage, nextMessage?.id, previousMessage?.id])
 
   if (selectedId) {
     return (
@@ -7475,13 +7603,20 @@ type MailboxOptionsProps = {
 
 function MailboxSwitcher({ collapsed, ...options }: MailboxOptionsProps & { collapsed: boolean }) {
   useUiLanguage()
+  const select = React.useRef(options.onSelect)
+  React.useLayoutEffect(() => {
+    select.current = options.onSelect
+  }, [options.onSelect])
+  const selectMailbox = React.useCallback((id: string) => select.current(id), [])
   const { allSelected, selectedMailbox } = options
+  const label = allSelected ? uiText("全部邮件") : selectedMailbox?.address || uiText("当前邮箱")
   return (
     <DropdownMenu>
       <DropdownMenuTrigger asChild>
         <Button
           variant="outline"
           size={collapsed ? "icon" : "default"}
+          aria-label={collapsed ? uiText("切换邮箱：{0}", [label]) : undefined}
           className={cn(
             "bg-background data-[state=open]:[&>svg]:text-icon-selected",
             mailReaderActionClassName,
@@ -7491,9 +7626,7 @@ function MailboxSwitcher({ collapsed, ...options }: MailboxOptionsProps & { coll
           <Mail aria-hidden="true" />
           {!collapsed && (
             <>
-              <span className="min-w-0 flex-1 truncate text-sm font-medium">
-                {allSelected ? uiText("全部邮件") : selectedMailbox?.address || uiText("当前邮箱")}
-              </span>
+              <span className="min-w-0 flex-1 truncate text-sm font-medium">{label}</span>
               {!allSelected && selectedMailbox?.access === "read" && (
                 <Badge variant="secondary" className="h-5 px-1.5 text-[10px]">
                   {uiText("共享")}
@@ -7505,7 +7638,7 @@ function MailboxSwitcher({ collapsed, ...options }: MailboxOptionsProps & { coll
         </Button>
       </DropdownMenuTrigger>
       <DropdownMenuContent align="start" className="w-72">
-        <MailboxOptions {...options} />
+        <MailboxOptions {...options} onSelect={selectMailbox} />
       </DropdownMenuContent>
     </DropdownMenu>
   )
@@ -7514,12 +7647,13 @@ function MailboxSwitcher({ collapsed, ...options }: MailboxOptionsProps & { coll
 // 邮箱可能有数百个。等下拉菜单实际挂载时再分组、置顶并创建各选项。
 const mailboxCheckPlaceholderClassName = "before:size-4 before:shrink-0 before:content-['']"
 
-function MailboxOptions({
+const MailboxOptions = React.memo(function MailboxOptions({
   mailboxes,
   selectedMailbox,
   allSelected,
   onSelect,
 }: MailboxOptionsProps) {
+  useUiLanguage()
   const owned = mailboxes.filter((mailbox) => mailbox.access !== "read")
   // 「我的邮箱」把当前邮箱置顶：在个人中心点过「设为当前」后，
   // 回到邮箱页打开切换器应当第一眼看到它，而不是还要在列表里找勾。
@@ -7590,7 +7724,7 @@ function MailboxOptions({
       ))}
     </>
   )
-}
+})
 
 // 复制到剪贴板。navigator.clipboard 只在 HTTPS / localhost 可用，
 // 局域网 http 部署（以及部分老浏览器）会拿到 undefined，这里回退到 execCommand。

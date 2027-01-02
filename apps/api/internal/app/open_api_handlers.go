@@ -666,12 +666,26 @@ func (a *App) handleOpenAPIMailboxMessages(w http.ResponseWriter, r *http.Reques
 		args = append(args, cursorReceivedAt, cursorID)
 	}
 	args = append(args, limit+1)
-	query := `SELECT m.id,m.mailbox_id,m.folder_id,f.name,m.message_uid,m.imap_uid,m.imap_modseq,m.message_id,COALESCE(m.thread_id,''),m.subject,m.from_addr,COALESCE(m.from_name,''),m.to_addrs,m.cc_addrs,m.bcc_addrs,m.sent_at,m.received_at,m.snippet,m.is_read,m.is_starred,m.has_attachments,m.size_bytes,substr(COALESCE(m.body_text,''),1,8000),` + localThreadCountSQL + `
-		` + where + `
-		ORDER BY m.received_at DESC,m.id DESC LIMIT ?`
+	const summaryColumns = `m.id,m.mailbox_id,m.folder_id,f.name,m.message_uid,m.imap_uid,m.imap_modseq,m.message_id,COALESCE(m.thread_id,''),m.subject,m.from_addr,COALESCE(m.from_name,''),m.to_addrs,m.cc_addrs,m.bcc_addrs,m.sent_at,m.received_at,m.snippet,m.is_read,m.is_starred,m.has_attachments,m.size_bytes,substr(COALESCE(m.body_text,''),1,8000),`
+	const order = ` ORDER BY m.received_at DESC,m.id DESC`
+	pageTail := order + ` LIMIT ?`
 	if offset > 0 {
-		query += " OFFSET ?"
+		pageTail += " OFFSET ?"
 		args = append(args, offset)
+	}
+	query := `SELECT ` + summaryColumns + localThreadCountSQL + where + pageTail
+	if a.config().DBDriver == databaseDriverSQLite {
+		// Share counts only for repeated conversations on this page. Materialize
+		// them to prevent per-row recomputation; unique threads use one lookup.
+		query = `WITH page AS MATERIALIZED (
+			SELECT m.rowid AS rid,m.mailbox_id,m.thread_id` + where + pageTail + `
+		), counts AS MATERIALIZED (
+			SELECT m.mailbox_id,m.thread_id,` + localThreadCountSQL + ` AS total
+			FROM page m GROUP BY m.mailbox_id,m.thread_id HAVING COUNT(*)>1
+		) SELECT ` + summaryColumns + `COALESCE(c.total,` + localThreadCountSQL + `)
+		FROM page p LEFT JOIN counts c USING (mailbox_id,thread_id)
+		CROSS JOIN messages m ON m.rowid=p.rid
+		CROSS JOIN folders f ON f.id=m.folder_id` + order
 	}
 	rows, err := a.db.QueryContext(r.Context(), query, args...)
 	if err != nil {

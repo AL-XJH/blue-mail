@@ -18,7 +18,9 @@ const Checkbox = React.forwardRef<
   >
     <CheckboxPrimitive.Indicator className={cn("flex items-center justify-center text-current")}>
       <Check className="hidden size-3.5 group-data-[state=checked]/checkbox:block" />
-      <Minus className="hidden size-3.5 group-data-[state=indeterminate]/checkbox:block" />
+      {typeof props.checked !== "boolean" && (
+        <Minus className="hidden size-3.5 group-data-[state=indeterminate]/checkbox:block" />
+      )}
     </CheckboxPrimitive.Indicator>
   </CheckboxPrimitive.Root>
 ))

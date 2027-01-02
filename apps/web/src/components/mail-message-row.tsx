@@ -33,6 +33,7 @@ const numericPatterns = new WeakMap<RegExp, string | null>()
 // 摘要只有一行，把靠后的首次命中移到可见区域。按字素边界截取，避免拆开表情和组合字符。
 function snippetPrefix(prefix: string) {
   if (prefix.length <= 16) return prefix
+  if (/^[ -~]+$/.test(prefix)) return "…" + prefix.slice(-8)
   if (!Intl.Segmenter) return "…" + Array.from(prefix).slice(-8).join("")
   graphemes ??= new Intl.Segmenter()
   const parts = graphemes.segment(prefix)
@@ -79,6 +80,7 @@ function highlightMatches(text: string, pattern?: RegExp, preview = false) {
 // 发送任务的首列展示收件人。这个标签仅用于列表，不属于邮件的 From 头。
 export type MessageRowData = MailMessage & {
   recipientLabel?: string
+  deliveryStatusLabel?: string
   scheduledSnippetAt?: string
 }
 
@@ -210,7 +212,8 @@ function useRowDerived(message: MessageRowData, pattern?: RegExp) {
   useUiLanguage()
   const visibleLabels = (message.labels || []).slice(0, 2)
   const hiddenLabelCount = Math.max((message.labels?.length || 0) - visibleLabels.length, 0)
-  const readStateLabel = message.isRead ? uiText("已读") : uiText("未读")
+  const stateLabel =
+    message.deliveryStatusLabel ?? (message.isRead ? uiText("已读") : uiText("未读"))
   const snippet =
     message.scheduledSnippetAt !== undefined
       ? uiText("计划发送：{0}", [formatDateTime(message.scheduledSnippetAt)])
@@ -222,7 +225,7 @@ function useRowDerived(message: MessageRowData, pattern?: RegExp) {
     visibleLabels,
     hiddenLabelCount,
     contact: rowContact(message, pattern),
-    readStateLabel,
+    stateLabel,
     verificationCode,
   }
 }
@@ -452,7 +455,7 @@ export function CompactMessageRow({
     visibleLabels,
     hiddenLabelCount,
     contact,
-    readStateLabel,
+    stateLabel,
     verificationCode,
   } = useRowDerived(message, patterns?.sender)
   const receivedAtLabel = formatDate(message.receivedAt)
@@ -471,7 +474,7 @@ export function CompactMessageRow({
       onContextMenu,
       onLongPress,
     },
-    `${contact.name} ${message.subject} ${readStateLabel}`.trim(),
+    `${contact.name} ${message.subject} ${stateLabel}`.trim(),
     singleKeys
   )
 
@@ -642,11 +645,16 @@ const VerificationCodeChip = React.memo(function VerificationCodeChip({ code }: 
   return (
     <Button
       type="button"
-      variant={copied ? "secondary" : "outline"}
+      variant="ghost"
       size="sm"
       data-copied={copied ? "true" : undefined}
       aria-label={copied ? uiText("已复制") : uiText("复制验证码")}
-      className="verification-code-chip min-w-0 max-w-full shrink-0"
+      className={cn(
+        "verification-code-chip group/code relative h-[22px] min-w-0 max-w-full shrink-0 cursor-pointer touch-manipulation gap-1.5 rounded-md px-2 py-0 text-[13px] shadow-none hover:shadow-none active:bg-accent/70 [&_svg]:size-3",
+        copied
+          ? "border-success-border bg-success-soft text-success-strong hover:bg-success-soft hover:text-success-strong dark:text-success"
+          : "border-brand/20 bg-brand-soft/70 text-brand-strong hover:border-brand/40 hover:bg-brand-soft hover:text-brand-strong"
+      )}
       title={copied ? uiText("已复制") : uiText("点击复制验证码")}
       onClick={async (event) => {
         // 触屏滑动可能从验证码上开始。等实际点击后再写，键盘与指针共用一次操作。
@@ -670,7 +678,10 @@ const VerificationCodeChip = React.memo(function VerificationCodeChip({ code }: 
       {copied ? (
         <Check aria-hidden="true" className="text-success-strong dark:text-success" />
       ) : (
-        <Copy aria-hidden="true" />
+        <Copy
+          aria-hidden="true"
+          className="text-icon-muted transition-colors group-hover/code:text-icon-hover group-focus-visible/code:text-icon-hover"
+        />
       )}
     </Button>
   )
@@ -691,7 +702,7 @@ export function MessageRow({
   onLongPress,
   selectionDisabled,
 }: MessageRowProps) {
-  const { snippet, visibleLabels, hiddenLabelCount, contact, readStateLabel, verificationCode } =
+  const { snippet, visibleLabels, hiddenLabelCount, contact, stateLabel, verificationCode } =
     useRowDerived(message, patterns?.sender)
   const singleKeys = useSingleKeys()
   const rowInteraction = useRowInteraction(
@@ -707,7 +718,7 @@ export function MessageRow({
       onContextMenu,
       onLongPress,
     },
-    `${contact.name} ${message.subject} ${readStateLabel}`.trim(),
+    `${contact.name} ${message.subject} ${stateLabel}`.trim(),
     singleKeys
   )
 

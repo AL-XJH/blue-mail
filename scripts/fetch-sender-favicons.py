@@ -52,15 +52,27 @@ def raster_sources(domain: str):
     yield f"https://{domain}/favicon.ico"
 
 
+def read_icon_prefix(response, limit: int = 2_000_000) -> bytes:
+    chunks = []
+    remaining = limit
+    for chunk in response.iter_content(chunk_size=64 << 10):
+        if chunk:
+            chunks.append(chunk[:remaining])
+            remaining -= len(chunks[-1])
+            if remaining == 0:
+                break
+    return b"".join(chunks)
+
+
 def fetch_vector(domain: str, min_bytes: int = 200):
     """Return SVG bytes from favicons.page, or None when it only has a placeholder."""
     try:
-        r = requests.get(FAVICONS_PAGE.format(domain=domain), headers=UA, timeout=(6, 20))
-        if r.status_code != 200:
-            return None
-        if (r.headers.get("x-icon-fallback") or "").lower() == "true":
-            return None
-        raw = r.content[:2_000_000]
+        with requests.get(FAVICONS_PAGE.format(domain=domain), headers=UA, timeout=(6, 20), stream=True) as r:
+            if r.status_code != 200:
+                return None
+            if (r.headers.get("x-icon-fallback") or "").lower() == "true":
+                return None
+            raw = read_icon_prefix(r)
         if len(raw) < min_bytes or b"<svg" not in raw[:600]:
             return None
         return raw
@@ -72,12 +84,10 @@ def fetch_raster(domain: str, min_px: int):
     best = None  # (side, png_bytes)
     for url in raster_sources(domain):
         try:
-            r = requests.get(url, headers=UA, timeout=(6, 12), verify=False, stream=True)
-            if r.status_code != 200:
-                r.close()
-                continue
-            raw = r.content[:2_000_000]
-            r.close()
+            with requests.get(url, headers=UA, timeout=(6, 12), verify=False, stream=True) as r:
+                if r.status_code != 200:
+                    continue
+                raw = read_icon_prefix(r)
             if len(raw) < 100:
                 continue
             im = Image.open(io.BytesIO(raw))
@@ -158,45 +168,56 @@ def main() -> None:
     except OSError as error:
         ap.error(f"cannot prepare output manifest: {error}")
 
-    results = {}
-    done = 0
-    with futures.ThreadPoolExecutor(max_workers=args.workers) as pool:
-        for domain, best in pool.map(lambda d: fetch_one(d, args.min_px, not args.no_vector), domains):
-            done += 1
-            if best:
-                results[domain] = best
-            if done % 250 == 0:
-                print(f"  {done}/{len(domains)} fetched, {len(results)} usable", flush=True)
+    # Workers retain image bytes only until their private staged file is written.
+    # Completed futures and the batch index keep paths and digests, not images.
+    with tempfile.TemporaryDirectory(prefix=".favicon-fetch-", dir=output.parent) as staging:
+        def fetch_staged(domain):
+            domain, best = fetch_one(domain, args.min_px, not args.no_vector)
+            if not best:
+                return domain, None
+            kind, payload = best
+            path = Path(staging) / uuid.uuid4().hex
+            path.write_bytes(payload)
+            return domain, (kind, path, hashlib.sha256(payload).hexdigest())
 
-    # drop hosting placeholders: one icon shared by many unrelated domains
-    digests = {d: hashlib.sha256(payload).hexdigest() for d, (_, payload) in results.items()}
-    counts = Counter(digests.values())
-    dropped = [d for d, h in digests.items() if counts[h] > DEFAULT_SHARE_THRESHOLD]
-    for d in dropped:
-        results.pop(d, None)
+        results = {}
+        done = 0
+        with futures.ThreadPoolExecutor(max_workers=args.workers) as pool:
+            for domain, best in pool.map(fetch_staged, domains):
+                done += 1
+                if best:
+                    results[domain] = best
+                if done % 250 == 0:
+                    print(f"  {done}/{len(domains)} fetched, {len(results)} usable", flush=True)
 
-    assets = Path(args.assets)
-    assets.mkdir(parents=True, exist_ok=True)
-    mapping = {}
-    used = set(existing_slugs.values())
-    written = Counter()
-    for domain in sorted(results):
-        kind, payload = results[domain]
-        slug = existing_slugs.get(domain)
-        if not slug:
-            base = "fav-" + re.sub(r"[^a-z0-9]+", "-", domain.lower()).strip("-")
-            slug = base
-            n = 2
-            while slug in used or any((assets / f"{slug}.{ext}").exists() for ext in ("svg", "png", "ico")):
-                slug = f"{base}-{n}"
-                n += 1
-        used.add(slug)
-        write_atomic(assets / f"{slug}.{kind}", payload)
-        for other in ("svg", "png", "ico"):
-            if other != kind:
-                (assets / f"{slug}.{other}").unlink(missing_ok=True)
-        mapping[domain] = slug
-        written[kind] += 1
+        # drop hosting placeholders: one icon shared by many unrelated domains
+        counts = Counter(digest for _, _, digest in results.values())
+        dropped = [d for d, (_, _, digest) in results.items() if counts[digest] > DEFAULT_SHARE_THRESHOLD]
+        for d in dropped:
+            results.pop(d, None)
+
+        assets = Path(args.assets)
+        assets.mkdir(parents=True, exist_ok=True)
+        mapping = {}
+        used = set(existing_slugs.values())
+        written = Counter()
+        for domain in sorted(results):
+            kind, path, _ = results[domain]
+            slug = existing_slugs.get(domain)
+            if not slug:
+                base = "fav-" + re.sub(r"[^a-z0-9]+", "-", domain.lower()).strip("-")
+                slug = base
+                n = 2
+                while slug in used or any((assets / f"{slug}.{ext}").exists() for ext in ("svg", "png", "ico")):
+                    slug = f"{base}-{n}"
+                    n += 1
+            used.add(slug)
+            write_atomic(assets / f"{slug}.{kind}", path.read_bytes())
+            for other in ("svg", "png", "ico"):
+                if other != kind:
+                    (assets / f"{slug}.{other}").unlink(missing_ok=True)
+            mapping[domain] = slug
+            written[kind] += 1
 
     write_atomic(output, json.dumps(mapping, ensure_ascii=False, indent=0).encode("utf-8"))
     print(json.dumps({

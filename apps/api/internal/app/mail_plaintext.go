@@ -399,8 +399,11 @@ func emailPlainBodyWithLayout(bodyText, bodyHTML, snippet string, preserveLayout
 	}
 	css := looksLikeStyleSheet(text)
 	multiline := !css && strings.Contains(text, "\n")
+	if !css && text != "" && preserveLayout && plain != text {
+		return plain
+	}
 	hasLinks := mailAnchorPattern.MatchString(bodyHTML)
-	if multiline && (!hasLinks || preserveLayout && plain != text) {
+	if multiline && !hasLinks {
 		return plain
 	}
 	var rich string

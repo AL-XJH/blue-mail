@@ -19,6 +19,7 @@ import time
 import uuid
 
 FORMAT = b"blue-mail-shell-backup-v2\n"
+SOURCE_LOCK_DIR = Path("/run/lock")
 PAYLOAD = {"FORMAT", "manifest.json", "compose.json", "runtime.tar.gz",
            "blue-mail-backup.py", "blue-mail-backup.sh", "blue-mail-restore.sh"}
 WRAPPER = '''#!/usr/bin/env bash
@@ -351,13 +352,19 @@ start no
 fingerprint save
 # Enabling AOF starts the initial rewrite; wait for a complete manifest/base.
 test "$(redis-cli -p 16379 config set appendonly yes)" = OK
-n=0
+# The worker's existing timeout bounds this phase. A fixed poll count can end
+# a normal rewrite before that shared budget has expired.
 while :; do
  info="$(redis-cli -p 16379 info persistence | tr -d '\r')"
  if printf '%s\n' "$info" | grep -q '^aof_rewrite_in_progress:0$' &&
-    printf '%s\n' "$info" | grep -q '^aof_rewrite_scheduled:0$' &&
-    printf '%s\n' "$info" | grep -q '^aof_last_bgrewrite_status:ok$'; then break; fi
- n=$((n+1)); test "$n" -lt 300; sleep .1
+    printf '%s\n' "$info" | grep -q '^aof_rewrite_scheduled:0$'; then
+  if printf '%s\n' "$info" | grep -q '^aof_last_bgrewrite_status:ok$'; then break; fi
+  if printf '%s\n' "$info" | grep -q '^aof_last_bgrewrite_status:err$'; then
+   printf '%s\n' 'Redis AOF rewrite failed' >&2
+   exit 1
+  fi
+ fi
+ sleep .1
 done
 fingerprint check
 redis-cli -p 16379 shutdown nosave
@@ -381,12 +388,26 @@ def backup(app_dir=None, backup_dir=None):
             "BACKUP_DIR must be outside APP_DIR (no recursive backup roots)")
     base.mkdir(parents=True, exist_ok=True, mode=0o700)
     base.chmod(0o700)
-    lock = (base / ".backup.lock").open("a")
-    try:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except BlockingIOError:
-        raise Failure("another backup is running") from None
-    container = os.environ.get("CONTAINER", "blue-mail-blue-mail-1")
+    with (base / ".backup.lock").open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise Failure("another backup is running") from None
+        container = os.environ.get("CONTAINER", "blue-mail-blue-mail-1")
+        # Resolve aliases once, then hold the same lock across every output root
+        # until the source has resumed. Keep the lock file: removing it could let
+        # another process lock a new inode while the previous inode is still held.
+        container = inspect(container)["Id"]
+        SOURCE_LOCK_DIR.mkdir(parents=True, exist_ok=True)
+        with (SOURCE_LOCK_DIR / f"blue-mail-backup-{container}.lock").open("a") as source_lock:
+            try:
+                fcntl.flock(source_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                raise Failure("another backup is running for this source container") from None
+            _backup_source(app, base, keep, container)
+
+
+def _backup_source(app, base, keep, container):
     source = inspect(container)
     require(source["State"]["Running"] and not source["State"].get("Paused"),
             "source container must be running and unpaused")
@@ -487,6 +508,25 @@ def backup(app_dir=None, backup_dir=None):
     native = [app / "backups" / name for name in ("work", "artifacts", "restore")]
     # These are recreated EMPTY, including separately bind-mounted native directories.
     excluded_native = {str(p): include(p) for p in native if p.exists()}
+    # Nested external binds must still share one tree after restore. Discover
+    # every dependency first so the result does not depend on mount order.
+    original_paths = roots.copy()
+    external_roots = []
+    for original, relative in sorted(roots.items(), key=lambda item: (len(Path(item[0]).parts), item[0])):
+        if not relative.startswith("_host/"):
+            continue
+        path = Path(original)
+        ancestor = next(((parent, name) for parent, name in external_roots if path.is_relative_to(parent)), None)
+        if ancestor is None:
+            external_roots.append((path, relative))
+        else:
+            parent, name = ancestor
+            roots[original] = name + "/" + path.relative_to(parent).as_posix()
+    rewritten = {relative: roots[original] for original, relative in original_paths.items()}
+    for mount in mounts:
+        mount["path"] = rewritten[mount["path"]]
+    mapping = {m["target"]: m["path"] for m in mounts}
+    excluded_native = {original: roots[original] for original in excluded_native}
     stamp = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
     target = base / stamp
     require(not target.exists(), "backup timestamp already exists; retry next second")

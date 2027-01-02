@@ -770,7 +770,24 @@ export function refreshMailLabels(
       // 会话可能从另一封成员邮件打开。逐封查询的键无法判断会话归属。
       return key[1] !== "owned" || !change.mailboxId || key[2] === change.mailboxId
     }
-    if (key[0] === "external-messages") return true
+    if (key[0] === "external-messages") {
+      if (!change.mailboxId || typeof key[7] !== "string") return true
+      try {
+        // externalMailScope 的账号、绑定邮箱和模式来自建立列表时的目录快照。
+        const scope: unknown = JSON.parse(key[7])
+        if (
+          Array.isArray(scope) &&
+          scope[0] === key[1] &&
+          scope[2] === "local" &&
+          typeof scope[1] === "string" &&
+          scope[1]
+        )
+          return scope[1] === change.mailboxId
+      } catch {
+        // 旧键缺少可用归属时沿用完整刷新。
+      }
+      return true
+    }
     return (
       key[0] === "messages" &&
       (!change.mailboxId || key[1] === change.mailboxId || key[1] === ALL_MAILBOXES_ID)
@@ -866,13 +883,14 @@ export function hasMailSyncSnapshot(client: QueryClient) {
 }
 
 // 同步事件和手动刷新都可能发生在列表、正文或聚合侧栏首载期间。
-// 同步不影响账号配置与投递任务，这些只在显式刷新时重新加载。
+// 账号目录与投递任务只在显式刷新时重新加载。
 export function refreshSyncedMail(client: QueryClient, manual = false) {
   return invalidateMailQueries(client, (key) => {
     if (isMailSyncQuery(key)) return true
     return (
       manual &&
       (key[0] === "mail-external-accounts" ||
+        key[0] === "external-imap-accounts" ||
         key[0] === "scheduled-sends" ||
         key[0] === "send-queue")
     )

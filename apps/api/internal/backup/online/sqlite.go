@@ -50,9 +50,9 @@ func SQLiteURI(name, query string) (string, error) {
 }
 
 // sqliteSnapshotTimeout scales with the maximum export size. Each online backup
-// step copies 64 pages and sleeps 2ms, so a fixed five-minute deadline rejects
-// legitimate multi-gigabyte exports on ordinary disks. Allow 30ms per step for
-// that sleep plus destination writes and fsyncs, with five minutes of overhead.
+// step copies 64 pages, so a fixed five-minute deadline rejects legitimate
+// multi-gigabyte exports on ordinary disks. Allow 30ms per step for destination
+// writes, fsyncs and possible backoff, with five minutes of overhead.
 func sqliteSnapshotTimeout(maxBytes, pageSize, pages int64) time.Duration {
 	const (
 		stepPages     = 64
@@ -172,11 +172,14 @@ func snapshotSQLite(ctx context.Context, source, destination string, maxBytes in
 				result = errors.New("cannot finish online SQLite export")
 			}
 		}()
+		const stepPages = 64
+		burstStarted := time.Now()
+		var burstBytes int64
 		for {
 			if err := ctx.Err(); err != nil {
 				return err
 			}
-			more, err := copy.Step(64)
+			more, err := copy.Step(stepPages)
 			if err != nil {
 				var se *sqlite.Error
 				if !errors.As(err, &se) || (se.Code()&255 != 5 && se.Code()&255 != 6) {
@@ -193,6 +196,14 @@ func snapshotSQLite(ctx context.Context, source, destination string, maxBytes in
 			if !more {
 				return nil
 			}
+			if err == nil {
+				// Keep cancellation and size checks per step. Successful copies
+				// yield after a bounded burst rather than sleeping every 64 pages.
+				burstBytes += stepPages * pageSize
+				if burstBytes < 4<<20 && time.Since(burstStarted) < 10*time.Millisecond {
+					continue
+				}
+			}
 			timer := time.NewTimer(2 * time.Millisecond)
 			select {
 			case <-ctx.Done():
@@ -200,6 +211,8 @@ func snapshotSQLite(ctx context.Context, source, destination string, maxBytes in
 				return ctx.Err()
 			case <-timer.C:
 			}
+			burstStarted = time.Now()
+			burstBytes = 0
 		}
 	})
 	releaseErr := releaseSnapshot()

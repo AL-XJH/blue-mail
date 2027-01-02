@@ -114,6 +114,7 @@ const scheduledRow = taskRowMapper<ScheduledSend>((item) => {
     subject: item.subject || uiText("(无主题)"),
     from: "",
     recipientLabel: item.to?.join(", ") || uiText("未填写收件人"),
+    deliveryStatusLabel: labelName,
     to: item.to || [],
     cc: [],
     sentAt: item.sendAt,
@@ -151,10 +152,10 @@ function useTaskSelection<T extends DeliveryTask>({
   const selected = selectedTaskId && !loadError ? byId.get(selectedTaskId) : undefined
   const pending = loading || pausedFetch === "initial"
   React.useEffect(() => {
-    if (part !== "right" && selectedTaskId && !selected && !pending && !loadError) {
+    if (part !== "right" && selectedTaskId && !selected && !pending) {
       onSelectedTaskChange(null)
     }
-  }, [part, selectedTaskId, selected, pending, loadError, onSelectedTaskChange])
+  }, [part, selectedTaskId, selected, pending, onSelectedTaskChange])
   return selected
 }
 
@@ -469,6 +470,7 @@ const queueRow = taskRowMapper<SendQueueItem>((item) => {
     subject: item.subject || uiText("(无主题)"),
     from: item.headerFrom || item.mailFrom || "",
     recipientLabel: recipients || uiText("未记录收件人"),
+    deliveryStatusLabel: info.text,
     to: item.recipients || [],
     cc: [],
     sentAt: item.createdAt,
@@ -560,7 +562,7 @@ export function SendQueueView({
   onCancel: (item: SendQueueItem) => void
   onBatchCancel: (items: SendQueueItem[]) => void
   onBatchRetry?: (items: SendQueueItem[]) => void
-  onAudit: (item: SendQueueItem) => void
+  onAudit: (item: SendQueueItem, trigger: HTMLButtonElement) => void
   onClearQueue: () => void
   clearing: boolean
   activeCount: number
@@ -620,7 +622,7 @@ export function SendQueueView({
                   size="sm"
                   className={cn("min-w-0 max-w-full", mailReaderActionClassName)}
                   disabled={loading}
-                  onClick={() => onAudit(item)}
+                  onClick={(event) => onAudit(item, event.currentTarget)}
                 >
                   <ActionLabel icon={History}>{uiText("时间线")}</ActionLabel>
                 </Button>
@@ -1427,6 +1429,7 @@ export function SendQueueAuditDialog({
   onRetry,
   events,
   onOpenChange,
+  onCloseAutoFocus,
 }: {
   open: boolean
   subject?: string
@@ -1436,13 +1439,14 @@ export function SendQueueAuditDialog({
   onRetry: () => void
   events: SendQueueAuditEvent[]
   onOpenChange: (open: boolean) => void
+  onCloseAutoFocus: (event: Event) => void
 }) {
   useUiLanguage()
   const showEvents = !loading && !loadError && pausedFetch !== "initial"
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="w-[min(92vw,42rem)] max-w-none">
+      <DialogContent className="w-[min(92vw,42rem)] max-w-none" onCloseAutoFocus={onCloseAutoFocus}>
         <DialogHeader>
           <DialogTitle className="wrap-anywhere">
             {uiText("投递时间线")}

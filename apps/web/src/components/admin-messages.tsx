@@ -1,7 +1,12 @@
 import { adminApi } from "@/lib/admin-api"
 import { StartupReady } from "@/components/route-startup"
 import * as React from "react"
-import { useInfiniteQuery, useQuery } from "@tanstack/react-query"
+import {
+  infiniteQueryOptions,
+  useInfiniteQuery,
+  useQuery,
+  useQueryClient,
+} from "@tanstack/react-query"
 import { Eye, Search } from "lucide-react"
 import type { ListResponse, MailMessage } from "@/lib/api-types"
 import { uiText, useLanguage as useUiLanguage } from "@/lib/language"
@@ -50,6 +55,7 @@ export function AdminMessagesSection({
   canDownload: boolean
 }) {
   useUiLanguage()
+  const client = useQueryClient()
   const dateContext = useLocalDateContext()
 
   const [query, setQuery] = React.useState("")
@@ -68,7 +74,7 @@ export function AdminMessagesSection({
     detailTrigger.current = trigger
     setSelectedId(id)
   }, [])
-  const messages = useInfiniteQuery({
+  const messageOptions = infiniteQueryOptions({
     queryKey: ["admin", "messages", mailboxId, folder, debouncedQuery],
     queryFn: ({ pageParam, signal }) =>
       adminApi.adminMessages(
@@ -86,6 +92,11 @@ export function AdminMessagesSection({
       return next && !pageParams.includes(next) ? next : undefined
     },
   })
+  const messages = useInfiniteQuery(messageOptions)
+  // 手动刷新只读最新首页；读取失败时仍保留此前已加载的全部页。
+  const refreshMessages = () => {
+    void client.fetchInfiniteQuery({ ...messageOptions, pages: 1, staleTime: 0 }).catch(() => {})
+  }
   const detail = useQuery({
     // 共用正文排除前缀，避免管理员查看的正文被持久化到 sessionStorage。
     queryKey: [MESSAGE_DETAIL_QUERY_KEY, "admin", userId, selectedId],
@@ -115,7 +126,7 @@ export function AdminMessagesSection({
                 className="pl-9"
               />
             </div>
-            <RefreshActivity pending={pending} query={messages} />
+            <RefreshActivity pending={pending} query={messages} onRefresh={refreshMessages} />
           </div>
           <div className="grid grid-cols-2 gap-3 xl:flex xl:items-center">
             <AdminMailboxFilter value={mailboxId} onChange={selectMailbox} includeUnregistered />
@@ -144,6 +155,7 @@ export function AdminMessagesSection({
         <ActivityFooter
           pending={pending}
           query={messages}
+          onRefresh={refreshMessages}
           name="邮件"
           hasRows={!!pages?.some((page) => page.items?.length)}
         />

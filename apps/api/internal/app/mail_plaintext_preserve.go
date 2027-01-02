@@ -60,10 +60,16 @@ func normalizeMailTextRanges(value string, preserved []mailTextRange) string {
 func normalizeMailTextPart(value string, before, after bool) string {
 	// Added edge characters retain the separators next to preserved text. Only
 	// these known positions are removed; the body is never searched or replaced.
-	if before {
+	if before && after {
+		var part strings.Builder
+		part.Grow(len(value) + 2)
+		part.WriteByte('x')
+		part.WriteString(value)
+		part.WriteByte('x')
+		value = part.String()
+	} else if before {
 		value = "x" + value
-	}
-	if after {
+	} else if after {
 		value += "x"
 	}
 	value = normalizePlainBody(value)

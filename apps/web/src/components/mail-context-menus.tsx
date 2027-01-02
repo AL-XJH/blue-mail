@@ -713,13 +713,44 @@ const contextMenuItemSelector = '[role="menuitem"]:not([disabled])'
 // 自绘上下文菜单的键盘可达性：打开后焦点移进第一项，方向键/Home/End 在项之间
 // 移动，Tab/Esc 关闭并把焦点还给打开它的元素。鼠标打开同样生效。
 function useContextMenuA11y(menuRef: React.RefObject<HTMLDivElement | null>) {
+  const focused = React.useRef<HTMLElement | null>(null)
+  const previousItems = React.useRef<HTMLElement[]>([])
+  React.useLayoutEffect(() => {
+    const menu = menuRef.current
+    if (!menu) return
+    const items = Array.from(menu.querySelectorAll<HTMLElement>(contextMenuItemSelector))
+    const previous = focused.current
+    const active = document.activeElement
+    // 目录更新可移除或禁用当前项；只接回丢失的焦点，不打断已移到别处的操作。
+    if (
+      previous &&
+      !items.includes(previous) &&
+      (active === null ||
+        active === document.body ||
+        active === document.documentElement ||
+        active === previous)
+    ) {
+      const index = Math.max(0, previousItems.current.indexOf(previous))
+      items[Math.min(index, items.length - 1)]?.focus({ preventScroll: true })
+    }
+    previousItems.current = items
+  })
   React.useEffect(() => {
     const menu = menuRef.current
     if (!menu) return
     const previous = document.activeElement instanceof HTMLElement ? document.activeElement : null
     const items = () => Array.from(menu.querySelectorAll<HTMLElement>(contextMenuItemSelector))
+    const rememberFocus = (event: FocusEvent) => {
+      const target =
+        event.target instanceof Element
+          ? event.target.closest<HTMLElement>(contextMenuItemSelector)
+          : null
+      if (target && menu.contains(target)) focused.current = target
+    }
+    menu.addEventListener("focusin", rememberFocus)
     items()[0]?.focus({ preventScroll: true })
     return () => {
+      menu.removeEventListener("focusin", rememberFocus)
       const active = document.activeElement
       const focusLost =
         active === null || active === document.body || active === document.documentElement

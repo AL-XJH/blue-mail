@@ -115,17 +115,6 @@ export default function AboutProjectCard() {
             </Button>
           )}
         </AboutRow>
-        <AboutRow label={uiText("字体")}>
-          <Button
-            asChild
-            variant="link"
-            className="h-auto max-w-full justify-start p-0 text-left wrap-anywhere whitespace-normal underline"
-          >
-            <a href="/fonts/misans/LICENSE" download="MiSans-LICENSE.txt">
-              {uiText("使用了 MiSans 字体")} · {uiText("下载许可")}
-            </a>
-          </Button>
-        </AboutRow>
         <AboutRow label={uiText("交流")}>
           <div className="flex min-w-0 max-w-full flex-wrap gap-3">
             <Button variant="outline" className={aboutActionClassName} asChild>

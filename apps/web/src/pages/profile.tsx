@@ -113,6 +113,7 @@ const tabs: Record<Tab, { label: string; icon: React.ReactNode }> = {
   stats: { label: "数据统计", icon: <BarChart3 className="h-4 w-4" /> },
 }
 const tabKeys = Object.keys(tabs) as Tab[]
+class MailboxApplyOptionsUnavailable extends Error {}
 
 function readSelectedMailboxId() {
   try {
@@ -440,6 +441,10 @@ export function ProfilePage() {
   })
   const applications = { mutationKey: ["mailbox-apply", user?.id] }
   const applying = useIsMutating(applications) > 0
+  function refreshAppliedMailboxAdmin() {
+    for (const section of ["mailboxes", "users", "overview"])
+      void refreshAfterWrite(qc, ["admin", section])
+  }
   const applyMailbox = useMutation({
     ...applications,
     // 邮箱申请是有副作用的提交，断网时应立刻报错，不能等重连后迟发。
@@ -456,11 +461,10 @@ export function ProfilePage() {
     }) => {
       if (!user || generation !== authSessionGeneration()) throw new ApiError(401, "unauthorized")
       const current = qc.getQueryState<MailboxApplyOptions>(["mailbox-apply-options"])
+      if (current?.status !== "success" || current.fetchStatus !== "idle" || current.isInvalidated)
+        throw new MailboxApplyOptionsUnavailable("邮箱申请选项尚未完成核对")
       if (
         !canApplyMailbox ||
-        current?.status !== "success" ||
-        current.fetchStatus !== "idle" ||
-        current.isInvalidated ||
         !current.data?.enabled ||
         !current.data.domains.some(
           (domain) => domain.id === payload.domainId && domain.name === domainName
@@ -483,10 +487,15 @@ export function ProfilePage() {
       void qc.invalidateQueries(lists)
       refreshAfterWrite(qc, ["mailbox-apply-options"])
       qc.invalidateQueries({ queryKey: ["me"] })
+      refreshAppliedMailboxAdmin()
       toast({ title: uiText("邮箱已申请") })
     },
     onError: (error, { generation }) => {
       if (generation !== authSessionGeneration()) return
+      if (error instanceof MailboxApplyOptionsUnavailable) {
+        toast({ title: uiText("邮箱申请选项尚未完成核对，请稍后重试") })
+        return
+      }
       const status = error instanceof ApiError ? error.status : 0
       const uncertain = status === 0 || status === 408 || status >= 500
       if (uncertain || status === 403 || status === 409)
@@ -494,6 +503,7 @@ export function ProfilePage() {
       if (uncertain) {
         void refreshAfterWrite(qc, ["mailboxes"])
         void refreshAfterWrite(qc, ["me"])
+        refreshAppliedMailboxAdmin()
       }
       toast({
         title: uiText(
@@ -726,7 +736,8 @@ export function ProfilePage() {
           mailboxes={canAccessMail ? mailboxes.data?.items || [] : null}
           applyOptions={canApplyMailbox ? mailboxApplyOptions.data : undefined}
           applyOptionsLoading={
-            canApplyMailbox && (mailboxApplyOptions.isPending || mailboxApplyOptions.isFetching)
+            canApplyMailbox &&
+            (mailboxApplyOptions.isPending || mailboxApplyOptions.fetchStatus !== "idle")
           }
           applyOptionsFailed={canApplyMailbox && mailboxApplyOptions.isError}
           onRetryApplyOptions={() => {
@@ -771,7 +782,10 @@ export function ProfilePage() {
           }}
         />
       )
-    if (tab === "sharing") return <MailboxSharingSection mailboxes={mailboxes.data?.items || []} />
+    if (tab === "sharing")
+      return (
+        <MailboxSharingSection mailboxes={mailboxes.data?.items || []} mailboxStatus={mailboxes} />
+      )
     if (tab === "apiTokens")
       return (
         <ApiTokensSection
@@ -824,7 +838,8 @@ export function ProfilePage() {
         <ContactsSection
           key={authSessionGeneration()}
           items={contacts.data?.items || []}
-          loading={contacts.isFetching}
+          loading={contacts.isPending || contacts.isFetching || contacts.isPaused}
+          paused={contacts.isPaused}
           failed={contacts.isError}
           onRetry={() => void contacts.refetch()}
           onCopy={copy}

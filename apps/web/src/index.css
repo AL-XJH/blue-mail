@@ -739,6 +739,14 @@ vue-devtools-anchor,
   animation: stats-bar-grow var(--motion-surface) var(--ease-out-quart) both;
 }
 
+@media (pointer: coarse) {
+  .verification-code-chip::after {
+    content: "";
+    position: absolute;
+    inset: -5px 0;
+  }
+}
+
 .verification-code-chip[data-copied="true"] svg {
   animation: ui-pop-in var(--motion-feedback) var(--ease-out-quart);
 }

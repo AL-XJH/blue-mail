@@ -73,7 +73,26 @@ func readUploadedImage(path string, limit int64) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	return readImageFile(path, info, limit)
+	return readUploadedImageVersion(path, info, limit)
+}
+
+func readUploadedImageVersion(path string, info os.FileInfo, limit int64) ([]byte, error) {
+	for attempt := 0; ; attempt++ {
+		data, err := readImageFile(path, info, limit)
+		if !errors.Is(err, os.ErrNotExist) || attempt == 2 {
+			return data, err
+		}
+		// Uploads publish complete files by rename. Retry a changed version,
+		// while stable missing/invalid images keep their existing result.
+		current, statErr := os.Lstat(path)
+		if statErr != nil {
+			return nil, statErr
+		}
+		if os.SameFile(info, current) && info.Size() == current.Size() && info.ModTime().Equal(current.ModTime()) {
+			return nil, err
+		}
+		info = current
+	}
 }
 
 // The cache and the reader must refer to the same regular file across a rename.

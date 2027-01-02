@@ -75,6 +75,29 @@ func TestTelegramFullChunksKeepDisplayCells(t *testing.T) {
 	}
 }
 
+func TestEmailPlainBodyFullLayoutSelection(t *testing.T) {
+	const rich = `<p>Item 12 <a href="https://example.test/">Open report</a></p>`
+	const normalized = "Item 12 Open report"
+	const linked = normalized + " (https://example.test/)"
+	for _, text := range []string{"Item\t12  Open report  ", "    Item    12    Open report"} {
+		if got := emailPlainBodyWithLayout(text, rich, "", true); got != text {
+			t.Errorf("full body=%q, want original %q", got, text)
+		}
+		if got := emailPlainBody(text, rich, ""); got != linked {
+			t.Errorf("normal text body=%q, want %q", got, linked)
+		}
+	}
+	if got := emailPlainBodyWithLayout(normalized, rich, "", true); got != linked {
+		t.Errorf("normalized body lost link enrichment: %q", got)
+	}
+	if got := emailPlainBodyWithLayout("  ", rich, "fallback", true); got != linked {
+		t.Errorf("blank plain body prevented HTML fallback: %q", got)
+	}
+	if got := emailPlainBodyWithLayout("\t", "", "fallback", true); got != "fallback" {
+		t.Errorf("blank alternatives prevented snippet fallback: %q", got)
+	}
+}
+
 func TestTelegramQueuedFullPreviewPreservesLayout(t *testing.T) {
 	a := newTestApp(t)
 	stopTestWorkers(a)
@@ -97,10 +120,13 @@ func TestTelegramQueuedFullPreviewPreservesLayout(t *testing.T) {
 	}))
 	defer server.Close()
 	a.telegramAPIBaseURL = server.URL
-	for _, tc := range []struct{ name, text, rich string }{
-		{"plain CRLF", strings.ReplaceAll(want, "\n", "\r\n"), ""},
-		{"independent alternatives", want, `<p>Another body <a href="https://example.test/">link</a></p>`},
-		{"HTML pre", "", "<pre>" + html.EscapeString(want) + "</pre>"},
+	for _, tc := range []struct{ name, text, rich, expected string }{
+		{"plain CRLF", strings.ReplaceAll(want, "\n", "\r\n"), "", want},
+		{"independent alternatives", want, `<p>Another body <a href="https://example.test/">link</a></p>`, want},
+		{"HTML pre", "", "<pre>" + html.EscapeString(want) + "</pre>", want},
+		{"single line tab", "Item\t12  Open report  ", `<p>Item 12 <a href="https://example.test/">Open report</a></p>`, "Item\t12  Open report  "},
+		{"single line columns", "    Item    12    Open report", `<p>Item 12 <a href="https://example.test/">Open report</a></p>`, "    Item    12    Open report"},
+		{"single line unicode", "项目\t12  打开报表", `<p>项目 12 <a href="https://example.test/">打开报表</a></p>`, "项目\t12  打开报表"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if _, err := a.db.Exec(`UPDATE messages SET subject='Report',from_name='Sender',body_text=?,body_html=?,received_at=? WHERE id=?`, tc.text, tc.rich, queueTimestamp(a.now()), id); err != nil {
@@ -117,10 +143,10 @@ func TestTelegramQueuedFullPreviewPreservesLayout(t *testing.T) {
 			if err := json.Unmarshal([]byte(raw), &payload); err != nil {
 				t.Fatal(err)
 			}
-			if payload.Body != want {
-				t.Errorf("queued body changed layout: got %q want %q", payload.Body, want)
+			if payload.Body != tc.expected {
+				t.Errorf("queued body changed layout: got %q want %q", payload.Body, tc.expected)
 			}
-			compact := telegramCardHTML(telegramMessageContent{Subject: payload.Subject, From: payload.From, FromAddress: payload.FromAddress, Body: normalizePlainBody(want), ReceivedAt: payload.SentAt}, false)
+			compact := telegramCardHTML(telegramMessageContent{Subject: payload.Subject, From: payload.From, FromAddress: payload.FromAddress, Body: normalizePlainBody(tc.expected), ReceivedAt: payload.SentAt}, false)
 			if payload.Text != compact || len(payload.Parts) != 1 || payload.Parts[0] != compact {
 				t.Error("compact preview changed")
 			}
@@ -131,8 +157,8 @@ func TestTelegramQueuedFullPreviewPreservesLayout(t *testing.T) {
 			if err := a.editTelegramMessage(t.Context(), testTelegramBotToken, "123", 1, card, true, nil); err != nil {
 				t.Fatal(err)
 			}
-			if got := telegramFullBodyForTest(t, <-calls); got != want {
-				t.Errorf("delivered full body=%q, want %q", got, want)
+			if got := telegramFullBodyForTest(t, <-calls); got != tc.expected {
+				t.Errorf("delivered full body=%q, want %q", got, tc.expected)
 			}
 		})
 	}

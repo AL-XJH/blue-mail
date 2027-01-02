@@ -15,7 +15,7 @@ import { authSessionGeneration } from "@/lib/auth-session"
 import { refreshAfterWrite } from "@/lib/query-cache"
 import { savedAttempt } from "@/lib/backup-maintenance-attempt"
 import { formatBytes, formatDateTime } from "@/lib/utils"
-import { Empty, ListSkeleton } from "@/components/admin-fields"
+import { AdminRetryAlert, Empty, ListSkeleton } from "@/components/admin-fields"
 import { StatusBadge, type StatusTone } from "@/components/status-badge"
 import { ConfirmDialog } from "@/components/confirm-dialog"
 import { RefreshIcon } from "@/components/refresh-icon"
@@ -1008,11 +1008,22 @@ export const BackupUploadPanel = React.memo(function BackupUploadPanel({
               )}
             </DialogTitle>
           </DialogHeader>
-          {detail.isPending && <ListSkeleton />}
+          {detail.isPending &&
+            (detail.fetchStatus === "paused" ? (
+              <Empty text={uiText("等待网络连接后读取任务详情。")} />
+            ) : (
+              <ListSkeleton />
+            ))}
           {detail.isError && (
-            <div role="alert">
-              <Empty state="error" text={errorMessage(detail.error)} />
-            </div>
+            <AdminRetryAlert
+              disabled={detail.isFetching || detail.fetchStatus === "paused"}
+              aria-busy={detail.isFetching}
+              onClick={() => void detail.refetch({ cancelRefetch: false })}
+            >
+              {detail.fetchStatus === "paused"
+                ? uiText("等待网络连接后重新读取任务详情。")
+                : errorMessage(detail.error)}
+            </AdminRetryAlert>
           )}
           {detail.isSuccess && (
             <div className="min-w-0 space-y-4">
@@ -1243,6 +1254,7 @@ export const BackupUploadPanel = React.memo(function BackupUploadPanel({
                         restoreAvailable={
                           capabilities.isSuccess && capabilities.data.restoreAvailable === true
                         }
+                        capability={capabilities}
                         restoreMaxBytes={capabilities.data?.restoreMaxBytes || 0}
                         onRestored={showJob}
                       />
@@ -1257,6 +1269,7 @@ export const BackupUploadPanel = React.memo(function BackupUploadPanel({
                         available={
                           capabilities.isSuccess && capabilities.data.restoreAvailable === true
                         }
+                        capability={capabilities}
                         maxBytes={capabilities.data?.restoreMaxBytes || 0}
                         onCreated={showJob}
                       />

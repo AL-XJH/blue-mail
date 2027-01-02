@@ -1,6 +1,7 @@
 package app
 
 import (
+	"encoding/json"
 	"io"
 	"strings"
 	"testing"
@@ -8,6 +9,30 @@ import (
 	"testing/synctest"
 	"time"
 )
+
+func BenchmarkTranslateAIWholeJSON(b *testing.B) {
+	for _, tc := range []struct{ name, text string }{
+		{"ASCII16KiB", strings.Repeat("reply ", 2731)},
+		{"Unicode16KiB", strings.Repeat("译文段落\n", 1261)},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			content, err := json.Marshal(tc.text)
+			if err != nil {
+				b.Fatal(err)
+			}
+			body := `{"choices":[{"message":{"content":` + string(content) + `},"finish_reason":"stop"}]}`
+			want := strings.TrimSpace(tc.text)
+			b.ReportAllocs()
+			b.SetBytes(int64(len(body)))
+			for b.Loop() {
+				got, err := parseTranslateAIChatContent(strings.NewReader(body))
+				if err != nil || got != want {
+					b.Fatalf("translation length=%d err=%v", len(got), err)
+				}
+			}
+		})
+	}
+}
 
 func TestParseTranslateAIChatContent(t *testing.T) {
 	for _, tc := range []struct{ name, raw, want string }{
@@ -28,6 +53,7 @@ data: invalid
 		{"JSON", `{
             "choices":[{"message":{"content":"普通 JSON 内容"}}]
         }`, "普通 JSON 内容"},
+		{"JSON first choice", `{"choices":[{"message":{"content":"  first \n"},"delta":{"content":"ignored delta"},"finish_reason":"stop"},{"message":{"content":"ignored choice"}}]}`, "first"},
 		{"non-streaming BOM", "\ufeff" + `{"choices":[{"message":{"content":"保留\ufeff中间字符"}}]}`, "保留\ufeff中间字符"},
 		{"multiline at EOF", "\ufeffdata: {\r\nevent: message\r\ndata: " + `"choices":[{"delta":{"content":"完整"},"finish_reason":"stop"}]}`, "完整"},
 		{"adjacent chunks", `data: {"choices":[{"delta":{"content":"第"}}]}

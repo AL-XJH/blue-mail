@@ -11,6 +11,8 @@ import (
 	"sort"
 	"strings"
 	"time"
+
+	"github.com/go-sql-driver/mysql"
 )
 
 const externalSchemaVersion = 14
@@ -155,7 +157,7 @@ const oauthStateUserIndex = "CREATE INDEX IF NOT EXISTS idx_oauth_login_states_u
 
 func postgresAdminPageIndexes() string {
 	return "CREATE INDEX IF NOT EXISTS " + strings.Join([]string{
-		inviteCreatorIndex, aliasDomainIndex, mailboxDomainIndex, mailboxUserIndex, shareOwnerIndex, userRoleIndex, externalIMAPLocalFolderIndex,
+		inviteCreatorIndex, aliasDomainIndex, mailboxDomainIndex, mailboxUserIndex, shareOwnerIndex, userRoleIndex, externalIMAPLocalFolderIndex, folderUIDValidityIndex,
 	}, ";CREATE INDEX IF NOT EXISTS ")
 }
 
@@ -166,7 +168,7 @@ func ensureAdminPageIndexes(ctx context.Context, conn *sql.Conn, driver string) 
 		return err
 	}
 	var invites, aliases, domains, owners, shareOwners, roles int
-	var recipient, pending, pendingColumn, localFolder int
+	var recipient, pending, pendingColumn, localFolder, folderValidity int
 	if driver != databaseDriverMySQL {
 		return errors.New("unsupported index dialect")
 	}
@@ -182,7 +184,8 @@ func ensureAdminPageIndexes(ctx context.Context, conn *sql.Conn, driver string) 
     EXISTS(SELECT 1 FROM information_schema.statistics WHERE table_schema=DATABASE() AND table_name='mailbox_push_requests' AND index_name='idx_mailbox_push_recipient'),
     EXISTS(SELECT 1 FROM information_schema.statistics WHERE table_schema=DATABASE() AND table_name='mailbox_push_requests' AND index_name='idx_mailbox_push_one_pending'),
     EXISTS(SELECT 1 FROM information_schema.columns WHERE table_schema=DATABASE() AND table_name='mailbox_push_requests' AND column_name='pending_mailbox_id'),
-    EXISTS(SELECT 1 FROM information_schema.statistics WHERE table_schema=DATABASE() AND table_name='external_imap_folder_states' AND index_name='idx_external_imap_folder_local')`).Scan(&invites, &aliases, &domains, &owners, &shareOwners, &roles, &recipient, &pending, &pendingColumn, &localFolder)
+    EXISTS(SELECT 1 FROM information_schema.statistics WHERE table_schema=DATABASE() AND table_name='external_imap_folder_states' AND index_name='idx_external_imap_folder_local'),
+    EXISTS(SELECT 1 FROM information_schema.statistics WHERE table_schema=DATABASE() AND table_name='folders' AND index_name='idx_folders_uid_validity')`).Scan(&invites, &aliases, &domains, &owners, &shareOwners, &roles, &recipient, &pending, &pendingColumn, &localFolder, &folderValidity)
 	if err != nil {
 		return err
 	}
@@ -205,6 +208,7 @@ func ensureAdminPageIndexes(ctx context.Context, conn *sql.Conn, driver string) 
 		{shareOwnerIndex, shareOwners}, {userRoleIndex, roles},
 		{"idx_mailbox_push_recipient ON mailbox_push_requests(to_user_id,status,created_at DESC)", recipient},
 		{externalIMAPLocalFolderIndex, localFolder},
+		{folderUIDValidityIndex, folderValidity},
 	} {
 		if idx.present == 0 {
 			if _, err := conn.ExecContext(ctx, "CREATE INDEX "+idx.definition); err != nil {
@@ -549,6 +553,17 @@ type externalSchemaExecutor interface {
 func externalSchemaStatementAlreadyApplied(driver string, err error) bool {
 	if driver != databaseDriverMySQL || err == nil {
 		return false
+	}
+	var mysqlErr *mysql.MySQLError
+	if errors.As(err, &mysqlErr) {
+		// MySQL messages follow the server locale; object-exists error numbers
+		// remain stable when replaying DDL after a partially applied migration.
+		switch mysqlErr.Number {
+		case 1050, 1060, 1061: // table, column, index already exists
+			return true
+		default:
+			return false
+		}
 	}
 	message := strings.ToLower(err.Error())
 	return strings.Contains(message, "duplicate column") ||

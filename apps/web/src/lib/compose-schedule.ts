@@ -49,15 +49,22 @@ export async function submitScheduledBatch(
         Math.max(previousUnconfirmed, scheduled.length + (rejected ? 0 : 1))
       )
     }
-    const results = await Promise.allSettled(
-      scheduled.map(async (item) => {
-        if (generation !== authSessionGeneration()) throw new ApiError(401, "unauthorized")
-        return cancel(item.id)
-      })
-    )
-    const failed = results.filter(
-      (result) => result.status === "rejected" || result.value?.ok !== true
-    ).length
+    let next = 0
+    let failed = 0
+    async function rollback() {
+      while (next < scheduled.length) {
+        const item = scheduled[next++]
+        try {
+          if (generation !== authSessionGeneration()) throw new ApiError(401, "unauthorized")
+          const result = await cancel(item.id)
+          if (result?.ok !== true) failed++
+        } catch {
+          failed++
+        }
+      }
+    }
+    // 与任务列表一致，回滚最多四路并发，单条失败仍继续结算剩余任务。
+    await Promise.all(Array.from({ length: Math.min(4, scheduled.length) }, rollback))
     if (failed) throw new ScheduleRollbackError(error, failed)
     // 已撤销的行仍占用由批次号、内容和时间算出的 ID。确认全部回滚后，重试必须换批次。
     if (scheduled.length && payloads[0].batchId) renewBatch()

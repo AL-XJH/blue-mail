@@ -811,7 +811,7 @@ func plainMailHTML(text string) string {
 	}
 	// plaintext 让每个换行后的段落独立排版。只支持 dir 的客户端及再次
 	// 清洗过的邮件用首个强方向字符兜底（清洗策略不保留 dir=auto）。
-	dir := plainMailDirection(text)
+	dir, firstStrong := plainMailDirectionAt(text)
 	const layout = "margin:0;white-space:pre-wrap;word-wrap:break-word;overflow-wrap:anywhere;text-align:start;unicode-bidi:plaintext;"
 	// 仅报表行使用中西文宽度为 2:1 的等宽字体，问候和签名仍按普通正文排版。
 	const prose = "line-height:1.65;font-family:system-ui,Segoe UI,Arial,sans-serif;font-size:1rem"
@@ -873,7 +873,10 @@ func plainMailHTML(text string) string {
 		for _, block := range blocks {
 			_, _ = mailTextEscaper.WriteString(&b, text[offset:block.start])
 			content := text[block.start:block.end]
-			blockDir := plainMailDirection(content)
+			blockDir := dir
+			if firstStrong < block.start || firstStrong >= block.end {
+				blockDir = plainMailDirection(content)
+			}
 			b.WriteString(`<span dir="`)
 			b.WriteString(blockDir)
 			b.WriteString(blockStyle)
@@ -1090,14 +1093,19 @@ func plainMailCellWidth(s string) int {
 }
 
 func plainMailDirection(text string) string {
-	for _, r := range text {
+	dir, _ := plainMailDirectionAt(text)
+	return dir
+}
+
+func plainMailDirectionAt(text string) (string, int) {
+	for i, r := range text {
 		prop, _ := bidi.LookupRune(r)
 		switch prop.Class() {
 		case bidi.L:
-			return "ltr"
+			return "ltr", i
 		case bidi.R, bidi.AL:
-			return "rtl"
+			return "rtl", i
 		}
 	}
-	return "ltr"
+	return "ltr", -1
 }

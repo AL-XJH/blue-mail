@@ -129,6 +129,10 @@ export function RecipientInput({
     setActive(undefined)
     inputRef.current?.focus()
   }
+  const suggestionActions = React.useRef({ activate, commit })
+  React.useLayoutEffect(() => {
+    suggestionActions.current = { activate, commit }
+  })
 
   return (
     <div
@@ -253,54 +257,82 @@ export function RecipientInput({
         >
           {/* 按下后通讯录可能刷新。地址变了就卸载旧按钮，避免 click 选中新地址。 */}
           {suggestions.map((contact, index) => (
-            <Button
+            <RecipientOption
               key={JSON.stringify([contact.id, contact.email])}
-              ref={index === activeIndex ? activeOption : undefined}
               id={optionId(index)}
-              type="button"
-              variant="ghost"
-              role="option"
-              aria-selected={index === activeIndex}
-              onMouseDown={(event) => {
-                event.preventDefault()
-              }}
-              onMouseMove={(event) => {
-                if (index === activeIndex) return
-                hoveredOption.current = event.currentTarget
-                activate(index)
-              }}
-              onClick={() => commit(contact)}
-              className={cn(
-                "h-auto min-h-11 w-full justify-start gap-2.5 px-2 py-1.5 text-left font-normal",
-                index === activeIndex &&
-                  "border-brand/25 bg-brand-soft text-brand-strong hover:bg-brand-soft hover:text-brand-strong"
-              )}
-            >
-              <span
-                aria-hidden="true"
-                className={cn(
-                  "grid size-7 shrink-0 place-items-center rounded-lg transition-colors",
-                  index === activeIndex
-                    ? "bg-card text-brand-strong shadow-[var(--control-shadow)]"
-                    : "bg-muted text-muted-foreground"
-                )}
-              >
-                {index === activeIndex ? <UserRoundCheck /> : <UserRound />}
-              </span>
-              <span className="flex min-w-0 flex-1 flex-col gap-0.5 lg:flex-row lg:items-baseline lg:gap-2">
-                {contact.name && (
-                  <bdi className="truncate font-medium lg:max-w-[40%]">{contact.name}</bdi>
-                )}
-                <bdi
-                  className={cn("truncate", contact.name && "text-[13px] text-muted-foreground")}
-                >
-                  {contact.email}
-                </bdi>
-              </span>
-            </Button>
+              contact={contact}
+              index={index}
+              active={index === activeIndex}
+              activeOption={activeOption}
+              hoveredOption={hoveredOption}
+              actions={suggestionActions}
+            />
           ))}
         </div>
       )}
     </div>
   )
 }
+
+// 高亮移动时只更新旧、新两行；事件从最近一次提交读取选择和插入逻辑。
+const RecipientOption = React.memo(function RecipientOption({
+  id,
+  contact,
+  index,
+  active,
+  activeOption,
+  hoveredOption,
+  actions,
+}: {
+  id: string
+  contact: Contact
+  index: number
+  active: boolean
+  activeOption: React.RefObject<HTMLButtonElement | null>
+  hoveredOption: React.RefObject<HTMLButtonElement | null>
+  actions: React.RefObject<{
+    activate: (index: number) => void
+    commit: (contact: Contact) => void
+  }>
+}) {
+  return (
+    <Button
+      ref={active ? activeOption : undefined}
+      id={id}
+      type="button"
+      variant="ghost"
+      role="option"
+      aria-selected={active}
+      onMouseDown={(event) => event.preventDefault()}
+      onMouseMove={(event) => {
+        if (active) return
+        hoveredOption.current = event.currentTarget
+        actions.current.activate(index)
+      }}
+      onClick={() => actions.current.commit(contact)}
+      className={cn(
+        "h-auto min-h-11 w-full justify-start gap-2.5 px-2 py-1.5 text-left font-normal",
+        active &&
+          "border-brand/25 bg-brand-soft text-brand-strong hover:bg-brand-soft hover:text-brand-strong"
+      )}
+    >
+      <span
+        aria-hidden="true"
+        className={cn(
+          "grid size-7 shrink-0 place-items-center rounded-lg transition-colors",
+          active
+            ? "bg-card text-brand-strong shadow-[var(--control-shadow)]"
+            : "bg-muted text-muted-foreground"
+        )}
+      >
+        {active ? <UserRoundCheck /> : <UserRound />}
+      </span>
+      <span className="flex min-w-0 flex-1 flex-col gap-0.5 lg:flex-row lg:items-baseline lg:gap-2">
+        {contact.name && <bdi className="truncate font-medium lg:max-w-[40%]">{contact.name}</bdi>}
+        <bdi className={cn("truncate", contact.name && "text-[13px] text-muted-foreground")}>
+          {contact.email}
+        </bdi>
+      </span>
+    </Button>
+  )
+})

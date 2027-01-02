@@ -1640,15 +1640,19 @@ func (a *App) handleRemoveMessageLabel(w http.ResponseWriter, r *http.Request) {
 func (a *App) handleMailMessage(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	msg, access, tx, err := a.beginLocalMessageRead(r, chi.URLParam(r, "id"), true)
-	if err == nil {
-		defer tx.Rollback()
-		err = loadMessageDetails(ctx, tx, msg, true, access)
-		if err == nil {
-			err = tx.Commit()
-		}
-	}
 	if err != nil {
 		respondError(w, http.StatusNotFound, "message not found")
+		return
+	}
+	defer tx.Rollback()
+	if err := loadMessageDetails(ctx, tx, msg, true, access); err != nil {
+		a.log.Warn("failed to load message details", "message_id", msg.ID, "error", err)
+		respondError(w, http.StatusInternalServerError, "failed to load message details")
+		return
+	}
+	if err := tx.Commit(); err != nil {
+		a.log.Warn("failed to finish message read", "message_id", msg.ID, "error", err)
+		respondError(w, http.StatusInternalServerError, "failed to load message details")
 		return
 	}
 	if access.Owner && r.URL.Query().Get("markRead") != "0" && !msg.IsRead && userHasPermission(currentUser(r), PermissionMailOrganize) {
@@ -2938,15 +2942,28 @@ func (a *App) handleScheduledSends(w http.ResponseWriter, r *http.Request) {
 			args = append(args, ids[i].ID)
 		}
 		rows, queryErr := a.db.QueryContext(r.Context(), `SELECT id,payload_json FROM scheduled_sends WHERE user_id=? AND id IN (`+placeholders+`)`, args...)
+		if queryErr != nil {
+			respondError(w, http.StatusInternalServerError, "failed to load scheduled send previews")
+			return
+		}
 		payloads := make(map[string]string, len(ids))
-		if queryErr == nil {
-			for rows.Next() {
-				var id, payloadJSON string
-				if scanErr := rows.Scan(&id, &payloadJSON); scanErr == nil {
-					payloads[id] = payloadJSON
-				}
+		for rows.Next() {
+			var id, payloadJSON string
+			if scanErr := rows.Scan(&id, &payloadJSON); scanErr != nil {
+				rows.Close()
+				respondError(w, http.StatusInternalServerError, "failed to scan scheduled send previews")
+				return
 			}
+			payloads[id] = payloadJSON
+		}
+		if err := rows.Err(); err != nil {
 			rows.Close()
+			respondError(w, http.StatusInternalServerError, "failed to load scheduled send previews")
+			return
+		}
+		if err := rows.Close(); err != nil {
+			respondError(w, http.StatusInternalServerError, "failed to load scheduled send previews")
+			return
 		}
 		for _, item := range ids {
 			if payloadJSON, ok := payloads[item.ID]; ok {

@@ -219,6 +219,8 @@ type contactView struct {
 	Revision string `json:"revision,omitempty"`
 }
 
+const contactListBlockSize = 256
+
 // Bind revisions to the owner, identity and visible fields, even if the
 // database clock does not advance between two edits.
 func contactRevision(item Contact) string {
@@ -297,21 +299,53 @@ func (a *App) handleListContacts(w http.ResponseWriter, r *http.Request) {
 	}
 	defer rows.Close()
 	items := []contactView{}
+	var itemRefs []*contactView
+	var block []contactView
 	for rows.Next() {
 		item, err := scanContact(rows)
 		if err != nil {
 			respondError(w, http.StatusInternalServerError, "failed to scan contacts")
 			return
 		}
-		view := contactView{Contact: item}
-		if withRevision {
-			view.Revision = contactRevision(item)
+		if page.limit == 0 && len(items) == contactListBlockSize {
+			// Keep small lists unchanged. For a full address book, grow only
+			// the pointer list; each backing block stays at a fixed capacity.
+			if itemRefs == nil {
+				itemRefs = make([]*contactView, len(items), 2*len(items))
+				for i := range items {
+					itemRefs[i] = &items[i]
+				}
+			}
+			if len(block) == cap(block) {
+				block = make([]contactView, 0, contactListBlockSize)
+			}
+			block = append(block, contactView{Contact: item})
+			itemRefs = append(itemRefs, &block[len(block)-1])
+		} else {
+			items = append(items, contactView{Contact: item})
 		}
-		items = append(items, view)
 	}
 	if err := rows.Err(); err != nil {
 		respondError(w, http.StatusInternalServerError, "failed to load items")
 		return
+	}
+	if err := rows.Close(); err != nil {
+		respondError(w, http.StatusInternalServerError, "failed to load items")
+		return
+	}
+	if itemRefs != nil {
+		if withRevision {
+			for _, item := range itemRefs {
+				item.Revision = contactRevision(item.Contact)
+			}
+		}
+		respondJSON(w, http.StatusOK, map[string]any{"items": itemRefs})
+		return
+	}
+	if withRevision {
+		for i := range items {
+			items[i].Revision = contactRevision(items[i].Contact)
+		}
 	}
 	if page.limit > 0 {
 		respondAdminPage(w, items, page.limit)
@@ -865,6 +899,14 @@ func (a *App) handleCreateRule(w http.ResponseWriter, r *http.Request) {
 	if mailboxID == "all" {
 		mailboxID = ""
 	}
+	name := strings.TrimSpace(req.Name)
+	if name == "" {
+		name = "收件规则"
+	}
+	if utf8.RuneCountInString(name) > 255 {
+		badRequest(w, errors.New("rule name must be at most 255 characters"))
+		return
+	}
 	if !validRuleMatchMode(req.MatchMode) {
 		badRequest(w, errors.New("invalid match mode"))
 		return
@@ -890,6 +932,10 @@ func (a *App) handleCreateRule(w http.ResponseWriter, r *http.Request) {
 	}
 	if len(actions) == 0 {
 		badRequest(w, errors.New("rule action is required"))
+		return
+	}
+	if err := normalizeRuleLabelNames(actions); err != nil {
+		badRequest(w, err)
 		return
 	}
 	if err := validateRuleMoveTargets(actions); err != nil {
@@ -936,10 +982,6 @@ func (a *App) handleCreateRule(w http.ResponseWriter, r *http.Request) {
 	fromContains := legacyConditionValue(conditions, "from")
 	subjectContains := legacyConditionValue(conditions, "subject")
 	action := actions[0].Type
-	name := strings.TrimSpace(req.Name)
-	if name == "" {
-		name = "收件规则"
-	}
 	enabled := true
 	if req.Enabled != nil {
 		enabled = *req.Enabled
@@ -2324,6 +2366,29 @@ func ruleHasAction(actions []MailRuleAction, actionType string) bool {
 		}
 	}
 	return false
+}
+
+// Save by-name targets exactly as ensureLabel will use them. Reject names
+// that would be truncated or merged with another action's target.
+func normalizeRuleLabelNames(actions []MailRuleAction) error {
+	seen := make(map[string]bool)
+	for i := range actions {
+		action := &actions[i]
+		if action.Type != "label" || action.LabelID != "" {
+			continue
+		}
+		name := strings.Join(strings.Fields(action.Value), " ")
+		if utf8.RuneCountInString(name) > 32 {
+			return errors.New("rule label name must be at most 32 characters")
+		}
+		key := strings.ToLower(name)
+		if seen[key] {
+			return errors.New("rule label names must be distinct")
+		}
+		seen[key] = true
+		action.Value = name
+	}
+	return nil
 }
 
 // validateRuleMoveTargets 拒绝 ruleTargetFolder 会静默改写的目标。

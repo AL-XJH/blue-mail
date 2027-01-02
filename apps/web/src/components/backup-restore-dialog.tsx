@@ -1,4 +1,5 @@
 import * as React from "react"
+import type { UseQueryResult } from "@tanstack/react-query"
 import { backupApi } from "@/lib/backup-api"
 import type { BackupDestination, BackupDiscoveryEntry, BackupUploadJob } from "@/lib/api-types"
 import { backupRecipientMode, newBackupRequestId } from "@/lib/backup-targets"
@@ -6,6 +7,7 @@ import { uiText, useLanguage } from "@/lib/language"
 import { ApiError, errorMessage } from "@/lib/ui-errors"
 import { formatBytes, formatDateTime } from "@/lib/utils"
 import { Button } from "@/components/ui/button"
+import { AdminRetryAlert } from "@/components/admin-fields"
 import { Checkbox } from "@/components/ui/checkbox"
 import {
   Dialog,
@@ -25,11 +27,14 @@ import {
   SelectValue,
 } from "@/components/ui/select"
 
+export type RestoreCapabilityStatus = Pick<UseQueryResult, "status" | "fetchStatus" | "refetch">
+
 export function BackupRestoreDialog({
   source,
   destinations,
   revision,
   available,
+  capability,
   discoveryEntry,
   maxBytes,
   onCreated,
@@ -38,6 +43,7 @@ export function BackupRestoreDialog({
   destinations: BackupDestination[]
   revision: string
   available: boolean
+  capability?: RestoreCapabilityStatus
   discoveryEntry?: BackupDiscoveryEntry
   maxBytes?: number
   onCreated: (job: BackupUploadJob) => void
@@ -71,15 +77,26 @@ export function BackupRestoreDialog({
   const exceedsLimit = restoreLimitBytes !== undefined && effectiveBytes > restoreLimitBytes
   const unknownLimit = effectiveBytes > 0 && restoreLimitBytes === undefined
   const limitLabel = restoreLimitBytes === undefined ? "" : formatBytes(restoreLimitBytes)
-  const blockedMessage = !available
-    ? uiText("服务器尚未配置私有恢复工作区")
-    : sizeUnknown
-      ? uiText("无法确认此备份的大小，请刷新后重试")
-      : exceedsLimit
-        ? uiText("此备份超过本实例恢复上限 {0}；请使用独立 CLI", [limitLabel])
-        : unknownLimit
-          ? uiText("无法确认本实例恢复大小上限，请刷新后重试")
-          : ""
+  const blockedMessage =
+    capability?.status === "pending"
+      ? uiText(
+          capability.fetchStatus === "paused" ? "等待网络恢复后读取恢复能力" : "正在读取恢复能力…"
+        )
+      : capability?.status === "error"
+        ? uiText(
+            capability.fetchStatus === "paused"
+              ? "等待网络恢复后读取恢复能力"
+              : "恢复能力读取失败，请重试。"
+          )
+        : !available
+          ? uiText("服务器尚未配置私有恢复工作区")
+          : sizeUnknown
+            ? uiText("无法确认此备份的大小，请刷新后重试")
+            : exceedsLimit
+              ? uiText("此备份超过本实例恢复上限 {0}；请使用独立 CLI", [limitLabel])
+              : unknownLimit
+                ? uiText("无法确认本实例恢复大小上限，请刷新后重试")
+                : ""
   const restorable =
     source.kind !== "restore" &&
     (source.kind !== "discover" || (!!discoveryEntry && !!source.discovery?.ready)) &&
@@ -200,10 +217,20 @@ export function BackupRestoreDialog({
       >
         {uiText("恢复此备份")}
       </Button>
-      {blockedMessage !== "" && (
-        <div role="status" className="text-sm text-muted-foreground">
+      {capability?.status === "error" ? (
+        <AdminRetryAlert
+          aria-busy={capability.fetchStatus === "fetching"}
+          disabled={capability.fetchStatus !== "idle"}
+          onClick={() => void capability.refetch({ cancelRefetch: false })}
+        >
           {blockedMessage}
-        </div>
+        </AdminRetryAlert>
+      ) : (
+        blockedMessage !== "" && (
+          <div role="status" className="text-sm text-muted-foreground">
+            {blockedMessage}
+          </div>
+        )
       )}
       <Dialog
         open={!!editor && (!stale || pending)}

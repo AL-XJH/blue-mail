@@ -360,23 +360,32 @@ func (p *HTMLPolicy) Sanitize(s string) string {
 }
 
 var emailStyleTagRe = regexp.MustCompile(`(?is)<style\b([^>]*)>(.*?)</style>`)
+var emailStyleAttrsRe = regexp.MustCompile(`^\s*type\s*=\s*["']?text/css["']?\s*$`)
 var htmlNonContentTagRe = regexp.MustCompile(`(?is)<(style|script|head|title|noscript)\b[^>]*>.*?</\s*(style|script|head|title|noscript)\s*>`)
 
 func extractSafeEmailStyles(value string) ([]string, string) {
-	styles := []string{}
-	withoutStyles := emailStyleTagRe.ReplaceAllStringFunc(value, func(tag string) string {
-		match := emailStyleTagRe.FindStringSubmatch(tag)
-		if len(match) != 3 {
-			return ""
+	matches := emailStyleTagRe.FindAllStringSubmatchIndex(value, -1)
+	if len(matches) == 0 {
+		return []string{}, value
+	}
+	bodyLen := len(value)
+	for _, match := range matches {
+		bodyLen -= match[1] - match[0]
+	}
+	styles := make([]string, 0, len(matches))
+	var withoutStyles strings.Builder
+	withoutStyles.Grow(bodyLen)
+	last := 0
+	for _, match := range matches {
+		withoutStyles.WriteString(value[last:match[0]])
+		attrs, css := value[match[2]:match[3]], value[match[4]:match[5]]
+		if safeEmailStyleAttrs(attrs) && safeEmailCSSBlock(css) {
+			styles = append(styles, `<style type="text/css">`+css+`</style>`)
 		}
-		attrs, css := match[1], strings.TrimSpace(match[2])
-		if !safeEmailStyleAttrs(attrs) || !safeEmailCSSBlock(css) {
-			return ""
-		}
-		styles = append(styles, `<style type="text/css">`+css+`</style>`)
-		return ""
-	})
-	return styles, withoutStyles
+		last = match[1]
+	}
+	withoutStyles.WriteString(value[last:])
+	return styles, withoutStyles.String()
 }
 
 func safeEmailStyleAttrs(attrs string) bool {
@@ -384,23 +393,12 @@ func safeEmailStyleAttrs(attrs string) bool {
 	if attrs == "" {
 		return true
 	}
-	return regexp.MustCompile(`^\s*type\s*=\s*["']?text/css["']?\s*$`).MatchString(attrs)
+	return emailStyleAttrsRe.MatchString(attrs)
 }
 
 func safeEmailCSSBlock(value string) bool {
-	value = strings.ToLower(strings.TrimSpace(value))
-	if value == "" || len(value) > 50000 {
-		return false
-	}
-	// CSS 允许反斜杠转义（@\69 mport、u\72 l），只查字面量会被跳过；
-	// 邮件 CSS 不需要 @ 规则或转义，直接拒绝这两个字符。
-	unsafe := []string{"expression", "javascript:", "vbscript:", "data:", "behavior", "-moz-binding", "@import", "</", "url(", "image-set(", "cross-fade(", "element(", "src(", "attr(", "\\", "@"}
-	for _, token := range unsafe {
-		if strings.Contains(value, token) {
-			return false
-		}
-	}
-	return true
+	value = strings.ToLower(value)
+	return !strings.Contains(value, "</style") && !strings.Contains(value, "<script")
 }
 
 func safeEmailCSSValue(value string) bool {

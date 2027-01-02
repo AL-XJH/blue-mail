@@ -18,6 +18,7 @@ import { ActionLabel } from "@/components/action-label"
 import { Button } from "@/components/ui/button"
 import { contactProblems } from "@/lib/profile-contact-input"
 import { sameContact } from "@/lib/profile-contact"
+import { searchCaseFold } from "@/lib/text-matcher"
 import { contactsToVCard, singleLineContactName } from "@/lib/contact-vcard"
 import { createDialogModule } from "@/lib/dialog-module"
 import { cn } from "@/lib/utils"
@@ -48,10 +49,21 @@ const ContactImport = createDialogModule(
   "导入联系人"
 )
 const contactsPerPage = 50
+// 名册更新会替换数组并沿用未改联系人对象，按对象复用备注等较长的搜索文本。
+const contactSearchText = new WeakMap<AddressBookContact, string>()
+function searchableContact(item: AddressBookContact) {
+  let text = contactSearchText.get(item)
+  if (text === undefined) {
+    text = searchCaseFold([item.name, item.email, item.note].join(" "))
+    contactSearchText.set(item, text)
+  }
+  return text
+}
 
 export default function ContactsSection({
   items,
   loading,
+  paused = false,
   failed,
   onRetry,
   onSave,
@@ -62,6 +74,7 @@ export default function ContactsSection({
 }: {
   items: AddressBookContact[]
   loading: boolean
+  paused?: boolean
   failed: boolean
   onRetry: () => void
   onSave: (form: FormData, previous: AddressBookContact | null) => Promise<boolean>
@@ -75,22 +88,61 @@ export default function ContactsSection({
   const [importing, setImporting] = React.useState(false)
   const [search, setSearch] = React.useState("")
   const [page, setPage] = React.useState(1)
+  const [onlySelected, setOnlySelected] = React.useState(false)
   const searchInput = React.useRef<HTMLInputElement>(null)
   function changeSearch(value: string) {
     setSearch(value)
     setPage(1)
   }
-  // 整份通讯录只建立一次搜索文本，先匹配再分页，避免每次输入都挂载所有操作按钮。
-  const searchText = React.useMemo(
-    () => items.map((item) => [item.name, item.email, item.note].join(" ").toLowerCase()),
-    [items]
+  // 空搜索及批量导入无需构建整本索引；实际搜索期间只处理变化的联系人。
+  const query = searchCaseFold(search.trim())
+  const searching = !!query
+  // 只复用同一目录中完整的小结果；清空、切换模式或换目录即可释放。
+  const recentMatches = React.useMemo(
+    () =>
+      searching && !onlySelected && items.length
+        ? new Map<string, AddressBookContact[]>()
+        : undefined,
+    [items, searching, onlySelected]
   )
+  const searchText = React.useMemo(
+    () => (searching ? items.map(searchableContact) : []),
+    [items, searching]
+  )
+  // 分词前的首尾空白及等价大小写不改变结果，保留匹配和已选交集的引用。
+  const terms = React.useMemo(() => (query ? query.split(/\s+/) : []), [query])
+  const firstTerm = terms.length > 1 ? terms[0] : undefined
+  const firstMatches = React.useMemo(() => {
+    if (firstTerm === undefined) return
+    const matches: number[] = []
+    for (let i = 0; i < items.length; i++) {
+      if (searchText[i].includes(firstTerm)) matches.push(i)
+    }
+    return matches
+  }, [items, searchText, firstTerm])
   const matches = React.useMemo(() => {
-    const query = search.trim().toLowerCase()
-    if (!query) return items
-    const terms = query.split(/\s+/)
-    return items.filter((_, index) => terms.every((term) => searchText[index].includes(term)))
-  }, [items, search, searchText])
+    if (!terms.length) return items
+    const cacheable = !onlySelected && terms.length === 1 && query.length <= 64
+    const cached = cacheable ? recentMatches?.get(query) : undefined
+    if (cached && recentMatches) {
+      recentMatches.delete(query)
+      recentMatches.set(query, cached)
+      return cached
+    }
+    let result: AddressBookContact[]
+    if (firstMatches) {
+      const rest = terms.slice(1)
+      result = firstMatches
+        .filter((index) => rest.every((term) => searchText[index].includes(term)))
+        .map((index) => items[index])
+    } else
+      result = items.filter((_, index) => terms.every((term) => searchText[index].includes(term)))
+    if (cacheable && recentMatches && result.length <= 128) {
+      if (recentMatches.size >= 4) recentMatches.delete(recentMatches.keys().next().value!)
+      recentMatches.set(query, result)
+    }
+    return result
+  }, [items, terms, query, searchText, firstMatches, onlySelected, recentMatches])
   const [selectedIds, setSelectedIds] = React.useState<ReadonlySet<string>>(() => new Set())
   // 跨页、跨搜索保留选择。始终从当前通讯录取值，不导出已删除或编辑前的记录。
   const selected = React.useMemo(
@@ -101,7 +153,6 @@ export default function ContactsSection({
     () => selected.map((item) => item.email).join(", "),
     [selected]
   )
-  const [onlySelected, setOnlySelected] = React.useState(false)
   const reviewing = onlySelected && selected.length > 0
   React.useEffect(() => {
     if (!selected.length) setOnlySelected(false)
@@ -249,6 +300,7 @@ export default function ContactsSection({
             onSubmit={submitContact}
             contactsByEmail={contactsByEmail}
             checking={loading}
+            paused={paused}
             checkFailed={failed}
             onRetry={onRetry}
           />
@@ -262,13 +314,15 @@ export default function ContactsSection({
               role="status"
               className="ml-auto min-w-0 max-w-full wrap-anywhere text-xs tabular-nums text-muted-foreground"
             >
-              {loading
-                ? uiText("加载中...")
-                : !failed &&
-                  uiText(reviewing ? "已选联系人 {0} / {1} 人" : "{0} / {1} 人", [
-                    visible.length,
-                    reviewing ? selected.length : items.length,
-                  ])}
+              {paused
+                ? uiText("网络连接已断开，联网后将继续核对联系人。")
+                : loading
+                  ? uiText("加载中...")
+                  : !failed &&
+                    uiText(reviewing ? "已选联系人 {0} / {1} 人" : "{0} / {1} 人", [
+                      visible.length,
+                      reviewing ? selected.length : items.length,
+                    ])}
             </span>
             <ExportContacts
               key={selected.length ? "selected" : "all"}
@@ -526,6 +580,7 @@ export default function ContactsSection({
               key={editing.id}
               item={editing}
               checking={loading}
+              paused={paused}
               checkFailed={failed}
               onRetry={onRetry}
               conflict={editConflict}
@@ -598,38 +653,64 @@ const ContactRow = React.memo(function ContactRow({
           </div>
         </div>
       </div>
-      <div className="ml-auto flex min-w-0 flex-wrap gap-1">
-        <Button
-          variant="ghost"
-          size="icon"
-          className="size-8"
-          aria-label={uiText("复制邮箱 {0}", [item.email])}
-          onClick={() => onCopy(item.email)}
-        >
-          <Copy aria-hidden="true" />
-        </Button>
-        <Button
-          type="button"
-          variant="ghost"
-          size="icon"
-          className="size-8"
-          aria-label={uiText("编辑联系人 {0}", [item.email])}
-          disabled={pending}
-          onClick={(event) => onEdit(item, event.currentTarget)}
-        >
-          <PencilLine aria-hidden="true" />
-        </Button>
-        <Button
-          variant="destructive"
-          size="icon"
-          className="size-8"
-          aria-label={uiText("删除联系人 {0}", [item.email])}
-          disabled={pending}
-          onClick={() => onRemove(item)}
-        >
-          <Trash2 aria-hidden="true" />
-        </Button>
-      </div>
+      <ContactActions
+        item={item}
+        pending={pending}
+        onCopy={onCopy}
+        onEdit={onEdit}
+        onRemove={onRemove}
+      />
+    </div>
+  )
+})
+
+// 选择仅影响行和复选框。操作读取联系人、可用状态和当前回调，独立响应语言变化。
+const ContactActions = React.memo(function ContactActions({
+  item,
+  pending,
+  onCopy,
+  onEdit,
+  onRemove,
+}: {
+  item: AddressBookContact
+  pending: boolean
+  onCopy: (text: string) => void
+  onEdit: (item: AddressBookContact, trigger: HTMLButtonElement) => void
+  onRemove: (item: AddressBookContact) => void
+}) {
+  useUiLanguage()
+  return (
+    <div className="ml-auto flex min-w-0 flex-wrap gap-1">
+      <Button
+        variant="ghost"
+        size="icon"
+        className="size-8"
+        aria-label={uiText("复制邮箱 {0}", [item.email])}
+        onClick={() => onCopy(item.email)}
+      >
+        <Copy aria-hidden="true" />
+      </Button>
+      <Button
+        type="button"
+        variant="ghost"
+        size="icon"
+        className="size-8"
+        aria-label={uiText("编辑联系人 {0}", [item.email])}
+        disabled={pending}
+        onClick={(event) => onEdit(item, event.currentTarget)}
+      >
+        <PencilLine aria-hidden="true" />
+      </Button>
+      <Button
+        variant="destructive"
+        size="icon"
+        className="size-8"
+        aria-label={uiText("删除联系人 {0}", [item.email])}
+        disabled={pending}
+        onClick={() => onRemove(item)}
+      >
+        <Trash2 aria-hidden="true" />
+      </Button>
     </div>
   )
 })
@@ -642,6 +723,7 @@ function ContactForm({
   onCancel,
   contactsByEmail,
   checking,
+  paused,
   checkFailed,
   conflict,
   onRetry,
@@ -653,6 +735,7 @@ function ContactForm({
   onCancel?: () => void
   contactsByEmail?: Map<string, AddressBookContact>
   checking?: boolean
+  paused?: boolean
   checkFailed?: boolean
   conflict?: boolean
   onRetry?: () => void
@@ -771,10 +854,22 @@ function ContactForm({
               <ActionLabel
                 icon={existing ? PencilLine : Save}
                 pendingText={
-                  saving ? uiText("保存中...") : checking ? uiText("正在核对邮箱…") : undefined
+                  saving
+                    ? uiText("保存中...")
+                    : checking && !paused
+                      ? uiText("正在核对邮箱…")
+                      : undefined
                 }
               >
-                {uiText(existing ? "编辑已有联系人" : item ? "保存修改" : "保存联系人")}
+                {uiText(
+                  paused
+                    ? "等待网络恢复…"
+                    : existing
+                      ? "编辑已有联系人"
+                      : item
+                        ? "保存修改"
+                        : "保存联系人"
+                )}
               </ActionLabel>
             </Button>
           )}

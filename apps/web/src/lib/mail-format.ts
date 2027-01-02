@@ -1,4 +1,5 @@
 import { uiText } from "@/lib/language"
+import { searchCaseFold } from "./text-matcher"
 import {
   isPlausibleRecipient,
   mailboxAddressKey,
@@ -102,9 +103,9 @@ export function indexMailAttachments(
   // 列表随邮件和附件快照重建。输入首个关键词时才规范化文件名，之后只查已验证的文件。
   let names: string[] | undefined
   function match(query: string) {
-    const terms = query.normalize("NFKC").toLowerCase().trim().split(/\s+/).filter(Boolean)
+    const terms = searchCaseFold(query.normalize("NFKC")).trim().split(/\s+/).filter(Boolean)
     if (!terms.length) return files
-    const index = (names ??= files.map((file) => file.filename.normalize("NFKC").toLowerCase()))
+    const index = (names ??= files.map((file) => searchCaseFold(file.filename.normalize("NFKC"))))
     return files.filter((_, i) => terms.every((term) => index[i].includes(term)))
   }
   return { files, invalidCount, match }

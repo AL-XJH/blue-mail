@@ -15,6 +15,7 @@ export default function MaildirSyncHealthCard({
   error,
   onRefresh,
   refreshing,
+  updatedAt,
   fallbackRoot,
 }: {
   health?: MaildirSyncHealth
@@ -22,6 +23,7 @@ export default function MaildirSyncHealthCard({
   error: Error | null
   onRefresh: () => void
   refreshing: boolean
+  updatedAt?: number
   fallbackRoot: string
 }) {
   useUiLanguage()
@@ -47,16 +49,18 @@ export default function MaildirSyncHealthCard({
             <StatusBadge className="max-w-full" tone={configured ? "success" : "muted"}>
               {configured ? uiText("已配置") : uiText("未配置")}
             </StatusBadge>
-            <StatusBadge
-              className="max-w-full"
-              tone={health?.running ? "success" : health?.workerStarted ? "warning" : "muted"}
-            >
-              {health?.running
-                ? uiText("运行中")
-                : health?.workerStarted
-                  ? uiText("worker 已启动")
-                  : uiText("worker 未启动")}
-            </StatusBadge>
+            {health && !error && (
+              <StatusBadge
+                className="max-w-full"
+                tone={health?.running ? "success" : health?.workerStarted ? "warning" : "muted"}
+              >
+                {health?.running
+                  ? uiText("运行中")
+                  : health?.workerStarted
+                    ? uiText("worker 已启动")
+                    : uiText("worker 未启动")}
+              </StatusBadge>
+            )}
             <Button
               type="button"
               variant="outline"
@@ -75,66 +79,92 @@ export default function MaildirSyncHealthCard({
         {error && (
           <div className="rounded-lg border border-destructive/30 bg-destructive/10 px-3 py-2 text-sm text-destructive">
             {queryErrorMessage(error)}
+            {health && (
+              <div className="mt-1">
+                {updatedAt
+                  ? uiText("当前显示上次读取结果：{0}", [
+                      formatDate(new Date(updatedAt).toISOString()),
+                    ])
+                  : uiText("当前显示上次读取结果")}
+              </div>
+            )}
           </div>
         )}
-        <div className="grid gap-3 md:grid-cols-2 xl:grid-cols-4">
-          <InfoLine label={uiText("当前状态")} value={<MaildirStatusBadge status={status} />} />
-          <InfoLine
-            label={uiText("最近开始")}
-            value={formatOptionalDate(currentRun?.startedAt || lastRun?.startedAt)}
-          />
-          <InfoLine
-            label={uiText("最近结束")}
-            value={
-              lastRun?.finishedAt
-                ? formatOptionalDate(lastRun.finishedAt)
-                : currentRun
-                  ? "进行中"
-                  : "-"
-            }
-          />
-          <InfoLine label={uiText("最近耗时")} value={formatRunDuration(currentRun, lastRun)} />
-          <InfoLine
-            label={uiText("扫描间隔")}
-            value={health?.scanSeconds ? uiText("{0} 秒", [health.scanSeconds]) : "-"}
-          />
-          <InfoLine label={uiText("下次运行")} value={formatOptionalDate(health?.nextRunAt)} />
-          <InfoLine
-            label={uiText("最后错误")}
-            value={
-              lastRun?.error || health?.lastError
-                ? uiText(errorMessage(lastRun?.error || health?.lastError))
-                : "-"
-            }
-          />
-          <InfoLine label={uiText("错误数")} value={counterValue(counters, "fileErrors")} />
-        </div>
-        <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
-          {maildirCounterRows(counters).map((item) => (
-            <InfoBox key={item.key} label={uiText(item.label)} value={item.value} />
-          ))}
-        </div>
-        <div className="space-y-2">
-          <div className="text-sm font-medium">{uiText("最近错误")}</div>
-          {recentErrors.length === 0 && (
-            <Empty
-              state={loading ? "loading" : "empty"}
-              text={loading ? "正在读取同步状态..." : "暂无同步错误"}
-            />
-          )}
-          {recentErrors.length > 0 && (
-            <div className="space-y-2">
-              {recentErrors.slice(0, 5).map((item, index) => (
-                <div
-                  key={`${item}-${index}`}
-                  className="rounded-lg bg-destructive/5 px-3 py-2 text-sm"
-                >
-                  <div className="break-words text-destructive">{uiText(errorMessage(item))}</div>
-                </div>
+        {health ? (
+          <>
+            <div className="grid gap-3 md:grid-cols-2 xl:grid-cols-4">
+              <InfoLine
+                label={uiText(error ? "上次状态" : "当前状态")}
+                value={<MaildirStatusBadge status={status} />}
+              />
+              <InfoLine
+                label={uiText("最近开始")}
+                value={formatOptionalDate(currentRun?.startedAt || lastRun?.startedAt)}
+              />
+              <InfoLine
+                label={uiText("最近结束")}
+                value={
+                  lastRun?.finishedAt
+                    ? formatOptionalDate(lastRun.finishedAt)
+                    : currentRun
+                      ? "进行中"
+                      : "-"
+                }
+              />
+              <InfoLine
+                label={uiText(error ? "上次读取时耗时" : "最近耗时")}
+                value={formatRunDuration(currentRun, lastRun, error ? updatedAt || 0 : undefined)}
+              />
+              <InfoLine
+                label={uiText("扫描间隔")}
+                value={health?.scanSeconds ? uiText("{0} 秒", [health.scanSeconds]) : "-"}
+              />
+              <InfoLine label={uiText("下次运行")} value={formatOptionalDate(health?.nextRunAt)} />
+              <InfoLine
+                label={uiText("最后错误")}
+                value={
+                  lastRun?.error || health?.lastError
+                    ? uiText(errorMessage(lastRun?.error || health?.lastError))
+                    : "-"
+                }
+              />
+              <InfoLine label={uiText("错误数")} value={counterValue(counters, "fileErrors")} />
+            </div>
+            <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+              {maildirCounterRows(counters).map((item) => (
+                <InfoBox key={item.key} label={uiText(item.label)} value={item.value} />
               ))}
             </div>
-          )}
-        </div>
+            <div className="space-y-2">
+              <div className="text-sm font-medium">{uiText("最近错误")}</div>
+              {recentErrors.length === 0 && (
+                <Empty
+                  state={loading ? "loading" : "empty"}
+                  text={loading ? "正在读取同步状态..." : "暂无同步错误"}
+                />
+              )}
+              {recentErrors.length > 0 && (
+                <div className="space-y-2">
+                  {recentErrors.slice(0, 5).map((item, index) => (
+                    <div
+                      key={`${item}-${index}`}
+                      className="rounded-lg bg-destructive/5 px-3 py-2 text-sm"
+                    >
+                      <div className="break-words text-destructive">
+                        {uiText(errorMessage(item))}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          </>
+        ) : !error ? (
+          <Empty
+            state={loading || refreshing ? "loading" : "empty"}
+            text={loading || refreshing ? "正在读取同步状态..." : "尚未读取同步状态"}
+          />
+        ) : null}
       </CardContent>
     </Card>
   )
@@ -193,10 +223,17 @@ function formatDuration(value?: number) {
 
 function formatRunDuration(
   currentRun?: MaildirSyncHealth["currentRun"],
-  lastRun?: MaildirSyncHealth["lastRun"]
+  lastRun?: MaildirSyncHealth["lastRun"],
+  snapshotTime?: number
 ) {
   if (currentRun) {
     const startedAt = Date.parse(currentRun.startedAt)
+    if (snapshotTime !== undefined)
+      return formatDuration(
+        snapshotTime > 0 && Number.isFinite(startedAt)
+          ? Math.max(0, snapshotTime - startedAt)
+          : currentRun.durationMs
+      )
     if (Number.isFinite(startedAt)) {
       return uiText("进行中 {0}", [formatDuration(Math.max(0, Date.now() - startedAt))])
     }

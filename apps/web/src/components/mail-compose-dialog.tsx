@@ -38,6 +38,7 @@ import { cn, formatBytes } from "@/lib/utils"
 import { ActionLabel } from "@/components/action-label"
 import { Button } from "@/components/ui/button"
 import { RecipientInput } from "@/components/recipient-input"
+import { ProfileRetryAlert } from "@/components/profile-fields"
 import { Input, NativeSelect } from "@/components/ui/input"
 import { Checkbox } from "@/components/ui/checkbox"
 import {
@@ -469,7 +470,7 @@ function ComposeSession({
   const contactList = canUseContacts ? (contactsQuery.data?.items ?? emptyContacts) : emptyContacts
   const signatureText = composeSignatureText(
     selectedMailbox?.id,
-    open && canManageSignatures && defaultSignature.isSuccess,
+    open && canManageSignatures,
     defaultSignature.data?.signature
   )
   const composerText = draft?.text ?? (signatureText ? `\n\n-- \n${signatureText}` : "")
@@ -2633,6 +2634,25 @@ function ComposeSession({
                 className="min-w-0 bg-background px-2.5 font-medium shadow-none placeholder:font-normal hover:border-brand/40 focus-visible:bg-card sm:flex-1"
               />
             </ComposeField>
+            {canManageSignatures && selectedMailbox?.id && defaultSignature.isError && (
+              <ProfileRetryAlert
+                className="shrink-0 border-b border-border/70 px-3 py-2 text-destructive sm:px-6"
+                retryLabel={uiText(defaultSignature.isFetching ? "重试中…" : "重试")}
+                aria-busy={defaultSignature.isFetching}
+                disabled={defaultSignature.fetchStatus !== "idle"}
+                onRetry={() => void defaultSignature.refetch({ cancelRefetch: false })}
+              >
+                <span className="min-w-0 flex-1 basis-56">
+                  {uiText(
+                    defaultSignature.fetchStatus === "paused"
+                      ? "默认签名加载暂停，正在等待网络恢复。"
+                      : defaultSignature.data
+                        ? "默认签名刷新失败，保留上次读取的结果。"
+                        : "默认签名加载失败。"
+                  )}
+                </span>
+              </ProfileRetryAlert>
+            )}
             <React.Suspense fallback={<ComposerSkeleton />}>
               <MailBodyComposer
                 templateMailbox={canManageDrafts ? selectedMailbox : undefined}

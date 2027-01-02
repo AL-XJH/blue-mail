@@ -281,6 +281,7 @@ func postgresFreshSchema() []string {
 			created_at VARCHAR(35) NOT NULL,
 			UNIQUE(mailbox_id,name)
 		)`,
+		"CREATE INDEX " + folderUIDValidityIndex,
 		`CREATE TABLE mailbox_share_folders (
 			share_id VARCHAR(64) NOT NULL REFERENCES mailbox_shares(id) ON DELETE CASCADE,
 			folder_id VARCHAR(64) NOT NULL REFERENCES folders(id) ON DELETE CASCADE,

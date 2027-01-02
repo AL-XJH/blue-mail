@@ -1,7 +1,12 @@
 import { adminApi } from "@/lib/admin-api"
 import { StartupReady } from "@/components/route-startup"
 import * as React from "react"
-import { useInfiniteQuery, useQueryClient, type QueryClient } from "@tanstack/react-query"
+import {
+  infiniteQueryOptions,
+  useInfiniteQuery,
+  useQueryClient,
+  type QueryClient,
+} from "@tanstack/react-query"
 import { Link, useLocation } from "react-router-dom"
 import { Copy, Eye, ListOrdered, Search } from "lucide-react"
 import type { ListResponse, SendQueueAuditEvent } from "@/lib/api-types"
@@ -108,7 +113,7 @@ export function AdminSendAuditSection({ canViewQueue = false }: { canViewQueue?:
     if (entries.size > 32) entries.delete(entries.keys().next().value!)
   }, [client, location.key, messageId, from, to, filters, mailboxId, event])
   const invalidRange = Date.parse(filters.from) > Date.parse(filters.to)
-  const audit = useInfiniteQuery({
+  const auditOptions = infiniteQueryOptions({
     queryKey: [
       "admin",
       "send-audit",
@@ -135,6 +140,10 @@ export function AdminSendAuditSection({ canViewQueue = false }: { canViewQueue?:
       return next && !pageParams.includes(next) ? next : undefined
     },
   })
+  const audit = useInfiniteQuery(auditOptions)
+  const refreshAudit = () => {
+    void client.fetchInfiniteQuery({ ...auditOptions, pages: 1, staleTime: 0 }).catch(() => {})
+  }
   const pages = audit.data?.pages
   return (
     <Card>
@@ -152,7 +161,9 @@ export function AdminSendAuditSection({ canViewQueue = false }: { canViewQueue?:
                 className="pl-9"
               />
             </div>
-            {!invalidRange && <RefreshActivity pending={pending} query={audit} />}
+            {!invalidRange && (
+              <RefreshActivity pending={pending} query={audit} onRefresh={refreshAudit} />
+            )}
           </div>
           <div className="grid grid-cols-2 gap-3 xl:flex xl:items-center">
             <AdminMailboxFilter value={mailboxId} onChange={selectMailbox} />
@@ -209,6 +220,7 @@ export function AdminSendAuditSection({ canViewQueue = false }: { canViewQueue?:
             <ActivityFooter
               pending={pending}
               query={audit}
+              onRefresh={refreshAudit}
               name="发送审计"
               hasRows={!!pages?.some((page) => page.items?.length)}
             />
@@ -422,8 +434,8 @@ const AdminSendAuditPage = React.memo(function AdminSendAuditPage({
           </StatusBadge>
         </div>
         <div className="mt-2 space-y-1 text-xs text-muted-foreground">
-          <div className="truncate" title={item.messageId || item.sentMessageId || ""}>
-            Message-ID：{item.messageId || item.sentMessageId || "-"}
+          <div className="truncate" title={item.messageId || ""}>
+            Message-ID：{item.messageId || "-"}
           </div>
           {item.error && (
             <div className="line-clamp-2 text-destructive">
@@ -455,11 +467,8 @@ const AdminSendAuditPage = React.memo(function AdminSendAuditPage({
         <TableCell className="truncate" title={(item.recipients || []).join(", ")}>
           {(item.recipients || []).join(", ") || "-"}
         </TableCell>
-        <TableCell
-          className="hidden truncate lg:table-cell"
-          title={item.messageId || item.sentMessageId || ""}
-        >
-          {item.messageId || item.sentMessageId || "-"}
+        <TableCell className="hidden truncate lg:table-cell" title={item.messageId || ""}>
+          {item.messageId || "-"}
         </TableCell>
         <TableCell
           className="truncate text-destructive"

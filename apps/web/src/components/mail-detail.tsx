@@ -99,6 +99,7 @@ import { stripHtml } from "@/lib/mail-html-text"
 import { requireMailTranslation, translationSnapshot } from "@/lib/mail-translation"
 import { shouldOfferTranslation } from "@/lib/translation-offer"
 import { cn, formatDate, formatDateTime, isComposing } from "@/lib/utils"
+import { useLocalDateContext } from "@/hooks/use-local-date-context"
 
 // 触屏端没有右键菜单；详情页里的⋯菜单必须能完成列表右键里的整理动作。
 // 文件夹只列可移动的目标：外部导入件只能进该账号的镜像文件夹，后端按角色解析，
@@ -285,6 +286,7 @@ export function CompactMessageDetail({
   useUiLanguage()
   const toolbar = React.useRef<HTMLDivElement>(null)
   const attachmentTarget = React.useRef<HTMLDivElement>(null)
+  const [threadState, setThreadState] = useThreadMessagesState(selected, threadMessages)
   React.useLayoutEffect(() => {
     if (
       document.documentElement.dataset.input !== "keyboard" ||
@@ -632,6 +634,8 @@ export function CompactMessageDetail({
                   ])}
                   selectedId={selected.id}
                   threadMessages={threadMessages}
+                  state={threadState}
+                  onStateChange={setThreadState}
                   onSelect={onSelect}
                   language={language}
                 />
@@ -654,25 +658,51 @@ export function CompactMessageDetail({
   )
 }
 
+type ThreadMessagesState = { expanded: boolean; limit: number }
+
+// 正文首载会暂时卸载会话面板。把视图状态留在阅读器中，仅在切换会话时重置。
+function useThreadMessagesState(message: MailMessage | undefined, threadMessages: MailMessage[]) {
+  const key = message
+    ? JSON.stringify([message.mailboxId, message.externalAccountId, message.threadId || message.id])
+    : undefined
+  const [saved, setSaved] = React.useState<{ key?: string; view?: ThreadMessagesState }>({ key })
+  let current = saved
+  if (key !== undefined && (saved.key !== key || (!saved.view && threadMessages.length > 1))) {
+    current = {
+      key,
+      view:
+        threadMessages.length > 1 ? { expanded: threadMessages.length <= 4, limit: 4 } : undefined,
+    }
+    setSaved(current)
+  }
+  const update = React.useCallback((view: ThreadMessagesState) => setSaved({ key, view }), [key])
+  return [current.view, update] as const
+}
+
 // 星标、已读和侧栏刷新不会改变会话成员。只复用列表元素，不缓存页面操作，
 // 以免切换权限后点击会话草稿仍调用上一次渲染的处理函数。
 function ThreadMessages({
   selectedId,
   threadMessages,
+  state,
+  onStateChange,
   onSelect,
   language,
 }: {
   selectedId: string
   threadMessages: MailMessage[]
+  state?: ThreadMessagesState
+  onStateChange: (state: ThreadMessagesState) => void
   onSelect: (id: string | null, message?: MailMessage) => void
   language: Language
 }) {
+  const dateContext = useLocalDateContext()
   const select = React.useRef(onSelect)
   React.useLayoutEffect(() => {
     select.current = onSelect
   }, [onSelect])
-  const [expanded, setExpanded] = React.useState(threadMessages.length <= 4)
-  const [limit, setLimit] = React.useState(4)
+  const expanded = state?.expanded ?? threadMessages.length <= 4
+  const limit = state?.limit ?? 4
   const unread = React.useMemo(
     () => threadUnread(threadMessages, selectedId),
     [threadMessages, selectedId]
@@ -714,8 +744,7 @@ function ThreadMessages({
             aria-controls={listId}
             aria-expanded={expanded}
             onClick={() => {
-              setExpanded(!expanded)
-              setLimit(4)
+              onStateChange({ expanded: !expanded, limit: 4 })
             }}
           >
             <ChevronDown
@@ -748,7 +777,13 @@ function ThreadMessages({
         >
           {expanded &&
             rows.map((item) => (
-              <ThreadMessageRow key={item.id} item={item} language={language} select={select} />
+              <ThreadMessageRow
+                key={item.id}
+                item={item}
+                language={language}
+                dateContext={dateContext}
+                select={select}
+              />
             ))}
           {expanded && remaining > 0 && (
             <Button
@@ -765,7 +800,7 @@ function ThreadMessages({
                         selectedId,
                       }
                     : null
-                setLimit(limit + 10)
+                onStateChange({ expanded, limit: limit + 10 })
               }}
             >
               <ActionLabel icon={ChevronDown}>
@@ -776,7 +811,17 @@ function ThreadMessages({
         </div>
       </div>
     )
-  }, [selectedId, threadMessages, language, expanded, limit, listId, unread])
+  }, [
+    selectedId,
+    threadMessages,
+    language,
+    dateContext,
+    expanded,
+    limit,
+    listId,
+    unread,
+    onStateChange,
+  ])
 }
 
 const ThreadMessageRow = React.memo(function ThreadMessageRow({
@@ -786,6 +831,7 @@ const ThreadMessageRow = React.memo(function ThreadMessageRow({
 }: {
   item: MailMessage
   language: Language
+  dateContext: string
   select: React.RefObject<(id: string | null, message?: MailMessage) => void>
 }) {
   return (
@@ -846,6 +892,7 @@ export function DetailedMessageContent({
   children: React.ReactNode
 }) {
   const attachmentTarget = React.useRef<HTMLDivElement>(null)
+  const [threadState, setThreadState] = useThreadMessagesState(message, threadMessages)
   if (!message) return placeholder
   const messageKey = mailMessageKey(message.id, message.externalAccountId)
   return (
@@ -874,6 +921,8 @@ export function DetailedMessageContent({
             ])}
             selectedId={message.id}
             threadMessages={threadMessages}
+            state={threadState}
+            onStateChange={setThreadState}
             onSelect={onSelect}
             language={language}
           />
@@ -1200,22 +1249,25 @@ function sameMailTime(a?: string, b?: string) {
 
 type AddressActions = { onComposeTo?: ComposeToAddress }
 
-// 保持邮件头里的单个地址可换行。仅对可以无损回填写信框的地址开放操作。
+// 单个地址直接复制；无完整地址时保留可选中的原文。
 function ReaderAddress({
   address,
   to,
-  onComposeTo,
   truncate,
-}: AddressActions & { address: string; to?: string; truncate?: boolean }) {
+}: {
+  address: string
+  to?: string
+  truncate?: boolean
+}) {
   const className = truncate ? "min-w-0 truncate" : "max-w-full break-all whitespace-normal"
-  if (!to || !onComposeTo) {
+  if (!to) {
     return (
       <bdi dir="ltr" className={className} title={address}>
         {address}
       </bdi>
     )
   }
-  const label = uiText("给 {0} 写新邮件", [address])
+  const label = uiText("复制邮箱地址 {0}", [address])
   return (
     <Button
       type="button"
@@ -1224,7 +1276,13 @@ function ReaderAddress({
       className={cn("inline h-auto p-0 text-left align-baseline text-xs font-normal", className)}
       title={label}
       aria-label={label}
-      onClick={() => onComposeTo(to)}
+      onClick={async () => {
+        const copied = await copyToClipboard(extractAddress(address))
+        toast({
+          title: uiText(copied ? "邮箱地址已复制" : "复制失败，请手动选择地址"),
+          variant: copied ? undefined : "destructive",
+        })
+      }}
     >
       {address}
     </Button>
@@ -1237,8 +1295,7 @@ const MessageRecipients = React.memo(function MessageRecipients({
   cc: rawCc,
   bcc: rawBcc,
   deliveredTo: rawDeliveredTo,
-  onComposeTo,
-}: Pick<MailMessage, "to" | "cc" | "bcc"> & AddressActions & { deliveredTo: string }) {
+}: Pick<MailMessage, "to" | "cc" | "bcc"> & { deliveredTo: string }) {
   useUiLanguage()
   const to = cleanAddressList(rawTo)
   const cc = cleanAddressList(rawCc)
@@ -1252,18 +1309,18 @@ const MessageRecipients = React.memo(function MessageRecipients({
     <>
       <div className="flex min-w-0 items-start gap-1.5">
         <span className="shrink-0 py-1 leading-6 text-muted-foreground">{uiText("收件人")}</span>
-        <AddressList values={to} label={uiText("收件人")} onComposeTo={onComposeTo} />
+        <AddressList values={to} label={uiText("收件人")} />
       </div>
       {cc.length > 0 && (
         <div className="flex min-w-0 items-start gap-1.5">
           <span className="shrink-0 py-1 leading-6 text-muted-foreground">{uiText("抄送")}</span>
-          <AddressList values={cc} label={uiText("抄送")} onComposeTo={onComposeTo} />
+          <AddressList values={cc} label={uiText("抄送")} />
         </div>
       )}
       {bcc.length > 0 && (
         <div className="flex min-w-0 items-start gap-1.5">
           <span className="shrink-0 py-1 leading-6 text-muted-foreground">{uiText("密送")}</span>
-          <AddressList values={bcc} label={uiText("密送")} onComposeTo={onComposeTo} />
+          <AddressList values={bcc} label={uiText("密送")} />
         </div>
       )}
       {showDeliveredTo && (
@@ -1271,7 +1328,9 @@ const MessageRecipients = React.memo(function MessageRecipients({
           <span className="shrink-0 py-1 leading-6 text-muted-foreground">
             {uiText("投递邮箱")}
           </span>
-          <span className="break-all py-1 leading-6 text-foreground/80">{deliveredTo}</span>
+          <span className="min-w-0 py-1 leading-6 text-foreground/80">
+            <ReaderAddress address={deliveredTo} to={readerAddressInput([deliveredTo])} />
+          </span>
         </div>
       )}
     </>
@@ -1282,7 +1341,6 @@ const MessageMetaPanel = React.memo(function MessageMetaPanel({
   searchTerm,
   message,
   onSearchSender,
-  onComposeTo,
   attachmentTarget,
   availableLabels,
   onAddLabel,
@@ -1299,6 +1357,7 @@ const MessageMetaPanel = React.memo(function MessageMetaPanel({
   labelPending?: boolean
 }) {
   useUiLanguage()
+  useLocalDateContext()
 
   const attachmentCount = React.useMemo(
     () =>
@@ -1340,8 +1399,7 @@ const MessageMetaPanel = React.memo(function MessageMetaPanel({
           </span>
         </div>
         <div className="mt-0.5 flex min-w-0 items-center gap-1 text-xs text-muted-foreground">
-          <ReaderAddress address={fromAddress} to={fromInput} onComposeTo={onComposeTo} truncate />
-          {fromInput && <CopyAddress label={uiText("复制发件人地址")} getValue={() => fromInput} />}
+          <ReaderAddress address={fromAddress} to={fromInput} truncate />
           {senderQuery && (
             <Button
               type="button"
@@ -1363,14 +1421,12 @@ const MessageMetaPanel = React.memo(function MessageMetaPanel({
             <span className="shrink-0 text-muted-foreground" title="Reply-To">
               {uiText("回复地址")}
             </span>
-            <ReaderAddress address={replyTo} to={replyTo} onComposeTo={onComposeTo} />
-            <CopyAddress label={uiText("复制回复地址")} getValue={() => replyTo} />
+            <ReaderAddress address={extractAddress(replyTo)} to={replyTo} />
           </div>
         )}
         <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5 text-xs leading-5">
           <MessageRecipients
             key={mailMessageKey(message.id, message.externalAccountId)}
-            onComposeTo={onComposeTo}
             to={message.to}
             cc={message.cc}
             bcc={message.bcc}
@@ -1530,35 +1586,7 @@ function MessageLabelOptions({
   })
 }
 
-function CopyAddress({ label, getValue }: { label: string; getValue: () => string | undefined }) {
-  return (
-    <Button
-      variant="ghost"
-      size="icon"
-      type="button"
-      className="size-8"
-      title={label}
-      aria-label={label}
-      onClick={async () => {
-        const value = getValue()
-        if (!value) {
-          toast({ title: uiText("地址格式不完整，请核对后手动复制") })
-          return
-        }
-        const copied = await copyToClipboard(value)
-        toast({ title: uiText(copied ? "邮箱地址已复制" : "复制失败，请手动选择地址") })
-      }}
-    >
-      <Copy />
-    </Button>
-  )
-}
-
-function AddressList({
-  values,
-  label,
-  onComposeTo,
-}: AddressActions & { values: string[]; label: string }) {
+function AddressList({ values, label }: { values: string[]; label: string }) {
   const [expanded, setExpanded] = React.useState(false)
   const listId = React.useId()
   if (!values.length) {
@@ -1572,11 +1600,7 @@ function AddressList({
         {visible.map((address, index) => (
           <React.Fragment key={index}>
             {index > 0 && ", "}
-            <ReaderAddress
-              address={address}
-              to={readerAddressInput([address])}
-              onComposeTo={onComposeTo}
-            />
+            <ReaderAddress address={address} to={readerAddressInput([address])} />
           </React.Fragment>
         ))}
       </span>
@@ -1603,10 +1627,6 @@ function AddressList({
           </span>
         </Button>
       )}
-      <CopyAddress
-        label={uiText(values.length > 1 ? "复制全部{0}地址" : "复制{0}地址", [label])}
-        getValue={() => readerAddressInput(values)}
-      />
     </div>
   )
 }

@@ -1,4 +1,5 @@
 import type { Contact, ScheduleSendPayload, SendPayload } from "./api-types"
+import { searchCaseFold } from "./text-matcher"
 import {
   formatStoredRecipient,
   isPlausibleRecipient,
@@ -408,6 +409,7 @@ type RankedContact = { contact: Contact; email: string; score: number; position:
 type ContactIndex = {
   groups: ContactGroup[]
   recent: Map<string, RankedContact[]>
+  missing: Set<string>
   previous?: { query: string; matches: ContactGroup[]; emailMatched: boolean }
   completed?: { prefix: string; suffix: string; keys: Set<string> }
 }
@@ -428,12 +430,16 @@ function contactIndex(contacts: Contact[]) {
     )
       return
     const email = mailboxAddressKey(contact.email)
-    const name = mailboxAddressKey(contact.name || "")
+    const name = searchCaseFold(mailboxAddressKey(contact.name || ""))
     const group = byEmail.get(email)
     if (!group) byEmail.set(email, { contact, name, position, email })
     else (group.duplicates ??= []).push({ contact, name, position })
   })
-  const index: ContactIndex = { groups: [...byEmail.values()], recent: new Map() }
+  const index: ContactIndex = {
+    groups: [...byEmail.values()],
+    recent: new Map(),
+    missing: new Set(),
+  }
   contactIndexes.set(contacts, index)
   return index
 }
@@ -456,7 +462,10 @@ export function contactSuggestions(
 ): Contact[] {
   const query = mailboxAddressKey(segment.text)
   if (!query || limit <= 0 || !Array.isArray(contacts)) return []
+  // 姓名统一文本大小写，邮箱匹配和排除仍使用原地址键。
+  const nameQuery = searchCaseFold(query)
   const index = contactIndex(contacts)
+  if (index.missing.has(query)) return []
   const previous = index.previous
   // 已经没有匹配时，继续输入不可能重新命中。保留最短的未命中前缀，
   // 退格和改写后缀也无需重扫通讯录或解析前面已填的地址。
@@ -501,14 +510,14 @@ export function contactSuggestions(
           ? 2
           : Infinity
     if (emailScore !== Infinity) emailMatched = true
-    let score = nameScore(group.name, query, emailScore)
+    let score = nameScore(group.name, nameQuery, emailScore)
     let contact = group.contact
     // 同一地址取最佳显示名。同分同名时按该地址第一次命中的位置稳定排序，
     // 不能让排在前面但没命中的别名把整个组提前。
     let position = group.position
     if (group.duplicates) {
       for (const alias of group.duplicates) {
-        const next = nameScore(alias.name, query, emailScore)
+        const next = nameScore(alias.name, nameQuery, emailScore)
         if (next === Infinity) continue
         if (score === Infinity) position = alias.position
         if (next < score || (next === score && compareContactNames(alias.contact, contact) < 0)) {
@@ -538,6 +547,14 @@ export function contactSuggestions(
     matches.length < index.groups.length && query.length <= 320
       ? { query, matches, emailMatched }
       : undefined
+  // 完整匹配为空与已填地址无关。换收件段再回来时仍可复用，换目录自动隔离。
+  if (!matches.length && query.length <= 32) {
+    if (index.missing.size >= 6) {
+      const oldest = index.missing.values().next().value
+      if (oldest !== undefined) index.missing.delete(oldest)
+    }
+    index.missing.add(query)
+  }
   if (!cacheable) return scored.map((item) => item.contact)
   if (scored.length) {
     // 每个不可变通讯录快照最多保留 16 个命中词，每词至多 12 项。

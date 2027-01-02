@@ -4,6 +4,7 @@ import { Bell, ChevronLeft, ChevronRight, MailCheck } from "lucide-react"
 import { ActionLabel } from "@/components/action-label"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
+import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
 import { ProfileRetryAlert, profileActionIconClassName } from "@/components/profile-fields"
 import { toast } from "@/hooks/use-toast"
 import { api } from "@/lib/api"
@@ -94,14 +95,17 @@ function ShareNotificationList({ generation }: { generation: number }) {
   }
   if (notices.isSuccess && !visible.length && !cursor && !hasNext) return null
   return (
-    <section
+    <Card
+      role="region"
       aria-label={uiText("共享通知")}
-      className="@container/notifications space-y-2 border-y py-4"
+      className="@container/notifications overflow-hidden"
       aria-busy={busy}
     >
-      <div className="flex flex-wrap items-center gap-2 text-sm font-semibold">
-        <Bell aria-hidden="true" className="size-4 text-icon-muted" />
-        {uiText("共享通知")}
+      <CardHeader className="flex-row flex-wrap items-center gap-2 space-y-0">
+        <CardTitle className="flex items-center gap-2">
+          <Bell aria-hidden="true" className="size-4 text-icon-muted" />
+          {uiText("共享通知")}
+        </CardTitle>
         {notices.isSuccess && (
           <Badge role="status" variant="secondary">
             {data?.unreadCount === undefined && !legacy
@@ -121,77 +125,79 @@ function ShareNotificationList({ generation }: { generation: number }) {
             <ActionLabel icon={MailCheck}>{uiText("本页标为已读")}</ActionLabel>
           </Button>
         )}
-      </div>
-      {notices.isPending && (
-        <div role="status" className="text-sm text-muted-foreground">
-          {uiText("加载中...")}
-        </div>
-      )}
-      {notices.isError && (
-        <ProfileRetryAlert
-          className="justify-start text-destructive"
-          aria-busy={notices.isFetching}
-          disabled={busy}
-          onRetry={() => void notices.refetch()}
-        >
-          {uiText("共享通知加载失败")}
-        </ProfileRetryAlert>
-      )}
-      {notices.isSuccess && !visible.length && (
-        <p className="text-sm text-muted-foreground">{uiText("本页已无未读通知")}</p>
-      )}
-      {notices.isSuccess &&
-        visible.map((item) => (
-          <Button
-            key={item.id}
-            type="button"
-            variant="ghost"
+      </CardHeader>
+      <CardContent className="space-y-2">
+        {notices.isPending && (
+          <div role="status" className="text-sm text-muted-foreground">
+            {uiText("加载中...")}
+          </div>
+        )}
+        {notices.isError && (
+          <ProfileRetryAlert
+            className="justify-start text-destructive"
+            aria-busy={notices.isFetching}
             disabled={busy}
-            className="h-auto w-full min-w-0 max-w-full flex-wrap items-start justify-between gap-x-4 gap-y-1 whitespace-normal px-3 py-2 text-left font-normal [&_svg]:text-icon-muted [&_svg]:transition-colors hover:[&_svg]:text-icon-hover focus-visible:[&_svg]:text-icon-hover"
-            onClick={() => markRead([item.id])}
+            onRetry={() => void notices.refetch()}
           >
-            <span className="min-w-0 grow basis-52 wrap-anywhere">
-              <span className="block text-sm font-medium">{item.title}</span>
-              <span className="block text-xs text-muted-foreground">{item.body}</span>
-            </span>
-            <span className="min-w-0 wrap-anywhere text-xs text-muted-foreground">
-              {formatDateTimeFull(item.createdAt, getInitialLanguage())}
-              <span className="flex items-center gap-1.5 text-brand-strong sm:justify-end">
-                <ActionLabel icon={MailCheck}>{uiText("标为已读")}</ActionLabel>
+            {uiText("共享通知加载失败")}
+          </ProfileRetryAlert>
+        )}
+        {notices.isSuccess && !visible.length && (
+          <p className="text-sm text-muted-foreground">{uiText("本页已无未读通知")}</p>
+        )}
+        {notices.isSuccess &&
+          visible.map((item) => (
+            <Button
+              key={item.id}
+              type="button"
+              variant="ghost"
+              disabled={busy}
+              className="h-auto w-full min-w-0 max-w-full flex-wrap items-start justify-between gap-x-4 gap-y-1 whitespace-normal px-3 py-2 text-left font-normal [&_svg]:text-icon-muted [&_svg]:transition-colors hover:[&_svg]:text-icon-hover focus-visible:[&_svg]:text-icon-hover"
+              onClick={() => markRead([item.id])}
+            >
+              <span className="min-w-0 grow basis-52 wrap-anywhere">
+                <span className="block text-sm font-medium">{item.title}</span>
+                <span className="block text-xs text-muted-foreground">{item.body}</span>
               </span>
-            </span>
-          </Button>
-        ))}
-      {(cursor || page > 0 || hasNext) && (
-        <div className="flex min-w-0 max-w-full flex-wrap items-center justify-end gap-2 @max-[14rem]/notifications:justify-between">
-          <Button
-            type="button"
-            size="sm"
-            variant="outline"
-            className={navigationButtonClassName}
-            aria-label={uiText("上一页通知")}
-            title={uiText("上一页通知")}
-            disabled={writing || (!cursor && !page)}
-            onClick={() => (cursor ? setCursors(cursors.slice(0, -1)) : setLegacyPage(page - 1))}
-          >
-            <ActionLabel icon={ChevronLeft}>{uiText("上一页通知")}</ActionLabel>
-          </Button>
-          <Button
-            type="button"
-            size="sm"
-            variant="outline"
-            className={navigationButtonClassName}
-            aria-label={uiText("下一页通知")}
-            title={uiText("下一页通知")}
-            disabled={busy || !notices.isSuccess || !hasNext}
-            onClick={() =>
-              legacy ? setLegacyPage(page + 1) : next && setCursors([...cursors, next])
-            }
-          >
-            <ActionLabel icon={ChevronRight}>{uiText("下一页通知")}</ActionLabel>
-          </Button>
-        </div>
-      )}
-    </section>
+              <span className="min-w-0 wrap-anywhere text-xs text-muted-foreground">
+                {formatDateTimeFull(item.createdAt, getInitialLanguage())}
+                <span className="flex items-center gap-1.5 text-brand-strong sm:justify-end">
+                  <ActionLabel icon={MailCheck}>{uiText("标为已读")}</ActionLabel>
+                </span>
+              </span>
+            </Button>
+          ))}
+        {(cursor || page > 0 || hasNext) && (
+          <div className="flex min-w-0 max-w-full flex-wrap items-center justify-end gap-2 @max-[14rem]/notifications:justify-between">
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              className={navigationButtonClassName}
+              aria-label={uiText("上一页通知")}
+              title={uiText("上一页通知")}
+              disabled={writing || (!cursor && !page)}
+              onClick={() => (cursor ? setCursors(cursors.slice(0, -1)) : setLegacyPage(page - 1))}
+            >
+              <ActionLabel icon={ChevronLeft}>{uiText("上一页通知")}</ActionLabel>
+            </Button>
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              className={navigationButtonClassName}
+              aria-label={uiText("下一页通知")}
+              title={uiText("下一页通知")}
+              disabled={busy || !notices.isSuccess || !hasNext}
+              onClick={() =>
+                legacy ? setLegacyPage(page + 1) : next && setCursors([...cursors, next])
+              }
+            >
+              <ActionLabel icon={ChevronRight}>{uiText("下一页通知")}</ActionLabel>
+            </Button>
+          </div>
+        )}
+      </CardContent>
+    </Card>
   )
 }

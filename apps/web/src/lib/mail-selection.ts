@@ -187,7 +187,8 @@ export async function submitMailDeletion(
 }
 
 export type MailReadAction =
-  { mailboxId: string; folder: string } | { ids: string[]; externalAccountId?: string }
+  | { mailboxId: string; folder: string }
+  | { ids: string[]; externalAccountId?: string; mailboxId?: string }
 
 // read-all 只接受具体邮箱和文件夹。搜索、星标、附件和聚合视图必须固定当前页的 ID。
 // 只有未读筛选与整文件夹已读等价，沿用原来的跨页确认。
@@ -226,7 +227,7 @@ export function planMailRead({
     ...new Set(rows.filter((row) => row.isRead === false && row.id).map((row) => row.id)),
   ]
   if (!ids.length) return
-  return view === "external" ? { ids, externalAccountId } : { ids }
+  return view === "external" ? { ids, externalAccountId } : aggregate ? { ids } : { ids, mailboxId }
 }
 
 // 当前页至多 50 封，低于批量接口的 200 封上限。missing 未实际写入，不能计入成功。
@@ -235,12 +236,12 @@ export async function markMailPageRead(
   request: (ids: string[], action: "read", externalAccountId?: string) => Promise<BulkReceipt>,
   externalAccountId?: string
 ) {
-  if (!ids.length) return { count: 0, remaining: 0 }
+  if (!ids.length) return { count: 0, remaining: 0, missing: 0 }
   const result = await request(ids, "read", externalAccountId)
   if (!matchesBulkReceipt(ids, result)) {
     throw new Error("无法确认批量操作结果，请刷新列表后核对。")
   }
-  return { count: result.updated, remaining: result.failed.length + result.missing.length }
+  return { count: result.updated, remaining: result.failed.length, missing: result.missing.length }
 }
 
 export type MailReaderAnchor = { scope: object; id: string; order: string[] }

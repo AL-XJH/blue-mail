@@ -76,13 +76,13 @@ func deliveryQueueTimeBound(raw string) (string, error) {
 }
 
 // 按已尝试次数筛选，包含两端。显式的 0 可以单独查出还没尝试过的任务。
-// column 只由调用方传入固定列名，所有请求值均绑定为整数。
+// column 只由调用方传入固定列名，数值须能绑定到各数据库共用的 INTEGER 列。
 func deliveryAttemptFilter(params url.Values, column string) (string, []any, error) {
 	var clause string
 	var args []any
 	var lower uint64
 	if raw := strings.TrimSpace(params.Get("minAttempts")); raw != "" {
-		n, err := strconv.ParseUint(raw, 10, 63)
+		n, err := strconv.ParseUint(raw, 10, 31)
 		if err != nil {
 			return "", nil, errors.New("invalid minAttempts")
 		}
@@ -91,7 +91,7 @@ func deliveryAttemptFilter(params url.Values, column string) (string, []any, err
 		args = append(args, int64(n))
 	}
 	if raw := strings.TrimSpace(params.Get("maxAttempts")); raw != "" {
-		n, err := strconv.ParseUint(raw, 10, 63)
+		n, err := strconv.ParseUint(raw, 10, 31)
 		if err != nil || n < lower {
 			return "", nil, errors.New("invalid maxAttempts")
 		}

@@ -256,7 +256,9 @@ export function RecipientReview({
   const [limit, setLimit] = React.useState(50)
   const [query, setQuery] = React.useState("")
   const [duplicatesOnly, setDuplicatesOnly] = React.useState(false)
+  const toggleRef = React.useRef<HTMLButtonElement>(null)
   const searchRef = React.useRef<HTMLInputElement>(null)
+  const pendingFilterFocus = React.useRef(false)
   const resultsRef = React.useRef<HTMLDivElement>(null)
   // 筛选时回到顶部，保留仍可见的行和按钮。展开更多时保持滚动位置。
   React.useLayoutEffect(() => {
@@ -280,9 +282,20 @@ export function RecipientReview({
     () => filterReviewedRecipients(items, query, duplicatesOnly),
     [items, query, duplicatesOnly]
   )
+  const showFilters = open && (items.length >= 6 || duplicates > 0 || !!query || duplicatesOnly)
+  React.useLayoutEffect(() => {
+    if (!pendingFilterFocus.current) return
+    pendingFilterFocus.current = false
+    ;(showFilters ? searchRef.current : toggleRef.current)?.focus({ preventScroll: true })
+  }, [showFilters, query, duplicatesOnly])
+  function clearFilter() {
+    pendingFilterFocus.current = true
+    updateFilter("", false)
+  }
   return (
     <div className="@container min-w-0 shrink-0 border-b border-border/70 bg-muted/35 px-3 py-1 text-xs sm:px-6">
       <Button
+        ref={toggleRef}
         type="button"
         variant="ghost"
         size="sm"
@@ -315,7 +328,7 @@ export function RecipientReview({
           </span>
         )}
       </Button>
-      {open && (items.length >= 6 || duplicates > 0 || query || duplicatesOnly) && (
+      {showFilters && (
         <div className="flex flex-wrap items-center gap-1.5 py-1.5">
           <div className="group/search relative min-w-0 flex-1 basis-full @md:basis-44">
             <Search
@@ -340,7 +353,7 @@ export function RecipientReview({
                 if (event.key === "Escape" && (query || duplicatesOnly)) {
                   event.preventDefault()
                   event.stopPropagation()
-                  updateFilter("", false)
+                  clearFilter()
                 }
               }}
             />
@@ -374,10 +387,7 @@ export function RecipientReview({
               size="sm"
               variant="ghost"
               className={cn("ml-auto min-w-0 max-w-full px-2", toolbarIconClass)}
-              onClick={() => {
-                updateFilter("", false)
-                searchRef.current?.focus()
-              }}
+              onClick={clearFilter}
             >
               <ActionLabel icon={X}>{uiText("清除筛选")}</ActionLabel>
             </Button>

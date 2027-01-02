@@ -44,7 +44,7 @@ class BackupResumeTest(unittest.TestCase):
             for m in mounts
         ]}
         self.config = {"services": {"blue-mail": self.service}}
-        self.source = {"Image": "sha256:" + "1" * 64, "Mounts": mounts,
+        self.source = {"Id": "backup-resume-test", "Image": "sha256:" + "1" * 64, "Mounts": mounts,
                        "Config": {"Image": "blue-mail:test", "Env": []}}
         self.running = True
         self.starts = 0
@@ -88,7 +88,9 @@ class BackupResumeTest(unittest.TestCase):
                 raise self.backup.Failure("start failed")
             self.running = self.failure != "not-running"
             (self.app / "data/blue-mail.db").write_bytes(b"database-after-resume")
-            (self.app / "mail/message").write_bytes(b"mail-after-resume")
+            mail = next(Path(m["Source"]) for m in self.source["Mounts"]
+                        if m["Destination"] == "/var/mail/vhosts")
+            (mail / "message").write_bytes(b"mail-after-resume")
             return ""
         self.fail(f"unexpected simulated Docker command: {args}")
 
@@ -128,6 +130,7 @@ class BackupResumeTest(unittest.TestCase):
                 return real_flock(file, operation)
 
             stack.enter_context(mock.patch.object(self.backup.fcntl, "flock", flock))
+            stack.enter_context(mock.patch.object(self.backup, "SOURCE_LOCK_DIR", self.root / "locks"))
             stack.enter_context(mock.patch.dict(os.environ, {
                 "CONTAINER": "backup-resume-test", "KEEP_DAYS": "14"}, clear=True))
             stack.enter_context(mock.patch.object(self.backup, "run", self.docker_run))
@@ -160,6 +163,25 @@ class BackupResumeTest(unittest.TestCase):
                                    ("data/redis/dump.rdb", b"redis-snapshot")):
                 self.assertEqual(archive.extractfile("root/" + name).read(), expected)
         self.assertFalse(list(self.output.glob(".incomplete-*")))
+
+    def test_source_lock_is_held_through_normal_and_cleanup_resume(self):
+        original_run = self.docker_run
+
+        def run(args, **kwargs):
+            if args[1] == "start":
+                path = self.root / "locks/blue-mail-backup-backup-resume-test.lock"
+                with path.open("a") as contender:
+                    with self.assertRaises(BlockingIOError):
+                        self.backup.fcntl.flock(contender, self.backup.fcntl.LOCK_EX | self.backup.fcntl.LOCK_NB)
+            return original_run(args, **kwargs)
+
+        self.failure = "start"
+        with mock.patch.object(self, "docker_run", side_effect=run):
+            with self.assertRaisesRegex(self.backup.Failure, "start failed"):
+                self.make_backup()
+        self.assertEqual(self.starts, 2)
+        self.assertTrue(self.running)
+        self.assert_no_set()
 
     def test_checksum_failure_keeps_source_running_and_removes_incomplete_set(self):
         for failure, message in (("hash", "hash failed"), ("verify", "SHA256 mismatch")):
@@ -200,6 +222,63 @@ class BackupResumeTest(unittest.TestCase):
         self.assertEqual(self.starts, 1)
         self.assertEqual(self.hashes, [])
         self.assert_no_set()
+
+    def assert_nested_mounts_share_restored_files(self, parent_first):
+        store = self.root / "store"
+        store.mkdir()
+        (self.app / "mail").rename(store / "mail")
+        (store / "metadata.ini").write_text("local fixture\n")
+        for mount in self.source["Mounts"]:
+            if mount["Destination"] == "/var/mail/vhosts":
+                mount["Source"] = str(store / "mail")
+        for mount in self.service["volumes"]:
+            if mount["target"] == "/var/mail/vhosts":
+                mount["source"] = str(store / "mail")
+        self.source["Mounts"].append({"Type": "bind", "Source": str(store), "Destination": "/store"})
+        parent = {"type": "bind", "source": str(store), "target": "/store"}
+        self.service["volumes"].insert(0 if parent_first else len(self.service["volumes"]), parent)
+        self.config["configs"] = {"metadata": {"file": str(store / "metadata.ini")}}
+        self.make_backup()
+        target, = self.output.glob("20*")
+        manifest = self.real_verify(target)
+        paths = manifest["paths"]
+        self.assertEqual(paths[str(store / "mail")], paths[str(store)] + "/mail")
+        self.assertEqual(paths[str(store / "metadata.ini")], paths[str(store)] + "/metadata.ini")
+        with tarfile.open(target / "runtime.tar.gz") as archive:
+            copies = [entry for entry in archive.getmembers() if entry.name.endswith("/mail/message") or
+                      (entry.isfile() and entry.name.endswith("/message"))]
+            self.assertEqual(len(copies), 1)
+            self.assertEqual(archive.extractfile(copies[0]).read(), b"mail-before-resume")
+
+        restored = self.root / "restored"
+
+        def docker_restore(args, **kwargs):
+            if args == ["docker", "ps", "-q"]:
+                return ""
+            if args[:2] == ["docker", "compose"] and args[-2:] == ["config", "--quiet"]:
+                return ""
+            self.fail(f"unexpected simulated restore command: {args}")
+
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(mock.patch.object(self.backup, "run", docker_restore))
+            stack.enter_context(mock.patch.object(self.backup, "worker"))
+            stack.enter_context(mock.patch.object(self.backup, "recovery_image", return_value="local-test-image"))
+            stack.enter_context(mock.patch.object(self.backup, "check_config", side_effect=lambda cfg: cfg["services"]["blue-mail"]))
+            stack.enter_context(mock.patch.object(self.backup.os, "chown"))
+            stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
+            self.backup.restore(target, restored)
+        config = json.loads((restored / "docker-compose.restore.json").read_text())
+        sources = {m["target"]: Path(m["source"]) for m in config["services"]["blue-mail"]["volumes"]}
+        self.assertEqual(sources["/var/mail/vhosts"], sources["/store"] / "mail")
+        self.assertEqual(Path(config["configs"]["metadata"]["file"]), sources["/store"] / "metadata.ini")
+        (sources["/store"] / "mail/message").write_bytes(b"new-mail-after-restore")
+        self.assertEqual((sources["/var/mail/vhosts"] / "message").read_bytes(), b"new-mail-after-restore")
+
+    def test_nested_external_mounts_parent_first(self):
+        self.assert_nested_mounts_share_restored_files(parent_first=True)
+
+    def test_nested_external_mounts_child_first(self):
+        self.assert_nested_mounts_share_restored_files(parent_first=False)
 
 
 if __name__ == "__main__":

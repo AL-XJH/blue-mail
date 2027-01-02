@@ -903,7 +903,7 @@ Administrators with `admin.settings.view` can inspect the unified delivery queue
 
 具有 `admin.settings.view` 权限的管理员可通过 `GET /api/admin/delivery-queue` 查看统一投递队列。支持 `queueType=send|webhook|telegram`、`status=pending|failed|delivered|canceled`、从 1 开始的 `page` 和 1-100 的 `limit` 参数。响应只包含任务元数据、尝试次数、时间戳和脱敏后的短错误信息，不会返回邮件 MIME、Webhook payload、Telegram 内容或任何凭据。
 
-分页默认 `page=1`、`limit=50`，返回 `{items,page,limit,totalCount,hasMore,truncated}`。还可按 `queueId`、`source`（`webmail/submission/open_api/rule_forward/forward_verification`，仅发信项）、`retryState`（`all/scheduled/terminal`）、`deliveryState`（`all/ready/backoff/in_flight/recovery_pending`）、`hasSmtpRejections/inFlight`（`true/false`）筛选。`updatedFrom` 含起点，`updatedBefore` 不含终点，接受 RFC 3339 或 UTC 日期。`minAttempts/maxAttempts` 为含边界的非负整数。
+分页默认 `page=1`、`limit=50`，返回 `{items,page,limit,totalCount,hasMore,truncated}`。还可按 `queueId`、`source`（`webmail/submission/open_api/rule_forward/forward_verification`，仅发信项）、`retryState`（`all/scheduled/terminal`）、`deliveryState`（`all/ready/backoff/in_flight/recovery_pending`）、`hasSmtpRejections/inFlight`（`true/false`）筛选。`updatedFrom` 含起点，`updatedBefore` 不含终点，接受 RFC 3339 或 UTC 日期。`minAttempts/maxAttempts` 为含边界的非负整数，各自范围为 0–2147483647，且上限不得小于下限；越界返回 400。
 
 Retry and cancellation require `admin.settings.update`: `POST /api/admin/delivery-queue/{queueType}/{id}/retry` retries an eligible failed task, while `DELETE /api/admin/delivery-queue/{queueType}/{id}` cancels/cleans an undelivered task. Both operations use state and lease conditions, so delivered or concurrently claimed tasks are rejected.
 
@@ -912,3 +912,5 @@ Retry and cancellation require `admin.settings.update`: `POST /api/admin/deliver
 ## 域名统一收件
 
 新增 /domains/{id}/collection 读写、/domain-collection-targets 候选邮箱和 /local-delivery-jobs 本地投递诊断接口。仅超级管理员加域名权限及相应 domains:read / domains:write scope 可调用。目标允许站内跨域，固定保留原件；目标生命周期变更受 409 引用保护。请求、响应、生产投递语义和迁移步骤见 [统一收件说明](DOMAIN_COLLECTION.md)。
+
+`GET /api/open/v1/local-delivery-jobs`、兼容路径 `/api/open/local-delivery-jobs` 和管理端 `/api/admin/local-delivery-jobs` 的 `minAttempts/maxAttempts` 同样采用含边界的 0–2147483647 范围；上限小于下限或任一值越界均返回 400。

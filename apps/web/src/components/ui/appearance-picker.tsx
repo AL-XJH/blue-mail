@@ -1,7 +1,13 @@
 import * as React from "react"
 import { Palette } from "lucide-react"
 import { Button } from "@/components/ui/button"
-import { Dialog, DialogTrigger } from "@/components/ui/dialog"
+import {
+  Dialog,
+  DialogContent,
+  DialogHeader,
+  DialogTitle,
+  DialogTrigger,
+} from "@/components/ui/dialog"
 import { uiText, useLanguage } from "@/lib/language"
 import { createDialogModule } from "@/lib/dialog-module"
 import { getThemePreferences, syncThemePreferences, watchAppearance } from "@/lib/theme"
@@ -11,7 +17,13 @@ const AppearancePickerContent = createDialogModule(
   "主题外观"
 )
 
-export function AppearancePicker({ trigger }: { trigger?: React.ReactElement }) {
+export function AppearancePicker({
+  trigger,
+  fallbackTrigger,
+}: {
+  trigger?: React.ReactElement
+  fallbackTrigger?: React.ReactElement
+}) {
   useLanguage()
   const [preferences, setPreferences] = React.useReducer(
     reconcilePreferences,
@@ -27,22 +39,35 @@ export function AppearancePicker({ trigger }: { trigger?: React.ReactElement }) 
   }
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogTrigger asChild>
-        {trigger ?? (
-          <Button
-            type="button"
-            variant="outline"
-            className="group/appearance min-w-0 max-w-full shrink-0 px-2.5 sm:px-4"
-          >
-            <Palette
-              aria-hidden="true"
-              className="text-icon-muted transition-colors group-hover/appearance:text-icon-hover group-focus-visible/appearance:text-icon-hover group-data-[state=open]/appearance:text-icon-selected"
-            />
-            <span className="truncate">{uiText("主题外观")}</span>
-          </Button>
-        )}
-      </DialogTrigger>
-      <React.Suspense fallback={null}>
+      <React.Suspense fallback={<DialogTrigger asChild>{fallbackTrigger}</DialogTrigger>}>
+        <DialogTrigger asChild>
+          {trigger ?? (
+            <Button
+              type="button"
+              variant="outline"
+              className="group/appearance min-w-0 max-w-full shrink-0 px-2.5 sm:px-4"
+            >
+              <Palette
+                aria-hidden="true"
+                className="text-icon-muted transition-colors group-hover/appearance:text-icon-hover group-focus-visible/appearance:text-icon-hover group-data-[state=open]/appearance:text-icon-selected"
+              />
+              <span className="truncate">{uiText("主题外观")}</span>
+            </Button>
+          )}
+        </DialogTrigger>
+      </React.Suspense>
+      <React.Suspense
+        fallback={
+          <DialogContent aria-describedby={undefined} aria-busy="true">
+            <DialogHeader>
+              <DialogTitle>{uiText("主题外观")}</DialogTitle>
+            </DialogHeader>
+            <p role="status" className="text-sm text-muted-foreground">
+              {uiText("加载中...")}
+            </p>
+          </DialogContent>
+        }
+      >
         {requested && (
           <AppearancePickerContent
             preferences={preferences}

@@ -6,7 +6,10 @@ import { uiText, useLanguage } from "@/lib/language"
 import { errorMessage } from "@/lib/ui-errors"
 import { formatBytes, formatDateTime } from "@/lib/utils"
 import { AdminRetryButton, Empty, ListSkeleton } from "@/components/admin-fields"
-import { BackupRestoreDialog } from "@/components/backup-restore-dialog"
+import {
+  BackupRestoreDialog,
+  type RestoreCapabilityStatus,
+} from "@/components/backup-restore-dialog"
 import { Button } from "@/components/ui/button"
 
 export function BackupDiscoveryResults({
@@ -15,6 +18,7 @@ export function BackupDiscoveryResults({
   destinations,
   revision,
   restoreAvailable,
+  capability,
   restoreMaxBytes,
   onRestored,
 }: {
@@ -23,6 +27,7 @@ export function BackupDiscoveryResults({
   destinations: BackupDestination[]
   revision: string
   restoreAvailable: boolean
+  capability?: RestoreCapabilityStatus
   restoreMaxBytes: number
   onRestored: (job: BackupUploadJob) => void
 }) {
@@ -109,6 +114,7 @@ export function BackupDiscoveryResults({
             destinations={destinations}
             revision={revision}
             available={restoreAvailable}
+            capability={capability}
             onCreated={onRestored}
           />
         </div>

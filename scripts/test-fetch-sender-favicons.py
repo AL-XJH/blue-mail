@@ -7,6 +7,7 @@ import json
 from pathlib import Path
 import sys
 import tempfile
+import tracemalloc
 import unittest
 from unittest.mock import Mock, patch
 
@@ -170,6 +171,61 @@ class FaviconOutputTest(unittest.TestCase):
                          {"example.test": "fav-example-test"})
         self.assertEqual(self.asset_contents(), {"fav-example-test.svg": SVG})
 
+    def test_successful_icons_do_not_accumulate_in_memory(self):
+        domains = [f"brand{i:03}.test" for i in range(96)]
+        self.domains.write_text(json.dumps(domains))
+        serial = iter(range(len(domains)))
+
+        def generate_icon():
+            number = next(serial)
+            self.fetched_icon = ("svg", SVG + bytes([number]) * (128 << 10))
+
+        self.on_fetch = generate_icon
+        tracemalloc.start()
+        try:
+            error = self.invoke()
+            _, peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+        self.assertIsNone(error, repr(error))
+        self.assertLess(peak, 4 << 20, f"retained icon payloads peaked at {peak} bytes")
+        mapping = json.loads(self.output.read_text())
+        self.assertEqual(len(mapping), len(domains))
+        for number, domain in enumerate(domains):
+            self.assertEqual((self.assets / f"{mapping[domain]}.svg").read_bytes(),
+                             SVG + bytes([number]) * (128 << 10))
+        self.assertFalse(list(self.root.glob(".favicon-fetch-*")))
+
+    def test_shared_icons_are_dropped_before_publication(self):
+        domains = [f"shared{i:02}.test" for i in range(26)] + ["unique.test"]
+        self.domains.write_text(json.dumps(domains))
+        self.fetched_icons = {"unique.test": ("png", b"unique icon")}
+        self.assertIsNone(self.invoke())
+        self.assertEqual(json.loads(self.output.read_text()), {"unique.test": "fav-unique-test"})
+        self.assertEqual((self.assets / "fav-unique-test.png").read_bytes(), b"unique icon")
+        self.assertEqual(json.loads(Path(str(self.output) + ".shared-dropped.json").read_text()), domains[:-1])
+        self.assertFalse(any(self.assets.glob("fav-shared*")))
+        self.assertFalse(list(self.root.glob(".favicon-fetch-*")))
+
+    def test_failed_staging_preserves_published_assets_and_cleans_files(self):
+        previous = '{"previous.test": "previous-icon"}'
+        self.output.write_text(previous)
+        original = Path.write_bytes
+
+        def fail_staged_payload(path, data):
+            if path.parent.name.startswith(".favicon-fetch-"):
+                original(path, data[:8])
+                raise OSError(errno.ENOSPC, "injected staging write failure")
+            return original(path, data)
+
+        with patch.object(Path, "write_bytes", fail_staged_payload):
+            error = self.invoke()
+        self.assertIsInstance(error, OSError)
+        self.assertEqual(error.errno, errno.ENOSPC)
+        self.assertEqual(self.output.read_text(), previous)
+        self.assertEqual(self.asset_contents(), self.before_assets)
+        self.assertFalse(list(self.root.glob(".favicon-fetch-*")))
+
     def test_unwritable_manifest_directory_aborts_before_fetch(self):
         previous = '{"previous.test": "previous-icon"}'
         self.output.write_text(previous, encoding="utf-8")
@@ -316,6 +372,69 @@ class FaviconOutputTest(unittest.TestCase):
                 self.assertEqual(self.asset_contents(), {target.name: payload})
                 self.assertEqual(json.loads(self.output.read_text()),
                                  {"example.test": "fav-example-test"})
+
+
+class FaviconReadTest(unittest.TestCase):
+    class Response:
+        def __init__(self, payload=b"", fail=False):
+            self.payload = payload
+            self.fail = fail
+            self.status_code = 200
+            self.headers = {}
+            self.closed = False
+            self.read = 0
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            self.closed = True
+
+        def iter_content(self, chunk_size):
+            for offset in range(0, len(self.payload), chunk_size):
+                chunk = self.payload[offset:offset + chunk_size]
+                self.read += len(chunk)
+                yield chunk
+                if self.fail:
+                    raise OSError("injected response read failure")
+
+        @property
+        def content(self):
+            raise AssertionError("response was buffered in full")
+
+    def test_vector_reads_only_the_existing_prefix_limit_and_closes(self):
+        response = self.Response(SVG + b" " * 3_000_000)
+        with patch.object(fetcher.requests, "get", return_value=response) as get:
+            self.assertEqual(fetcher.fetch_vector("example.test"), response.payload[:2_000_000])
+        self.assertTrue(get.call_args.kwargs["stream"])
+        self.assertTrue(response.closed)
+        self.assertLessEqual(response.read, 2_000_000 + (64 << 10))
+
+    def test_response_failure_and_skipped_vector_are_closed(self):
+        for status, headers, fail in [(503, {}, False), (200, {"x-icon-fallback": "true"}, False), (200, {}, True)]:
+            with self.subTest(status=status, headers=headers, fail=fail):
+                response = self.Response(b"x" * 100_000, fail=fail)
+                response.status_code, response.headers = status, headers
+                with patch.object(fetcher.requests, "get", return_value=response):
+                    self.assertIsNone(fetcher.fetch_vector("example.test"))
+                self.assertTrue(response.closed)
+
+    def test_raster_reads_a_prefix_and_closes_on_success_or_read_failure(self):
+        encoded = io.BytesIO()
+        fetcher.Image.new("RGBA", (128, 128), (12, 34, 56, 255)).save(encoded, format="PNG")
+        for fail in (False, True):
+            with self.subTest(fail=fail):
+                response = self.Response(encoded.getvalue() + b" " * 3_000_000, fail=fail)
+                with patch.object(fetcher, "raster_sources", return_value=["https://example.test/icon"]), \
+                        patch.object(fetcher.requests, "get", return_value=response):
+                    result = fetcher.fetch_raster("example.test", 32)
+                if fail:
+                    self.assertIsNone(result)
+                else:
+                    self.assertEqual(result[0], 128)
+                    self.assertEqual(fetcher.Image.open(io.BytesIO(result[1])).size, (128, 128))
+                self.assertTrue(response.closed)
+                self.assertLessEqual(response.read, 2_000_000 + (64 << 10))
 
 
 if __name__ == "__main__":

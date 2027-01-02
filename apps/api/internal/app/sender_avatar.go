@@ -744,47 +744,6 @@ type senderLogoCacheEntry struct {
 	etag        string
 }
 
-// 品牌图标在两次部署之间是静态文件。按路径缓存清洗后的字节和 ETag，
-// 每次请求只校验文件身份、大小和修改时间；304 因而不必重新读盘、解析 SVG 和哈希。
-var senderLogoCache = struct {
-	mu      sync.Mutex
-	entries map[string]senderLogoCacheEntry
-}{entries: map[string]senderLogoCacheEntry{}}
-
-func loadSenderLogoCache(path string, info os.FileInfo) (senderLogoCacheEntry, bool) {
-	senderLogoCache.mu.Lock()
-	defer senderLogoCache.mu.Unlock()
-	entry, ok := senderLogoCache.entries[path]
-	if !ok {
-		return senderLogoCacheEntry{}, false
-	}
-	if !os.SameFile(entry.info, info) || entry.info.Size() != info.Size() || !entry.info.ModTime().Equal(info.ModTime()) {
-		delete(senderLogoCache.entries, path)
-		return senderLogoCacheEntry{}, false
-	}
-	return entry, true
-}
-
-func storeSenderLogoCache(path string, entry senderLogoCacheEntry) {
-	senderLogoCache.mu.Lock()
-	senderLogoCache.entries[path] = entry
-	senderLogoCache.mu.Unlock()
-}
-
-func removeSenderLogoCache(path string) {
-	senderLogoCache.mu.Lock()
-	delete(senderLogoCache.entries, path)
-	senderLogoCache.mu.Unlock()
-}
-
-// clearSenderLogoCache drops every cached entry. 图标包整批替换后 mtime 可能
-// 与旧文件相同（tar 保留源文件时间），只靠 stat 校验会继续发旧字节。
-func clearSenderLogoCache() {
-	senderLogoCache.mu.Lock()
-	senderLogoCache.entries = make(map[string]senderLogoCacheEntry)
-	senderLogoCache.mu.Unlock()
-}
-
 func senderLogoETagMatches(ifNoneMatch []string, etag string) bool {
 	target := strings.TrimPrefix(strings.TrimSpace(etag), "W/")
 	for _, header := range ifNoneMatch {

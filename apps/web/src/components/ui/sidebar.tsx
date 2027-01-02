@@ -479,7 +479,7 @@ const SidebarContent = React.forwardRef<HTMLDivElement, React.ComponentProps<"di
         ref={ref}
         data-sidebar="content"
         className={cn(
-          "flex min-h-0 flex-1 flex-col overflow-x-hidden overflow-y-auto px-1 py-2 [scrollbar-gutter:stable] group-data-[collapsible=icon]:gap-1 group-data-[collapsible=icon]:px-0 group-data-[collapsible=icon]:[scrollbar-gutter:stable_both-edges]",
+          "flex min-h-0 flex-1 flex-col overflow-x-hidden overflow-y-auto px-1 py-2 [scrollbar-gutter:stable_both-edges] group-data-[collapsible=icon]:gap-1 group-data-[collapsible=icon]:px-0",
           className
         )}
         {...props}

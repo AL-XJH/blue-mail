@@ -1,6 +1,7 @@
 import { uiText, useLanguage as useUiLanguage } from "@/lib/language"
 import * as React from "react"
 import { isComposing } from "@/lib/utils"
+import { searchCaseFold } from "@/lib/text-matcher"
 import { Check, Copy, PencilLine, Plus, Save, Trash2, X } from "lucide-react"
 import type { Mailbox, MailSignature, SignaturePayload } from "@/lib/api"
 import {
@@ -98,6 +99,8 @@ export default function SignaturesSection({
 
   const [search, setSearch] = React.useState("")
   const [page, setPage] = React.useState(1)
+  const searchInput = React.useRef<HTMLInputElement>(null)
+  const editorTrigger = React.useRef<HTMLButtonElement | null>(null)
   const addresses = React.useMemo(
     () => new Map(mailboxes.map((m) => [m.id, m.address])),
     [mailboxes]
@@ -108,12 +111,12 @@ export default function SignaturesSection({
         const mailbox = item.mailboxId
           ? addresses.get(item.mailboxId) || uiText("未知邮箱")
           : uiText("全局签名")
-        return { item, mailbox, text: [item.name, mailbox, item.content].join(" ").toLowerCase() }
+        return { item, mailbox, text: searchCaseFold([item.name, mailbox, item.content].join(" ")) }
       }),
     [items, addresses]
   )
   const matches = React.useMemo(() => {
-    const query = search.trim().toLowerCase()
+    const query = searchCaseFold(search.trim())
     if (!query) return rows
     const terms = query.split(/\s+/)
     return rows.filter(({ text }) => terms.every((term) => text.includes(term)))
@@ -147,7 +150,8 @@ export default function SignaturesSection({
     mailboxId: string
     isDefault: boolean
   } | null>(null)
-  function openEditor(original: SignatureEditor) {
+  function openEditor(original: SignatureEditor, trigger: HTMLButtonElement) {
+    editorTrigger.current = trigger
     setEditor({ original, mailboxId: original.mailboxId, isDefault: original.isDefault })
   }
   const editing = editor?.original
@@ -312,6 +316,7 @@ export default function SignaturesSection({
             </span>
           </div>
           <Input
+            ref={searchInput}
             type="search"
             value={search}
             aria-label={uiText("搜索签名")}
@@ -405,7 +410,9 @@ export default function SignaturesSection({
                         disabled={pending}
                         aria-label={uiText("创建签名副本 {0}", [item.name])}
                         title={uiText("创建副本")}
-                        onClick={() => openEditor(signatureCopy(item, items))}
+                        onClick={(event) =>
+                          openEditor(signatureCopy(item, items), event.currentTarget)
+                        }
                       >
                         <Copy aria-hidden="true" />
                       </Button>
@@ -416,7 +423,7 @@ export default function SignaturesSection({
                         disabled={pending}
                         aria-label={uiText("编辑签名 {0}", [item.name])}
                         data-signature-edit
-                        onClick={() => openEditor(item)}
+                        onClick={(event) => openEditor(item, event.currentTarget)}
                       >
                         <PencilLine aria-hidden="true" />
                       </Button>
@@ -450,6 +457,13 @@ export default function SignaturesSection({
         <DialogContent
           closeDisabled={pending}
           aria-describedby={undefined}
+          onCloseAutoFocus={(event) => {
+            event.preventDefault()
+            const trigger = editorTrigger.current
+            editorTrigger.current = null
+            const target = trigger?.isConnected && !trigger.disabled ? trigger : searchInput.current
+            target?.focus({ preventScroll: true })
+          }}
           onCompositionStartCapture={() => {
             composing.current = true
           }}

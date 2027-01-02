@@ -1,4 +1,3 @@
-import { Suspense } from "react"
 import { LogOut, Palette, PanelLeftClose, PanelLeftOpen } from "lucide-react"
 import { AppearancePicker } from "@/components/ui/appearance-picker"
 import { SidebarMenuButton } from "@/components/ui/sidebar"
@@ -21,9 +20,10 @@ export function SidebarAppearance({ collapsed }: { collapsed: boolean }) {
   )
 
   return (
-    <Suspense fallback={<AppearancePicker trigger={appearanceTrigger(false)} />}>
-      <AppearancePicker trigger={appearanceTrigger(collapsed)} />
-    </Suspense>
+    <AppearancePicker
+      trigger={appearanceTrigger(collapsed)}
+      fallbackTrigger={appearanceTrigger(false)}
+    />
   )
 }
 

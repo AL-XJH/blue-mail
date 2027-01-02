@@ -13,6 +13,8 @@ type imapMetadata struct {
 	ModSeq int64
 }
 
+const folderUIDValidityIndex = "idx_folders_uid_validity ON folders(uid_validity)"
+
 func (a *App) migrateIMAPMetadata(ctx context.Context) error {
 	if err := a.ensureTableColumn(ctx, "folders", "uid_validity", `ALTER TABLE folders ADD COLUMN uid_validity INTEGER NOT NULL DEFAULT 0`); err != nil {
 		return err
@@ -21,6 +23,9 @@ func (a *App) migrateIMAPMetadata(ctx context.Context) error {
 		return err
 	}
 	if err := a.ensureTableColumn(ctx, "folders", "highest_modseq", `ALTER TABLE folders ADD COLUMN highest_modseq INTEGER NOT NULL DEFAULT 1`); err != nil {
+		return err
+	}
+	if _, err := a.db.ExecContext(ctx, "CREATE INDEX IF NOT EXISTS "+folderUIDValidityIndex); err != nil {
 		return err
 	}
 	if err := a.ensureTableColumn(ctx, "messages", "imap_uid", `ALTER TABLE messages ADD COLUMN imap_uid INTEGER NOT NULL DEFAULT 0`); err != nil {

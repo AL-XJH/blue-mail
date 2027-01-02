@@ -98,13 +98,15 @@ type translateAIMessage struct {
 	Content string `json:"content"`
 }
 
+type translateAIChatChoice struct {
+	Message      translateAIMessage `json:"message"`
+	Delta        translateAIMessage `json:"delta"`
+	FinishReason string             `json:"finish_reason"`
+}
+
 type translateAIChatResponse struct {
-	Choices []struct {
-		Message      translateAIMessage `json:"message"`
-		Delta        translateAIMessage `json:"delta"`
-		FinishReason string             `json:"finish_reason"`
-	} `json:"choices"`
-	Error *struct {
+	Choices []translateAIChatChoice `json:"choices"`
+	Error   *struct {
 		Message string `json:"message"`
 	} `json:"error"`
 }
@@ -319,9 +321,14 @@ func readTranslateAIChatLine(reader *bufio.Reader, skipLF *bool) ([]byte, error)
 func parseTranslateAIChatContent(body io.Reader) (string, error) {
 	reader := bufio.NewReader(body)
 	var text strings.Builder
+	var content string
 	var streaming, complete, skipLF bool
+	var choiceSlot [1]translateAIChatChoice
 	consume := func(payload []byte) error {
-		var chunk translateAIChatResponse
+		// Each event starts empty, including fields omitted by the upstream.
+		// Extra choices grow a separate slice that is not kept for later events.
+		choiceSlot[0] = translateAIChatChoice{}
+		chunk := translateAIChatResponse{Choices: choiceSlot[:0]}
 		if err := json.Unmarshal(payload, &chunk); err != nil {
 			return fmt.Errorf("ai translate: invalid response: %w", err)
 		}
@@ -344,7 +351,7 @@ func parseTranslateAIChatContent(body io.Reader) (string, error) {
 		if streaming {
 			text.WriteString(choice.Delta.Content)
 		} else {
-			text.WriteString(choice.Message.Content)
+			content = choice.Message.Content
 		}
 		return nil
 	}
@@ -407,7 +414,10 @@ func parseTranslateAIChatContent(body io.Reader) (string, error) {
 	if streaming && !complete {
 		return "", errors.New("ai translate: interrupted stream")
 	}
-	content := strings.TrimSpace(text.String())
+	if streaming {
+		content = text.String()
+	}
+	content = strings.TrimSpace(content)
 	if content == "" {
 		return "", errors.New("ai translate: empty response")
 	}

@@ -122,7 +122,7 @@ class SenderLogosTest(unittest.TestCase):
 
     def test_manual_prefixed_exact_brand_precedes_partial_name_matches(self):
         targets = runpy.run_path(str(MERGE))["manual_asset_targets"]
-        for prefix in ["gb", "vlz", "lg", "sv", "tsvg", "svgl", "si"]:
+        for prefix in ["gb", "vlz", "lg", "sv", "ts", "tsvg", "svgl", "si"]:
             for reverse in [False, True]:
                 with self.subTest(prefix=prefix, reverse=reverse):
                     names = [prefix + "-parcel-box", prefix + "-box"]
@@ -146,6 +146,29 @@ class SenderLogosTest(unittest.TestCase):
                 self.assertEqual(result["domains"]["box.com"], "gb-box")
                 self.assertEqual(result["domains"]["parcel-box.test"], "gb-parcel-box")
                 self.assertTrue((self.assets / "gb-box.svg").is_file())
+
+    def test_manual_domain_prefers_thesvg_exact_brand_to_other_source_suffix(self):
+        partial = b'<svg viewBox="0 0 32 32" id="parcel"/>'
+        exact = b'<svg viewBox="0 0 32 32" id="box"/>'
+        (self.logos / "parcel-box.svg").write_bytes(partial)
+        remote, requests = self.serve_svg_sources({"/icons/box/default.svg": exact})
+        (self.root / "icons.json").write_text(json.dumps([
+            {"slug": "box", "title": "Box", "url": "https://box.com"},
+        ]))
+        brands = [{"name": "Parcel Box", "shortname": "parcel-box", "url": "https://parcel-box.test"}]
+        for cached in (False, True):
+            with self.subTest(cached=cached):
+                requests.clear()
+                flags = ["--thesvg-json", "icons.json", "--thesvg-remote", remote]
+                if cached:
+                    flags.append("--reuse-downloaded")
+                result = self.merge(brands, *flags)
+                self.assertEqual(result["domains"]["box.com"], "ts-box")
+                self.assertEqual(result["domains"]["parcel-box.test"], "gb-parcel-box")
+                self.assertEqual(result["names"]["box"], "ts-box")
+                self.assertEqual((self.assets / "ts-box.svg").read_bytes(), exact)
+                self.assertEqual((self.assets / "gb-parcel-box.svg").read_bytes(), partial)
+                self.assertEqual(requests, [] if cached else ["/icons/box/default.svg"])
 
     def test_download_limit_rejects_oversized_svg_without_truncating_it(self):
         module = runpy.run_path(str(MERGE))

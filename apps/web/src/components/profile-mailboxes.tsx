@@ -256,71 +256,82 @@ export function MailboxManagement({
   }
   return (
     <div className="space-y-6">
-      <section className="space-y-4">
-        <div className="flex flex-wrap items-end justify-between gap-3">
-          <div className="min-w-0">
-            <h2 className="text-base font-semibold tracking-tight">{uiText("邮箱账号")}</h2>
-            {mailboxes && (
-              <p className="text-sm text-muted-foreground">
-                {uiText("管理可用于收发信的邮箱地址与当前发件身份。")}
-              </p>
-            )}
+      <Card className="overflow-hidden">
+        <CardHeader>
+          <div className="flex flex-wrap items-end justify-between gap-3">
+            <div className="min-w-0">
+              <h2 className="text-base font-semibold tracking-tight">{uiText("邮箱账号")}</h2>
+              {mailboxes && (
+                <p className="text-sm text-muted-foreground">
+                  {uiText("管理可用于收发信的邮箱地址与当前发件身份。")}
+                </p>
+              )}
+            </div>
+            <div className="flex min-w-0 max-w-full flex-wrap items-center gap-2">
+              {mailboxQuota && (
+                <Badge variant="secondary" className="font-normal">
+                  {uiText("邮箱额度{0}{1}", [
+                    " ",
+                    mailboxQuota.limit > 0
+                      ? `${mailboxQuota.used} / ${mailboxQuota.limit}`
+                      : uiText("{0} / 不限", [mailboxQuota.used]),
+                  ])}
+                </Badge>
+              )}
+              {applyOptionsLoading && !applyOptions && (
+                <span role="status" className="text-sm text-muted-foreground">
+                  {uiText("正在加载邮箱申请选项…")}
+                </span>
+              )}
+              {applyOptions?.enabled && (
+                <ApplyMailboxDialog
+                  options={applyOptions}
+                  pending={applyPending}
+                  checking={applyOptionsLoading}
+                  failed={applyOptionsFailed}
+                  onRetry={onRetryApplyOptions}
+                  onApply={onApply}
+                />
+              )}
+            </div>
           </div>
-          <div className="flex min-w-0 max-w-full flex-wrap items-center gap-2">
-            {mailboxQuota && (
-              <Badge variant="secondary" className="font-normal">
-                {uiText("邮箱额度{0}{1}", [
-                  " ",
-                  mailboxQuota.limit > 0
-                    ? `${mailboxQuota.used} / ${mailboxQuota.limit}`
-                    : uiText("{0} / 不限", [mailboxQuota.used]),
-                ])}
-              </Badge>
-            )}
-            {applyOptionsLoading && !applyOptions && (
-              <span role="status" className="text-sm text-muted-foreground">
-                {uiText("正在加载邮箱申请选项…")}
-              </span>
-            )}
-            {applyOptions?.enabled && (
-              <ApplyMailboxDialog options={applyOptions} pending={applyPending} onApply={onApply} />
-            )}
-          </div>
-        </div>
-        {applyOptionsFailed && (
-          <ProfileRetryAlert
-            retryLabel={uiText("重试加载申请选项")}
-            aria-busy={applyOptionsLoading}
-            onRetry={onRetryApplyOptions}
-            disabled={applyOptionsLoading}
-          >
-            {uiText(applyOptions ? "邮箱申请选项刷新失败" : "邮箱申请选项加载失败")}
-          </ProfileRetryAlert>
-        )}
-        {failed && (
-          <ProfileRetryAlert aria-busy={loading} onRetry={onRetry} disabled={loading}>
-            {uiText("邮箱账号加载失败")}
-          </ProfileRetryAlert>
-        )}
-        {mailboxes?.length ? (
-          <OwnedMailboxList
-            mailboxes={mailboxes}
-            selectedMailbox={selectedMailbox}
-            onCopy={onCopy}
-            onOpen={onOpen}
-            onSelect={onSelect}
-          />
-        ) : loading ? (
-          <div role="status" className="text-sm text-muted-foreground">
-            {uiText("加载中...")}
-          </div>
-        ) : (
-          mailboxes &&
-          !failed && (
-            <EmptyState text={canApply ? "暂无邮箱账号，点击申请邮箱创建" : "暂无邮箱账号"} />
-          )
-        )}
-      </section>
+        </CardHeader>
+        <CardContent className="space-y-4">
+          {applyOptionsFailed && (
+            <ProfileRetryAlert
+              retryLabel={uiText("重试加载申请选项")}
+              aria-busy={applyOptionsLoading}
+              onRetry={onRetryApplyOptions}
+              disabled={applyOptionsLoading}
+            >
+              {uiText(applyOptions ? "邮箱申请选项刷新失败" : "邮箱申请选项加载失败")}
+            </ProfileRetryAlert>
+          )}
+          {failed && (
+            <ProfileRetryAlert aria-busy={loading} onRetry={onRetry} disabled={loading}>
+              {uiText("邮箱账号加载失败")}
+            </ProfileRetryAlert>
+          )}
+          {mailboxes?.length ? (
+            <OwnedMailboxList
+              mailboxes={mailboxes}
+              selectedMailbox={selectedMailbox}
+              onCopy={onCopy}
+              onOpen={onOpen}
+              onSelect={onSelect}
+            />
+          ) : loading ? (
+            <div role="status" className="text-sm text-muted-foreground">
+              {uiText("加载中...")}
+            </div>
+          ) : (
+            mailboxes &&
+            !failed && (
+              <EmptyState text={canApply ? "暂无邮箱账号，点击申请邮箱创建" : "暂无邮箱账号"} />
+            )
+          )}
+        </CardContent>
+      </Card>
       {externalImapEnabled && (
         <Card className="overflow-hidden">
           <CardHeader className="gap-3 border-b border-border/70 pb-4">
@@ -782,10 +793,16 @@ function OwnedMailboxList({
 function ApplyMailboxDialog({
   options,
   pending,
+  checking,
+  failed,
+  onRetry,
   onApply,
 }: {
   options: MailboxApplyOptions
   pending: boolean
+  checking: boolean
+  failed: boolean
+  onRetry: () => void
   onApply: ApplyMailbox
 }) {
   useUiLanguage()
@@ -804,7 +821,7 @@ function ApplyMailboxDialog({
 
   async function submit(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault()
-    if (pending || submitting.current || !selected) return
+    if (pending || checking || failed || submitting.current || !selected) return
     const formElement = event.currentTarget
     const form = new FormData(formElement)
     submitting.current = true
@@ -851,6 +868,20 @@ function ApplyMailboxDialog({
           <DialogTitle>{uiText("申请邮箱")}</DialogTitle>
         </DialogHeader>
         <form className="space-y-4" onSubmit={submit}>
+          {checking && (
+            <p role="status" className="text-sm text-muted-foreground">
+              {uiText("正在核对邮箱申请选项，请稍后…")}
+            </p>
+          )}
+          {failed && (
+            <ProfileRetryAlert
+              aria-busy={checking}
+              disabled={checking || pending}
+              onRetry={onRetry}
+            >
+              {uiText("邮箱申请选项加载失败")}
+            </ProfileRetryAlert>
+          )}
           <Field label={uiText("邮箱前缀")}>
             <Input name="localPart" disabled={pending} autoFocus required placeholder="your-name" />
           </Field>
@@ -897,7 +928,7 @@ function ApplyMailboxDialog({
             >
               <ActionLabel icon={X}>{uiText("取消")}</ActionLabel>
             </Button>
-            <Button disabled={pending || !selected}>
+            <Button disabled={pending || checking || failed || !selected}>
               <ActionLabel icon={Plus} pendingText={pending ? uiText("申请中...") : undefined}>
                 {uiText("申请")}
               </ActionLabel>

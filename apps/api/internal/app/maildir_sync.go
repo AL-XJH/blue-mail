@@ -2709,6 +2709,7 @@ func extendedMailFilename(pieces map[string]string) string {
 		pieces = map[string]string{"0*": single}
 	}
 	var charset string
+	var omittedCharset bool
 	var data strings.Builder
 	for i := 0; i < len(pieces); i++ {
 		key := strconv.Itoa(i)
@@ -2725,9 +2726,10 @@ func extendedMailFilename(pieces map[string]string) string {
 		}
 		if i == 0 {
 			charset, raw, ok = strings.Cut(raw, "'")
-			if !ok || charset == "" {
+			if !ok {
 				return ""
 			}
+			omittedCharset = charset == ""
 			_, raw, ok = strings.Cut(raw, "'")
 			if !ok {
 				return ""
@@ -2740,6 +2742,17 @@ func extendedMailFilename(pieces map[string]string) string {
 		data.WriteString(part)
 	}
 	if charset == "" {
+		if omittedCharset {
+			// An explicit empty charset still has an encoded parameter value.
+			// ASCII needs no charset conversion or second encoded-word pass.
+			value := data.String()
+			for i := range len(value) {
+				if value[i] >= utf8.RuneSelf {
+					return ""
+				}
+			}
+			return value
+		}
 		// 没有字符集前缀的普通分段仍可能使用 RFC 2047 编码词。
 		return decodeMIMEHeader(data.String())
 	}
@@ -2793,7 +2806,8 @@ func normalizeAddressHeader(value string) string {
 // 在解析地址结构时解码显示名。若先解码整个头，GBK 等编码词中的逗号
 // 会被当成地址分隔符，可能使整组收件人解析失败。
 func parseAddressHeader(value string) ([]*netmail.Address, error) {
-	parser := netmail.AddressParser{WordDecoder: &mime.WordDecoder{CharsetReader: headerCharsetReader}}
+	var words addressHeaderCharsetReader
+	parser := netmail.AddressParser{WordDecoder: &mime.WordDecoder{CharsetReader: words.read}}
 	return parser.ParseList(value)
 }
 

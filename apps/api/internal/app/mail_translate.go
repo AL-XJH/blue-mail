@@ -1,7 +1,6 @@
 package app
 
 import (
-	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -887,10 +886,11 @@ func (a *App) translateHTMLTextNodes(ctx context.Context, policy *HTMLPolicy, bo
 			}
 		}
 	}
+	isolationNodes := translatedMailIsolationNodes{batch: len(targets) >= 64}
 	for _, n := range containers {
-		markTranslatedMailLanguage(n, target, fullyTranslated)
+		markTranslatedMailLanguage(n, target, fullyTranslated, &isolationNodes)
 	}
-	var b bytes.Buffer
+	var b strings.Builder
 	for _, n := range nodes {
 		if err := html.Render(&b, n); err != nil {
 			return nil, err
@@ -916,7 +916,36 @@ func (a *App) translateHTMLTextNodes(ctx context.Context, policy *HTMLPolicy, bo
 
 // 仅给整段已翻译的文本标注朗读语言。保留混排、截断及含代码或图片的
 // 容器原有语言，不改变表格列序、列表标记或未翻译的双向文本。
-func markTranslatedMailLanguage(n *html.Node, target string, fullyTranslated map[*html.Node]bool) {
+type translatedMailIsolationSlot struct {
+	node html.Node
+	attr [1]html.Attribute
+}
+
+type translatedMailIsolationNodes struct {
+	batch bool
+	free  []translatedMailIsolationSlot
+}
+
+func (nodes *translatedMailIsolationNodes) next() *html.Node {
+	// Small messages keep their existing allocation cost. Larger tables share
+	// fixed backing blocks, so appending more cells cannot move prior nodes.
+	if !nodes.batch {
+		return &html.Node{Type: html.ElementNode, DataAtom: atom.Bdi, Data: "bdi", Attr: []html.Attribute{{Key: "dir", Val: "ltr"}}}
+	}
+	if len(nodes.free) == 0 {
+		nodes.free = make([]translatedMailIsolationSlot, 40)
+	}
+	slot := &nodes.free[0]
+	nodes.free = nodes.free[1:]
+	slot.attr[0] = html.Attribute{Key: "dir", Val: "ltr"}
+	slot.node.Type = html.ElementNode
+	slot.node.DataAtom = atom.Bdi
+	slot.node.Data = "bdi"
+	slot.node.Attr = slot.attr[:]
+	return &slot.node
+}
+
+func markTranslatedMailLanguage(n *html.Node, target string, fullyTranslated map[*html.Node]bool, isolationNodes *translatedMailIsolationNodes) {
 	paragraph, inline := false, false
 	switch n.Data {
 	case "body", "article", "aside", "section", "summary", "center",
@@ -980,7 +1009,7 @@ func markTranslatedMailLanguage(n *html.Node, target string, fullyTranslated map
 		if child := n.FirstChild; child != nil && child == n.LastChild && child.DataAtom == atom.Bdi && translatedMailDirection(child) == "ltr" {
 			return
 		}
-		text := &html.Node{Type: html.ElementNode, DataAtom: atom.Bdi, Data: "bdi", Attr: []html.Attribute{{Key: "dir", Val: "ltr"}}}
+		text := isolationNodes.next()
 		for n.FirstChild != nil {
 			child := n.FirstChild
 			n.RemoveChild(child)
@@ -1007,9 +1036,36 @@ func translatedMailDirection(n *html.Node) string {
 
 var translatedLinkHeight = regexp.MustCompile(`(?i)^(?:[0-9]*[1-9][0-9]*(?:\.[0-9]*)?|[0-9]*\.[0-9]*[1-9][0-9]*)(?:px|em|rem|pt|pc|cm|mm|in|ex|ch)$`)
 
+func translatedMailStyleNoWrap(style string) bool {
+	const word = "nowrap"
+	for i := 0; i < len(style); i++ {
+		if style[i] >= utf8.RuneSelf {
+			return strings.Contains(strings.ToLower(style), word)
+		}
+		if style[i]|0x20 != word[0] || len(style)-i < len(word) {
+			continue
+		}
+		matched := true
+		for j := 1; j < len(word); j++ {
+			if style[i+j]|0x20 != word[j] {
+				matched = false
+				break
+			}
+		}
+		if matched {
+			return true
+		}
+	}
+	return false
+}
+
 func wrapTranslatedMailStyle(style string, link bool) string {
-	lower := strings.ToLower(style)
-	if !strings.Contains(lower, "nowrap") && !(link && strings.Contains(lower, "height")) {
+	if link {
+		lower := strings.ToLower(style)
+		if !strings.Contains(lower, "nowrap") && !strings.Contains(lower, "height") {
+			return style
+		}
+	} else if !translatedMailStyleNoWrap(style) {
 		return style
 	}
 	// Use the same declaration parser as the HTML policy to preserve quoted

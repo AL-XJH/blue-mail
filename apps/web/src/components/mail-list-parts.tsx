@@ -46,13 +46,59 @@ export function MailListScrollArea({
   children: React.ReactNode
 }) {
   const root = React.useRef<HTMLDivElement>(null)
+  const focusedRow = React.useRef<{
+    row: HTMLElement
+    neighbors: HTMLElement[]
+    scope: string
+    page: number
+  } | null>(null)
   React.useLayoutEffect(() => {
     root.current?.querySelector("[data-radix-scroll-area-viewport]")?.scrollTo(0, 0)
   }, [scope, page])
+  React.useLayoutEffect(() => {
+    const saved = focusedRow.current
+    if (!saved) return
+    if (saved.scope !== scope || saved.page !== page) {
+      focusedRow.current = null
+      return
+    }
+    if (saved.row.isConnected || pending) return
+    focusedRow.current = null
+    const active = document.activeElement
+    if (active && active !== document.body && active !== document.documentElement) return
+    const target =
+      saved.neighbors.find((row) => row.isConnected && root.current?.contains(row)) ??
+      root.current?.closest("[data-mail-list]")?.querySelector<HTMLElement>("[data-mail-search]")
+    target?.focus({ preventScroll: true })
+  })
   return (
     // 旧快照仍占位时，禁止打开、勾选或右键操作，避免误操作上一份结果。
     <ScrollArea
       ref={root}
+      onFocusCapture={(event) => {
+        const target = event.target
+        if (!(target instanceof HTMLElement) || !target.matches("[data-mail-row-id]")) {
+          focusedRow.current = null
+          return
+        }
+        const rows = Array.from(
+          target.parentElement?.querySelectorAll<HTMLElement>(":scope > [data-mail-row-id]") ?? []
+        )
+        const index = rows.indexOf(target)
+        focusedRow.current = {
+          row: target,
+          neighbors: [...rows.slice(index + 1), ...rows.slice(0, index).reverse()],
+          scope,
+          page,
+        }
+      }}
+      onBlurCapture={(event) => {
+        if (
+          event.relatedTarget instanceof Node &&
+          !event.currentTarget.contains(event.relatedTarget)
+        )
+          focusedRow.current = null
+      }}
       aria-busy={pending}
       inert={pending}
       className="@container/mail min-h-0 flex-1 bg-card transition-opacity aria-busy:opacity-60"

@@ -220,13 +220,13 @@
             "name": "minAttempts",
             "in": "query",
             "description": "Inclusive lower bound.",
-            "schema": {"type": "integer", "minimum": 0}
+            "schema": {"type": "integer", "minimum": 0, "maximum": 2147483647}
           },
           {
             "name": "maxAttempts",
             "in": "query",
             "description": "Inclusive upper bound.",
-            "schema": {"type": "integer", "minimum": 0}
+            "schema": {"type": "integer", "minimum": 0, "maximum": 2147483647}
           }
         ],
         "responses": {

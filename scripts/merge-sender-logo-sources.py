@@ -373,7 +373,7 @@ def manual_asset_targets(asset_plan: dict[str, Path], wanted: set[str]) -> dict[
     targets = {slug: slug for slug in wanted if slug in asset_plan}
     for stem in asset_plan:
         source, separator, brand = stem.partition("-")
-        if separator and source in ("vlz", "gb", "lg", "sv", "tsvg", "svgl", "si") and brand in wanted:
+        if separator and source in ("vlz", "gb", "lg", "sv", "ts", "tsvg", "svgl", "si") and brand in wanted:
             targets.setdefault(brand, stem)
     for stem in asset_plan:
         for i, char in enumerate(stem):

@@ -598,10 +598,24 @@ export default function SystemSettingsSection({
                       ])
                     : logoPack.data
                       ? uiText("目录内 {0} 个文件，尚未记录版本", [logoPack.data.files])
-                      : uiText("正在读取图标库状态...")}
+                      : logoPack.fetchStatus === "paused"
+                        ? uiText("等待网络连接后读取图标库状态。")
+                        : logoPack.isFetching
+                          ? uiText("正在读取图标库状态...")
+                          : logoPack.isError
+                            ? uiText("未能读取图标库状态")
+                            : uiText("尚未读取图标库状态")}
                 </p>
                 {logoPack.error ? (
-                  <p className="text-sm text-destructive">{errorMessage(logoPack.error)}</p>
+                  <AdminRetryAlert
+                    disabled={logoPack.isFetching || logoPack.fetchStatus === "paused"}
+                    aria-busy={logoPack.isFetching}
+                    onClick={() => void logoPack.refetch({ cancelRefetch: false })}
+                  >
+                    {logoPack.fetchStatus === "paused"
+                      ? uiText("等待网络连接后重新读取图标库状态。")
+                      : errorMessage(logoPack.error)}
+                  </AdminRetryAlert>
                 ) : null}
                 {canUpdateSettings && (
                   <div className="flex flex-wrap items-center gap-2">
@@ -1446,7 +1460,12 @@ function MaildirHealthSection({ fallbackRoot }: { fallbackRoot: string }) {
   const maildirHealth = useQuery({
     queryKey: ["admin", "maildir-sync", "health"],
     queryFn: adminApi.maildirSyncHealth,
-    refetchInterval: (query) => (isPageVisible && query.state.data?.running ? 2000 : false),
+    refetchInterval: (query) =>
+      isPageVisible && query.state.data?.running
+        ? query.state.status === "error"
+          ? 30_000
+          : 2000
+        : false,
   })
   return (
     <React.Suspense fallback={<Empty state="loading" text={uiText("正在读取同步状态...")} />}>
@@ -1456,6 +1475,7 @@ function MaildirHealthSection({ fallbackRoot }: { fallbackRoot: string }) {
         error={maildirHealth.error}
         onRefresh={() => maildirHealth.refetch({ cancelRefetch: false })}
         refreshing={maildirHealth.isFetching}
+        updatedAt={maildirHealth.dataUpdatedAt}
         fallbackRoot={fallbackRoot}
       />
     </React.Suspense>

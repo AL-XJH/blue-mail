@@ -29,13 +29,20 @@ type ActivityQuery = Pick<
   | "isFetchNextPageError"
   | "hasNextPage"
   | "isError"
-  | "refetch"
   | "fetchNextPage"
 > & {
   data?: { pages: { nextCursor?: string }[]; pageParams: unknown[] }
 }
 
-export function RefreshActivity({ query, pending }: { query: ActivityQuery; pending: boolean }) {
+export function RefreshActivity({
+  query,
+  pending,
+  onRefresh,
+}: {
+  query: ActivityQuery
+  pending: boolean
+  onRefresh: () => void
+}) {
   const refreshing = query.isFetching && !query.isFetchingNextPage
   const label = refreshing ? uiText("刷新中...") : uiText("刷新")
   return (
@@ -47,7 +54,7 @@ export function RefreshActivity({ query, pending }: { query: ActivityQuery; pend
       aria-busy={refreshing}
       title={label}
       disabled={pending || query.isFetching}
-      onClick={() => void query.refetch({ cancelRefetch: false })}
+      onClick={onRefresh}
     >
       <RefreshIcon active={refreshing} />
     </Button>
@@ -60,11 +67,13 @@ export function ActivityFooter({
   pending,
   hasRows,
   name,
+  onRefresh,
 }: {
   query: ActivityQuery
   pending: boolean
   hasRows: boolean
   name: string
+  onRefresh: () => void
 }) {
   if (query.isLoading) return <ListSkeleton />
   const nextFailed = query.isFetchNextPageError
@@ -82,9 +91,7 @@ export function ActivityFooter({
           aria-busy={query.isFetching}
           disabled={pending || query.isFetching}
           onClick={() =>
-            nextFailed
-              ? void query.fetchNextPage({ cancelRefetch: false })
-              : void query.refetch({ cancelRefetch: false })
+            nextFailed ? void query.fetchNextPage({ cancelRefetch: false }) : onRefresh()
           }
         >
           {nextFailed ? uiText("重试加载更多") : hasRows ? uiText("重试刷新") : uiText("重试")}

@@ -3,7 +3,9 @@ import { authSessionGeneration, credentialMutationOptions } from "@/lib/auth-ses
 import { refreshAfterWrite } from "@/lib/query-cache"
 import { getInitialLanguage, uiText, useLanguage as useUiLanguage } from "@/lib/language"
 import { ApiError, errorMessage } from "@/lib/ui-errors"
-import { formatDateTimeFull } from "@/lib/utils"
+import { formatDateTimeFull, isComposing } from "@/lib/utils"
+import { observeResume } from "@/lib/observe-resume"
+import { searchCaseFold } from "@/lib/text-matcher"
 import * as React from "react"
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
 import {
@@ -34,10 +36,11 @@ import { NativeSelect } from "@/components/ui/native-select"
 import { PaginationBar } from "@/components/ui/pagination-bar"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
+import { Label } from "@/components/ui/label"
 import { Badge } from "@/components/ui/badge"
 import { Avatar, AvatarFallback } from "@/components/ui/avatar"
 import { StatusBadge } from "@/components/status-badge"
-import { Card, CardHeader, CardTitle } from "@/components/ui/card"
+import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
 import { Checkbox } from "@/components/ui/checkbox"
 import { Switch } from "@/components/ui/switch"
 import {
@@ -111,10 +114,49 @@ function hasReviewedShare(share: MailboxShare, items: MailboxShare[] | undefined
   )
 }
 
+function effectiveShareStatus(share: MailboxShare, now: number): MailboxShare["status"] {
+  return (share.status === "active" || share.status === "expiring") &&
+    share.expiresAt !== undefined &&
+    !(Date.parse(share.expiresAt) > now)
+    ? "expired"
+    : share.status
+}
+
 function needsRenewal(share: MailboxShare) {
-  return (
-    (share.status !== "active" && share.status !== "expiring") ||
-    (share.expiresAt !== undefined && !(Date.parse(share.expiresAt) > Date.now()))
+  const status = effectiveShareStatus(share, Date.now())
+  return status !== "active" && status !== "expiring"
+}
+
+// 单个定时器只等待最近一次到期；恢复页面或调整系统时间后重新核对。
+function useShareStatuses(items: MailboxShare[]) {
+  const [now, setNow] = React.useState(Date.now)
+  React.useEffect(() => {
+    let timer: number | undefined
+    function refresh() {
+      window.clearTimeout(timer)
+      const current = Date.now()
+      setNow(current)
+      let next = Infinity
+      for (const share of items) {
+        if (share.status !== "active" && share.status !== "expiring") continue
+        const expires = Date.parse(share.expiresAt ?? "")
+        if (expires > current) next = Math.min(next, expires)
+      }
+      if (Number.isFinite(next))
+        timer = window.setTimeout(refresh, Math.min(next - current + 1, 2_147_483_647))
+    }
+    refresh()
+    const stop = observeResume(refresh)
+    window.addEventListener("focus", refresh)
+    return () => {
+      window.clearTimeout(timer)
+      window.removeEventListener("focus", refresh)
+      stop()
+    }
+  }, [items])
+  return React.useMemo(
+    () => new Map(items.map((share) => [share.id, effectiveShareStatus(share, now)])),
+    [items, now]
   )
 }
 
@@ -302,10 +344,15 @@ function ShareUserSearch({
   onSelect: (user: ShareUser | null) => void
 }) {
   const [userQuery, setUserQuery] = React.useState("")
+  const inputId = React.useId()
+  const [open, setOpen] = React.useState(false)
+  const searchRoot = React.useRef<HTMLDivElement>(null)
+  const searchInput = React.useRef<HTMLInputElement>(null)
+  const composing = React.useRef(false)
   const debouncedQuery = useDebouncedValue(userQuery.trim(), 300)
   // 输入变化后立即撤下旧候选并取消旧请求，避免防抖期间把邮箱共享给上一次搜索的人。
   const search =
-    !selectedUser && userQuery.trim() === debouncedQuery && debouncedQuery.length >= 2
+    open && !selectedUser && userQuery.trim() === debouncedQuery && debouncedQuery.length >= 2
       ? debouncedQuery
       : ""
   const users = useQuery({
@@ -313,17 +360,59 @@ function ShareUserSearch({
     queryFn: ({ signal }) => api.shareUsers(search, signal),
     enabled: !!search,
   })
+  React.useEffect(() => {
+    if (!search) return
+    function dismiss(event: PointerEvent) {
+      if (event.target instanceof Node && !searchRoot.current?.contains(event.target))
+        setOpen(false)
+    }
+    document.addEventListener("pointerdown", dismiss)
+    return () => document.removeEventListener("pointerdown", dismiss)
+  }, [search])
   return (
-    <Field label={uiText("站内用户")}>
-      <div className="group/search relative">
+    <div className="space-y-2">
+      <Label htmlFor={inputId}>{uiText("站内用户")}</Label>
+      <div
+        ref={searchRoot}
+        className="group/search relative"
+        onFocusCapture={(event) => {
+          if (!event.currentTarget.contains(event.relatedTarget)) setOpen(true)
+        }}
+        onBlurCapture={(event) => {
+          if (!event.currentTarget.contains(event.relatedTarget)) setOpen(false)
+        }}
+        onCompositionStartCapture={() => {
+          composing.current = true
+        }}
+        onCompositionEndCapture={() => {
+          composing.current = false
+        }}
+        onKeyDown={(event) => {
+          if (
+            event.key !== "Escape" ||
+            !open ||
+            composing.current ||
+            isComposing(event.nativeEvent)
+          )
+            return
+          event.preventDefault()
+          event.stopPropagation()
+          setOpen(false)
+          searchInput.current?.focus({ preventScroll: true })
+        }}
+      >
         <Search
           aria-hidden="true"
           className="pointer-events-none absolute left-3 top-1/2 size-4 -translate-y-1/2 text-icon-muted transition-colors group-hover/search:text-icon-hover group-focus-within/search:text-icon-hover"
         />
         <Input
+          id={inputId}
+          ref={searchInput}
           value={userQuery}
+          onClick={() => setOpen(true)}
           onChange={(event) => {
             setUserQuery(event.target.value)
+            setOpen(true)
             if (selectedUser) onSelect(null)
           }}
           placeholder={uiText("搜索用户名或邮箱")}
@@ -331,6 +420,11 @@ function ShareUserSearch({
         />
         {!!search && (
           <div className="ui-popover-enter absolute z-20 mt-1 max-h-56 w-full overflow-auto rounded-xl border border-border/70 bg-popover p-1 shadow-[var(--overlay-shadow)]">
+            {users.fetchStatus === "paused" && (
+              <div role="status" className="px-3 py-2 text-sm text-muted-foreground">
+                {uiText("等待网络恢复后搜索用户")}
+              </div>
+            )}
             {users.isFetching && (
               <div className="px-3 py-2 text-sm text-muted-foreground">{uiText("搜索中...")}</div>
             )}
@@ -355,6 +449,7 @@ function ShareUserSearch({
                   onClick={() => {
                     onSelect(item)
                     setUserQuery(item.email)
+                    setOpen(false)
                   }}
                 >
                   <Avatar className="h-8 w-8">
@@ -375,12 +470,24 @@ function ShareUserSearch({
           </div>
         )}
       </div>
-    </Field>
+    </div>
   )
 }
 
-export function MailboxSharingSection({ mailboxes }: { mailboxes: Mailbox[] }) {
+export function MailboxSharingSection({
+  mailboxes,
+  mailboxStatus,
+}: {
+  mailboxes: Mailbox[]
+  mailboxStatus?: {
+    isPending: boolean
+    isError: boolean
+    fetchStatus: "idle" | "fetching" | "paused"
+    refetch: (options?: { cancelRefetch?: boolean }) => Promise<unknown>
+  }
+}) {
   useUiLanguage()
+  const formId = React.useId()
 
   const qc = useQueryClient()
   const [mailboxId, setMailboxId] = React.useState("")
@@ -403,9 +510,37 @@ export function MailboxSharingSection({ mailboxes }: { mailboxes: Mailbox[] }) {
   const [customExpiresAt, setCustomExpiresAt] = React.useState("")
   const [view, setView] = React.useState<ShareView>("sent")
   const [editing, setEditing] = React.useState<MailboxShare | null>(null)
+  const [editRejected, setEditRejected] = React.useState(false)
   const [removal, setRemoval] = React.useState<ShareRemoval | null>(null)
   const removing = React.useRef(false)
   const [auditShare, setAuditShare] = React.useState<MailboxShare | null>(null)
+  const historyContent = React.useRef<HTMLDivElement>(null)
+  const editTrigger = React.useRef<HTMLButtonElement | null>(null)
+  const auditTrigger = React.useRef<HTMLButtonElement | null>(null)
+  const openShareEditor = React.useCallback((share: MailboxShare, trigger: HTMLButtonElement) => {
+    editTrigger.current = trigger
+    setEditRejected(false)
+    setEditing(share)
+  }, [])
+  const openShareAudit = React.useCallback((share: MailboxShare, trigger: HTMLButtonElement) => {
+    auditTrigger.current = trigger
+    setAuditShare(share)
+  }, [])
+  function restoreHistoryFocus(event: Event, source: React.RefObject<HTMLButtonElement | null>) {
+    event.preventDefault()
+    const trigger = source.current
+    source.current = null
+    const fallback = Array.from(
+      historyContent.current?.querySelectorAll<HTMLElement>(
+        'input[type="search"], button:not(:disabled)'
+      ) ?? []
+    ).find((element) => !element.closest("[hidden]"))
+    const target =
+      trigger?.isConnected && !trigger.matches(":disabled") && !trigger.closest("[hidden]")
+        ? trigger
+        : fallback
+    target?.focus({ preventScroll: true })
+  }
 
   const creating = React.useRef<"pending" | "switched" | null>(null)
   // 手动切换和列表刷新走同一条路径。旧文件夹不适用于新邮箱，也不能把自定义改为整箱共享。
@@ -440,7 +575,7 @@ export function MailboxSharingSection({ mailboxes }: { mailboxes: Mailbox[] }) {
   const savingEdit = React.useRef(false)
   // 共享创建也可能恢复旧记录。冲突或回执丢失后重新读取授权及审计，不能重放旧操作。
   function reconcileShare(id?: string) {
-    if (id) void refreshAfterWrite(qc, ["mailbox-share-audit", id])
+    void refreshAfterWrite(qc, id ? ["mailbox-share-audit", id] : ["mailbox-share-audit"])
     void refreshAfterWrite(qc, ["mailbox-shares"])
   }
   const create = useMutation({
@@ -503,9 +638,9 @@ export function MailboxSharingSection({ mailboxes }: { mailboxes: Mailbox[] }) {
       reconcileShare(share.id)
       void refreshAfterWrite(qc, ["mailboxes"])
       if (error) {
-        // 版本冲突时原弹窗无法再次保存，重新打开必须从刷新后的记录取版本。
+        // 冲突后保留输入供核对，但不能把旧表单直接套用到新版本。
         if (error instanceof ApiError && (error.status === 409 || error.status === 404))
-          setEditing(null)
+          setEditRejected(true)
         toast({
           title: uiText("更新失败"),
           description: errorMessage(error),
@@ -587,6 +722,14 @@ export function MailboxSharingSection({ mailboxes }: { mailboxes: Mailbox[] }) {
     })
   }
   const displayedShares = shares.data?.items || []
+  const editChecking = shares.fetchStatus !== "idle" || shares.isPending
+  const editStale =
+    editRejected ||
+    view !== "sent" ||
+    (!!editing && shares.isSuccess && !hasReviewedShare(editing, displayedShares))
+  const editBlocked = editChecking || editStale || shares.isError
+  const currentAuditShare =
+    auditShare && (displayedShares.find((share) => share.id === auditShare.id) ?? auditShare)
 
   return (
     <div className="space-y-6">
@@ -603,6 +746,29 @@ export function MailboxSharingSection({ mailboxes }: { mailboxes: Mailbox[] }) {
           </div>
         </CardHeader>
         <fieldset disabled={create.isPending} className="min-w-0 space-y-5 p-6 pt-0">
+          {mailboxStatus?.isPending && (
+            <p role="status" className="text-sm text-muted-foreground">
+              {uiText(
+                mailboxStatus.fetchStatus === "paused"
+                  ? "等待网络恢复后读取邮箱目录"
+                  : "正在读取邮箱目录…"
+              )}
+            </p>
+          )}
+          {mailboxStatus?.isError && (
+            <ProfileRetryAlert
+              className="text-destructive"
+              aria-busy={mailboxStatus.fetchStatus === "fetching"}
+              disabled={mailboxStatus.fetchStatus !== "idle"}
+              onRetry={() => void mailboxStatus.refetch({ cancelRefetch: false })}
+            >
+              {uiText(
+                mailboxStatus.fetchStatus === "paused"
+                  ? "邮箱目录读取暂停，正在等待网络恢复。"
+                  : "邮箱目录读取失败，请重试。"
+              )}
+            </ProfileRetryAlert>
+          )}
           <div className="grid gap-4 lg:grid-cols-[minmax(0,1fr)_minmax(0,1.2fr)_12rem]">
             <Field label={uiText("共享邮箱")}>
               <DirectorySelect
@@ -619,14 +785,15 @@ export function MailboxSharingSection({ mailboxes }: { mailboxes: Mailbox[] }) {
               selectedUser={selectedUser}
               onSelect={setSelectedUser}
             />
-            <Field label={uiText("有效期")}>
+            <div className="space-y-2">
+              <Label htmlFor={`${formId}-expiration`}>{uiText("有效期")}</Label>
               <Select
                 value={expiration}
                 onValueChange={(value) =>
                   setExpiration(value as "0" | "7" | "30" | "90" | "custom")
                 }
               >
-                <SelectTrigger>
+                <SelectTrigger id={`${formId}-expiration`}>
                   <SelectValue />
                 </SelectTrigger>
                 <SelectContent>
@@ -637,21 +804,27 @@ export function MailboxSharingSection({ mailboxes }: { mailboxes: Mailbox[] }) {
                   <SelectItem value="custom">{uiText("自定义时间")}</SelectItem>
                 </SelectContent>
               </Select>
-            </Field>
+            </div>
           </div>
 
           {expiration === "custom" && (
-            <Field label={uiText("自定义到期时间")}>
+            <div className="space-y-2">
+              <Label htmlFor={`${formId}-expires-at`}>{uiText("自定义到期时间")}</Label>
               <Input
+                id={`${formId}-expires-at`}
                 type="datetime-local"
                 value={customExpiresAt}
+                aria-invalid={!customExpirationValid}
+                aria-describedby={customExpirationValid ? undefined : `${formId}-expiry-error`}
                 min={dateTimeLocalValue(new Date(Date.now() + 60_000))}
                 onChange={(event) => setCustomExpiresAt(event.target.value)}
               />
               {!customExpirationValid && (
-                <div className="text-xs text-destructive">{uiText("到期时间必须晚于当前时间")}</div>
+                <div id={`${formId}-expiry-error`} className="text-xs text-destructive">
+                  {uiText("到期时间必须晚于当前时间")}
+                </div>
               )}
-            </Field>
+            </div>
           )}
 
           <Separator />
@@ -668,12 +841,17 @@ export function MailboxSharingSection({ mailboxes }: { mailboxes: Mailbox[] }) {
           />
           <div className="flex items-center justify-between gap-4 border-t pt-4">
             <div>
-              <div className="text-sm font-medium">{uiText("允许下载附件")}</div>
-              <div className="text-xs text-muted-foreground">
+              <Label htmlFor={`${formId}-attachments`}>{uiText("允许下载附件")}</Label>
+              <div id={`${formId}-attachments-hint`} className="text-xs text-muted-foreground">
                 {uiText("关闭后仍可阅读邮件正文，但附件下载入口不可用")}
               </div>
             </div>
-            <Switch checked={allowAttachments} onCheckedChange={setAllowAttachments} />
+            <Switch
+              id={`${formId}-attachments`}
+              aria-describedby={`${formId}-attachments-hint`}
+              checked={allowAttachments}
+              onCheckedChange={setAllowAttachments}
+            />
           </div>
           <div className="flex justify-end [&>button]:max-w-full">
             <Button type="button" onClick={submit} disabled={!canSubmit || create.isPending}>
@@ -690,87 +868,132 @@ export function MailboxSharingSection({ mailboxes }: { mailboxes: Mailbox[] }) {
 
       <ShareNotifications />
 
-      <section className="space-y-3">
-        <div className="flex flex-wrap items-center justify-between gap-3">
-          <div className="flex items-center gap-2 font-semibold">
-            <Users className="h-4 w-4" />
-            {uiText("共享记录")}
-          </div>
-          <div
-            role="group"
-            aria-label={uiText("共享记录")}
-            className="grid min-w-0 grid-cols-2 rounded-lg border bg-muted/40 p-1"
-          >
-            <Button
-              type="button"
-              size="sm"
-              variant={view === "sent" ? "default" : "ghost"}
-              aria-pressed={view === "sent"}
-              className="min-w-0 forced-colors:aria-pressed:underline"
-              onClick={() => setView("sent")}
+      <Card className="overflow-hidden">
+        <CardHeader>
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="flex items-center gap-2 font-semibold">
+              <Users className="h-4 w-4" />
+              {uiText("共享记录")}
+            </div>
+            <div
+              role="group"
+              aria-label={uiText("共享记录")}
+              className="grid min-w-0 grid-cols-2 rounded-lg border bg-muted/40 p-1"
             >
-              <span className="truncate">{uiText("我发起的")}</span>
-            </Button>
-            <Button
-              type="button"
-              size="sm"
-              variant={view === "received" ? "default" : "ghost"}
-              aria-pressed={view === "received"}
-              className="min-w-0 forced-colors:aria-pressed:underline"
-              onClick={() => setView("received")}
-            >
-              <span className="truncate">{uiText("共享给我")}</span>
-            </Button>
-          </div>
-        </div>
-        {shares.isLoading ? (
-          <div className="py-12 text-center text-sm text-muted-foreground">
-            {uiText("加载中...")}
-          </div>
-        ) : shares.isError ? (
-          <ProfileRetryAlert
-            className="justify-center py-12"
-            aria-busy={shares.isFetching}
-            onRetry={() => void shares.refetch()}
-          >
-            {uiText("共享记录加载失败")}
-          </ProfileRetryAlert>
-        ) : displayedShares.length === 0 ? (
-          <div className="grid min-h-56 place-items-center border-y py-10 text-center">
-            <div>
-              <Share2 className="mx-auto h-9 w-9 text-muted-foreground" />
-              <div className="mt-3 text-sm font-medium">{uiText("暂无共享记录")}</div>
+              <Button
+                type="button"
+                size="sm"
+                variant={view === "sent" ? "default" : "ghost"}
+                aria-pressed={view === "sent"}
+                className="min-w-0 forced-colors:aria-pressed:underline"
+                onClick={() => setView("sent")}
+              >
+                <span className="truncate">{uiText("我发起的")}</span>
+              </Button>
+              <Button
+                type="button"
+                size="sm"
+                variant={view === "received" ? "default" : "ghost"}
+                aria-pressed={view === "received"}
+                className="min-w-0 forced-colors:aria-pressed:underline"
+                onClick={() => setView("received")}
+              >
+                <span className="truncate">{uiText("共享给我")}</span>
+              </Button>
             </div>
           </div>
-        ) : (
-          <ShareHistory
-            key={view}
-            view={view}
-            items={displayedShares}
-            fetching={shares.isFetching}
-            busy={shares.fetchStatus !== "idle"}
-            setAuditShare={setAuditShare}
-            setEditing={setEditing}
-            setRemoval={setRemoval}
-          />
-        )}
-      </section>
+        </CardHeader>
+        <CardContent ref={historyContent}>
+          {shares.isError && (
+            <ProfileRetryAlert
+              className="justify-center py-12"
+              aria-busy={shares.isFetching}
+              onRetry={() => void shares.refetch()}
+            >
+              {uiText("共享记录加载失败")}
+            </ProfileRetryAlert>
+          )}
+          <div hidden={shares.isError}>
+            {shares.isPending ? (
+              <div role="status" className="py-12 text-center text-sm text-muted-foreground">
+                {uiText(
+                  shares.fetchStatus === "paused" ? "等待网络恢复后读取共享记录" : "加载中..."
+                )}
+              </div>
+            ) : displayedShares.length === 0 ? (
+              <div className="grid min-h-56 place-items-center border-y py-10 text-center">
+                <div>
+                  <Share2 className="mx-auto h-9 w-9 text-muted-foreground" />
+                  <div className="mt-3 text-sm font-medium">{uiText("暂无共享记录")}</div>
+                </div>
+              </div>
+            ) : (
+              <ShareHistory
+                key={view}
+                view={view}
+                items={displayedShares}
+                fetching={shares.isFetching}
+                busy={shares.fetchStatus !== "idle"}
+                setAuditShare={openShareAudit}
+                setEditing={openShareEditor}
+                setRemoval={setRemoval}
+              />
+            )}
+          </div>
+        </CardContent>
+      </Card>
       <MailboxShareEditDialog
         share={editing}
         open={!!editing}
         pending={update.isPending}
+        saveBlocked={editBlocked}
+        notice={
+          editChecking ? (
+            <p role="status" className="text-sm text-muted-foreground">
+              {uiText(
+                shares.fetchStatus === "paused"
+                  ? "共享记录读取暂停，正在等待网络恢复。"
+                  : "正在核对共享记录，请稍候。"
+              )}
+            </p>
+          ) : shares.isError ? (
+            <ProfileRetryAlert onRetry={() => void shares.refetch({ cancelRefetch: false })}>
+              {uiText("共享记录核对失败，重试后再保存。")}
+            </ProfileRetryAlert>
+          ) : editStale ? (
+            <p role="alert" className="text-sm text-destructive">
+              {uiText("共享记录已变化或无法核实，请取消后重新核对。")}
+            </p>
+          ) : null
+        }
+        onCloseAutoFocus={(event) => restoreHistoryFocus(event, editTrigger)}
         onOpenChange={(open) => {
           if (!open && !savingEdit.current && !update.isPending) setEditing(null)
         }}
         onSave={(payload) => {
           if (!editing || savingEdit.current || update.isPending) return
+          const current = qc.getQueryState<ListResponse<MailboxShare>>(["mailbox-shares"])
+          if (
+            editBlocked ||
+            current?.status !== "success" ||
+            current.fetchStatus !== "idle" ||
+            current.isInvalidated ||
+            !hasReviewedShare(editing, current.data?.items)
+          ) {
+            toast({
+              title: uiText("共享记录已变化或无法核实，请取消后重新核对。"),
+              variant: "destructive",
+            })
+            return
+          }
           savingEdit.current = true
           update.mutate({ share: editing, payload })
         }}
       />
       <MailboxShareAuditDialog
-        share={auditShare}
+        share={currentAuditShare}
         open={!!auditShare}
+        onCloseAutoFocus={(event) => restoreHistoryFocus(event, auditTrigger)}
         onOpenChange={(open) => {
           if (!open) setAuditShare(null)
         }}
@@ -826,32 +1049,33 @@ const ShareHistory = React.memo(function ShareHistory({
   items: MailboxShare[]
   fetching: boolean
   busy: boolean
-  setAuditShare: (share: MailboxShare) => void
-  setEditing: (share: MailboxShare) => void
+  setAuditShare: (share: MailboxShare, trigger: HTMLButtonElement) => void
+  setEditing: (share: MailboxShare, trigger: HTMLButtonElement) => void
   setRemoval: (target: ShareRemoval) => void
 }) {
   useUiLanguage()
+  const statuses = useShareStatuses(items)
   const [page, setPage] = React.useState(1)
   const [query, setQuery] = React.useState("")
   const [status, setStatus] = React.useState("all")
   const [attachments, setAttachments] = React.useState("all")
   const search = React.useRef<HTMLInputElement>(null)
-  const keyword = query.trim().toLowerCase()
+  const keyword = searchCaseFold(query.trim())
   const searching = !!keyword
   const filtering = searching || status !== "all" || attachments !== "all"
   const index = React.useMemo(
     () =>
       searching
         ? items.map((share) =>
-            [
-              share.mailboxAddress,
-              ...(view === "sent"
-                ? [share.sharedWithName, share.sharedWithEmail]
-                : [share.ownerName, share.ownerEmail]),
-              share.scope === "custom" ? shareScopeNames(share) : uiText("全部内容"),
-            ]
-              .join(" ")
-              .toLowerCase()
+            searchCaseFold(
+              [
+                share.mailboxAddress,
+                ...(view === "sent"
+                  ? [share.sharedWithName, share.sharedWithEmail]
+                  : [share.ownerName, share.ownerEmail]),
+                share.scope === "custom" ? shareScopeNames(share) : uiText("全部内容"),
+              ].join(" ")
+            )
           )
         : null,
     [items, view, searching]
@@ -860,16 +1084,19 @@ const ShareHistory = React.memo(function ShareHistory({
     if (!filtering) return items
     const terms = keyword.split(/\s+/)
     return items.filter((share, i) => {
-      if (status !== "all" && share.status !== status) return false
+      if (status !== "all" && statuses.get(share.id) !== status) return false
       if (attachments !== "all" && (attachments === "allowed") !== !!share.allowAttachments)
         return false
       return !index || terms.every((term) => index[i].includes(term))
     })
-  }, [items, index, keyword, status, attachments, filtering])
+  }, [items, index, keyword, status, attachments, filtering, statuses])
   const pages = Math.max(1, Math.ceil(matches.length / sharesPerPage))
   const currentPage = Math.min(page, pages)
   const start = (currentPage - 1) * sharesPerPage
-  const displayedShares = matches.slice(start, start + sharesPerPage)
+  const displayedShares = matches.slice(start, start + sharesPerPage).map((share) => ({
+    share,
+    displayStatus: statuses.get(share.id) ?? share.status,
+  }))
   React.useEffect(() => setPage((previous) => Math.min(previous, pages)), [pages])
   return (
     <>
@@ -941,7 +1168,7 @@ const ShareHistory = React.memo(function ShareHistory({
         </div>
       )}
       <div className="grid gap-3 lg:grid-cols-2">
-        {displayedShares.map((share) => (
+        {displayedShares.map(({ share, displayStatus }) => (
           <div
             key={share.id}
             className="flex min-w-0 flex-wrap items-start gap-3 rounded-lg bg-muted/40 p-4"
@@ -972,7 +1199,7 @@ const ShareHistory = React.memo(function ShareHistory({
                     <span className="truncate">{share.mailboxAddress}</span>
                   </Badge>
                   <span className="shrink-0">
-                    <ShareStatusBadge status={share.status} />
+                    <ShareStatusBadge status={displayStatus} />
                   </span>
                   <Badge variant="secondary" className="max-w-full break-all">
                     {share.scope === "all" ? uiText("全部内容") : shareScopeText(share)}
@@ -1014,7 +1241,7 @@ const ShareHistory = React.memo(function ShareHistory({
                     size="icon"
                     className="size-8"
                     title={uiText("查看审计")}
-                    onClick={() => setAuditShare(share)}
+                    onClick={(event) => setAuditShare(share, event.currentTarget)}
                   >
                     <History aria-hidden="true" />
                   </Button>
@@ -1024,14 +1251,14 @@ const ShareHistory = React.memo(function ShareHistory({
                     size="icon"
                     className="size-8"
                     title={
-                      share.status === "active" || share.status === "expiring"
+                      displayStatus === "active" || displayStatus === "expiring"
                         ? uiText("编辑共享")
                         : uiText("续期或恢复")
                     }
                     disabled={fetching}
-                    onClick={() => setEditing(share)}
+                    onClick={(event) => setEditing(share, event.currentTarget)}
                   >
-                    {share.status === "active" || share.status === "expiring" ? (
+                    {displayStatus === "active" || displayStatus === "expiring" ? (
                       <PencilLine aria-hidden="true" />
                     ) : (
                       <CalendarClock aria-hidden="true" />
@@ -1052,7 +1279,7 @@ const ShareHistory = React.memo(function ShareHistory({
                   )}
                 </>
               ) : (
-                (share.status === "active" || share.status === "expiring") && (
+                (displayStatus === "active" || displayStatus === "expiring") && (
                   <Button
                     type="button"
                     variant="destructive"
@@ -1084,16 +1311,23 @@ function MailboxShareEditDialog({
   share,
   open,
   pending,
+  saveBlocked,
+  notice,
   onOpenChange,
+  onCloseAutoFocus,
   onSave,
 }: {
   share: MailboxShare | null
   open: boolean
   pending: boolean
+  saveBlocked: boolean
+  notice: React.ReactNode
   onOpenChange: (open: boolean) => void
+  onCloseAutoFocus: (event: Event) => void
   onSave: (payload: MailboxShareUpdatePayload) => void
 }) {
   useUiLanguage()
+  const formId = React.useId()
 
   const {
     scope,
@@ -1133,7 +1367,7 @@ function MailboxShareEditDialog({
     shareScopeValid(scope, selectedCount) &&
     customExpirationValid
   function save() {
-    if (!canSave) return
+    if (!canSave || pending || saveBlocked) return
     // 页面可能一直停在弹窗，提交时再次核对时间。
     if (expiration === "keep" && needsRenewal(share)) {
       setExpiration("")
@@ -1158,10 +1392,14 @@ function MailboxShareEditDialog({
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="max-h-[90vh] overflow-y-auto sm:max-w-2xl">
+      <DialogContent
+        className="max-h-[90vh] overflow-y-auto sm:max-w-2xl"
+        onCloseAutoFocus={onCloseAutoFocus}
+      >
         <DialogHeader>
           <DialogTitle>{uiText("编辑邮箱共享")}</DialogTitle>
         </DialogHeader>
+        {notice}
         {share && (
           <fieldset disabled={pending} className="grid min-w-0 gap-4">
             <div className="grid gap-3 border-y py-4 sm:grid-cols-2">
@@ -1179,12 +1417,16 @@ function MailboxShareEditDialog({
                 </div>
               </div>
             </div>
-            <Field label={uiText("有效期")}>
+            <div className="space-y-2">
+              <Label htmlFor={`${formId}-expiration`}>{uiText("有效期")}</Label>
               <Select
                 value={expiration}
                 onValueChange={(value) => setExpiration(value as Expiration)}
               >
-                <SelectTrigger>
+                <SelectTrigger
+                  id={`${formId}-expiration`}
+                  aria-describedby={shareNeedsRenewal ? `${formId}-expiration-hint` : undefined}
+                >
                   <SelectValue placeholder={uiText("请选择新的有效期")} />
                 </SelectTrigger>
                 <SelectContent>
@@ -1203,25 +1445,29 @@ function MailboxShareEditDialog({
                 </SelectContent>
               </Select>
               {shareNeedsRenewal && (
-                <div className="text-xs text-muted-foreground">
+                <div id={`${formId}-expiration-hint`} className="text-xs text-muted-foreground">
                   {uiText("该共享已失效。请选择新的有效期，保存后对方将重新获得访问权限。")}
                 </div>
               )}
-            </Field>
+            </div>
             {expiration === "custom" && (
-              <Field label={uiText("自定义到期时间")}>
+              <div className="space-y-2">
+                <Label htmlFor={`${formId}-expires-at`}>{uiText("自定义到期时间")}</Label>
                 <Input
+                  id={`${formId}-expires-at`}
                   type="datetime-local"
                   value={customExpiresAt}
+                  aria-invalid={!customExpirationValid}
+                  aria-describedby={customExpirationValid ? undefined : `${formId}-expiry-error`}
                   min={dateTimeLocalValue(new Date(Date.now() + 60_000))}
                   onChange={(event) => setCustomExpiresAt(event.target.value)}
                 />
                 {!customExpirationValid && (
-                  <div className="text-xs text-destructive">
+                  <div id={`${formId}-expiry-error`} className="text-xs text-destructive">
                     {uiText("到期时间必须晚于当前时间")}
                   </div>
                 )}
-              </Field>
+              </div>
             )}
             <ShareScopePicker
               scope={scope}
@@ -1236,12 +1482,17 @@ function MailboxShareEditDialog({
             />
             <div className="flex items-center justify-between gap-4 border-t pt-4">
               <div>
-                <div className="text-sm font-medium">{uiText("允许下载附件")}</div>
-                <div className="text-xs text-muted-foreground">
+                <Label htmlFor={`${formId}-attachments`}>{uiText("允许下载附件")}</Label>
+                <div id={`${formId}-attachments-hint`} className="text-xs text-muted-foreground">
                   {uiText("关闭后接收人只能阅读正文")}
                 </div>
               </div>
-              <Switch checked={allowAttachments} onCheckedChange={setAllowAttachments} />
+              <Switch
+                id={`${formId}-attachments`}
+                aria-describedby={`${formId}-attachments-hint`}
+                checked={allowAttachments}
+                onCheckedChange={setAllowAttachments}
+              />
             </div>
           </fieldset>
         )}
@@ -1254,7 +1505,7 @@ function MailboxShareEditDialog({
           >
             <span className="truncate">{uiText("取消")}</span>
           </Button>
-          <Button type="button" onClick={save} disabled={!canSave || pending}>
+          <Button type="button" onClick={save} disabled={!canSave || pending || saveBlocked}>
             <ActionLabel
               icon={shareNeedsRenewal ? CalendarClock : Save}
               pendingText={pending ? uiText("保存中...") : undefined}
@@ -1272,15 +1523,17 @@ function MailboxShareAuditDialog({
   share,
   open,
   onOpenChange,
+  onCloseAutoFocus,
 }: {
   share: MailboxShare | null
   open: boolean
   onOpenChange: (open: boolean) => void
+  onCloseAutoFocus: (event: Event) => void
 }) {
   useUiLanguage()
 
   const audit = useQuery({
-    queryKey: ["mailbox-share-audit", share?.id],
+    queryKey: ["mailbox-share-audit", share?.id, share?.version],
     queryFn: ({ signal }) => api.mailboxShareAudit(share?.id || "", signal),
     enabled: open && !!share,
   })
@@ -1294,7 +1547,7 @@ function MailboxShareAuditDialog({
   }
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="sm:max-w-lg">
+      <DialogContent className="sm:max-w-lg" onCloseAutoFocus={onCloseAutoFocus}>
         <DialogHeader>
           <DialogTitle>{uiText("共享审计")}</DialogTitle>
         </DialogHeader>
@@ -1304,9 +1557,9 @@ function MailboxShareAuditDialog({
           </div>
         )}
         <div className="max-h-[55vh] space-y-1 overflow-y-auto border-y py-3">
-          {audit.isLoading ? (
-            <div className="py-8 text-center text-sm text-muted-foreground">
-              {uiText("加载中...")}
+          {audit.isPending ? (
+            <div role="status" className="py-8 text-center text-sm text-muted-foreground">
+              {uiText(audit.fetchStatus === "paused" ? "等待网络恢复后读取共享审计" : "加载中...")}
             </div>
           ) : audit.isError ? (
             <ProfileRetryAlert

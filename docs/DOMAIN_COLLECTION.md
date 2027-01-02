@@ -23,7 +23,7 @@
 
 按创建时间、ID 倒序返回 `{items,limit,nextCursor,hasMore}`。保持过滤条件，用 `nextCursor` 作下一页的 `cursor`。`limit` 默认 100，范围 1–100。非法游标、范围或枚举返回 400。
 
-- `jobId` 精确匹配，`relatedJobId` 查同一次发送的所有目标（含自身），各最多 64 字节。可叠加 `targetMailboxId` 和非负尝试次数区间 `minAttempts`、`maxAttempts`（含边界）。
+- `jobId` 精确匹配，`relatedJobId` 查同一次发送的所有目标（含自身），各最多 64 字节。可叠加 `targetMailboxId` 和非负尝试次数区间 `minAttempts`、`maxAttempts`（含边界，各为 0–2147483647，上限不得小于下限，越界返回 400）。
 - `status` 支持 `all/pending/queued/sending/delivered/failed/canceled/restore_paused`，`pending` 合并 queued 和 sending。`deliveryState` 可选 `ready/backoff/in_flight/lease_expired`。
 - `errorCode` 支持 `all/none/local_delivery_failed/mailbox_quota_exceeded`。退避中的任务也可能有错误。
 - 每项含 `id/targetMailboxId/status/attempts/maxAttempts/lastError/createdAt/updatedAt`，按需返回 `deliveryState/nextAttemptAt/nextAttemptInSeconds/leaseRemainingSeconds`。
